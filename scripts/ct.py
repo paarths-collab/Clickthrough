@@ -861,10 +861,14 @@ def export_browser_run(root, args):
     from ct_quick import describe_step
     keys = tuple(k.lower() for k in args.redact_key)
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+    # The project and home folders, longest first. A file system root (HOME=/) is left out: replacing it would turn
+    # every / into <home>; the absolute paths under it are scrubbed as <local path> below.
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
-                     for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
+                     for p in (base, base.resolve(), Path(os.path.abspath(base))) if p.is_absolute() and p != p.parent},
+                    key=lambda item: len(item[0]), reverse=True)
 
     root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
+    folded_roots = {name.casefold() for name in root_entries | MACHINE_ROOTS}
 
     def routes(steps):
         """The /routes a journey's configured steps open or expect: pages of the product, not files."""
@@ -890,20 +894,22 @@ def export_browser_run(root, args):
                 kept[token], text = route, replaced
         for name in captures:
             text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
+        # Only a whole folder: /home/al is not the start of its sibling /home/alice, which is left to the absolute
+        # path scrub rather than shared as <home>ice.
         for place, label in places:
-            text = text.replace(place, label)
-            if place.startswith('/private/'):
-                text = text.replace(place[len('/private'):], label)
+            for spelling in (place, place[len('/private'):]) if place.startswith('/private/') else (place,):
+                text = re.sub(re.escape(spelling) + r'(?![\w.-])', lambda m: label, text)
         for place, label in places:
             # A case-insensitive disk lets a tool report the home or project in another letter case.
-            if len(place) > 1:
-                text = re.sub(re.escape(place) + r'(?![\w.-])', label, text, flags=re.I)
+            text = re.sub(re.escape(place) + r'(?![\w.-])', lambda m: label, text, flags=re.I)
         text = FILE_URL.sub('<local path>', text)
         if paths:
             # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
-            # folder is a usual machine root or is named exactly so at this file system's root (a case-insensitive
-            # disk would also match /users), so a URL path such as /login is kept.
+            # folder is a usual machine root or is named so at this file system's root (on a case-insensitive disk
+            # also in another letter case, /users or /TMP, when that spelling opens the folder), so a URL path such as
+            # /login is kept.
             text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
+                                     or (m.group(1).casefold() in folded_roots and os.path.isdir('/' + m.group(1)))
                                      else m.group(0), text)
 
             def embedded(m):

@@ -12,9 +12,10 @@ CT = str(ROOT / 'scripts/ct.py')
 TOKEN = 'Bearer abcdef0123456789abcdef'
 
 
-def export(root, *args, cwd=None):
+def export(root, *args, cwd=None, home=None):
+    env = dict(os.environ, HOME=home) if home is not None else None
     return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=cwd or root, text=True,
-                          capture_output=True, timeout=60)
+                          capture_output=True, timeout=60, env=env)
 
 
 def summary(root):
@@ -273,6 +274,57 @@ class BrowserRunExportTest(unittest.TestCase):
                           '<local path>', text)
             self.assertIn('- navigation to /home/dashboard was slow', text)
             self.assertNotIn('/private/var', text)
+
+    def test_a_home_at_the_file_system_root_does_not_rewrite_every_slash(self):
+        # Sweep N102: HOME=/ (a container user) made every / in the report <home>.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'][0]['error'] = 'h1 not found; log in /srv/ci-agent-7/log.txt; retry at http://127.0.0.1:4318/login'
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', home='/')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            self.assertNotIn('<home>', text)
+            for kept in ('Open /login', 'retry at http://127.0.0.1:4318/login', 'log in <local path>', 'F001: pass → fail'):
+                self.assertIn(kept, text)
+            for private in ('ci-agent-7', str(Path(tmp).resolve())):
+                self.assertNotIn(private, text)
+
+    def test_a_sibling_folder_that_shares_the_homes_prefix_is_not_shared_in_part(self):
+        # Sweep N102: with HOME=/x/al, /x/alice/... became <home>ice/... in every spelling of the home.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home, sibling = Path(users).resolve() / 'al', Path(users).resolve() / 'alice'
+            home.mkdir(), sibling.mkdir()
+            data = summary(tmp)
+            data['flows'][0]['error'] = f'h1 not found; see {sibling}/secret-client/notes.txt and {home}/x.txt'
+            data['flows'][0]['warnings'] = [f'slow; profile in {sibling}']
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', home=str(home))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in ('<home>ice', 'secret-client', 'alice', users):
+                self.assertNotIn(private, text)
+            self.assertIn('<home>/x.txt', text)
+            self.assertIn('- slow; profile in <local path>', text)
+
+    @unittest.skipUnless(os.path.isdir(str(Path(tempfile.gettempdir()).resolve()).swapcase()),
+                         'needs a case-insensitive disk (macOS, Windows)')
+    def test_a_sibling_of_the_home_in_another_letter_case_is_not_shared(self):
+        # Sweep N102 on a case-insensitive disk: a tool may report /users/alice for /Users/alice, which matched the home
+        # /Users/al case-insensitively (<home>ice) and, once whole folders only are replaced, must not slip through
+        # as a path under an unknown root folder.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home, sibling = Path(users).resolve() / 'al', Path(users).resolve() / 'alice'
+            home.mkdir(), sibling.mkdir()
+            data = summary(tmp)
+            data['flows'][0]['error'] = f'h1 not found; see {str(sibling).swapcase()}/secret-client/b.txt'
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', home=str(home))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in ('<home>ice', 'secret-client', 'ALICE'):
+                self.assertNotIn(private, text)
+            self.assertIn('see <local path>', text)
 
     def test_plain_json_export_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
