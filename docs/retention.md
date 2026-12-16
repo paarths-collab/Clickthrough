@@ -182,9 +182,13 @@ JSON value or a `Bearer` and its token in two values are masked. The strings
 under one key (the `text` of every JSON Lines record, the items of one list)
 are also read as one stream with nothing between them, because a terminal or a
 logger cuts text anywhere, so a token cut mid-token between two records is
-masked (personal data is not looked for this way); packets read the output
-events of an asciinema recording (`.cast`) as one stream too. Where a match
-crosses strings, the part in each is replaced. `ct.py export` refuses a JSON
+masked, also when its first piece is long enough to match by itself (personal
+data is not looked for this way); packets read the output events of an
+asciinema recording (`.cast`) as one stream too. A stream is read as it was
+and again after each string's own secrets are replaced. Where a match crosses
+strings, the part in each is replaced, and a string a match runs into also
+loses every secret of its own text, so a match that takes the word `Bearer`
+from the start of one string cannot leave its token. `ct.py export` refuses a JSON
 file in which a secret shape is still found in a string, across its strings,
 or as a private key whose lines are dict keys. A key whose `BEGIN` line has no `END` line after it takes the rest of
 the file. In a JSON list, the item after a header name (`["Cookie",
@@ -232,12 +236,12 @@ The secret shapes:
 - JSON Web Tokens (three base64url segments starting `eyJ`, an empty payload
   `e30` included);
 - key shapes, also when glued to a word by an underscore (`key_sk_live_...`):
-  `sk-` and 16 or more word characters or dashes, whatever they look like (as
-  in baf4a28, so the CSS class `sk-spinner-double-bounce` is masked too), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
+  `sk-` and 16 or more word characters or dashes, whatever they look like (so
+  the CSS class `sk-spinner-double-bounce` is masked too), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
   `rk_test_` and `whsec_`, Slack `xoxb-`/`xoxp-`/`xoxa-`/`xoxe-` (and `xoxo-`,
   `xoxr-`, `xoxs-`, `xoxe.xoxp-`), GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`
   and `github_pat_`, AWS `AKIA`/`ASIA` access key ids (`sk-`, the GitHub
-  prefixes and `AKIA` in any case, as in baf4a28; `ASIA` in capitals only);
+  prefixes and `AKIA` in any case; `ASIA` in capitals only);
 - private key blocks, the body included (also one cut off inside its `BEGIN`
   line), and the tail of one whose `BEGIN` line was cut off (base64 lines up
   to `-----END ... PRIVATE KEY-----`);
@@ -248,7 +252,9 @@ The secret shapes:
   For such a compound name a number alone (`max_tokens=500`) is not a secret,
   and neither is a name that describes one (ending in `type`, `count`, `hint`,
   `url`, `uri`, `endpoint`, `expires`, `expires_in`, `name`, `length` or
-  `limit`, as `token_type=bearer`).
+  `limit`, as `token_type=bearer`). A quoted value goes whole, also when an
+  earlier shape already replaced its first word (`password: "Bearer abc
+  rest"` becomes `password: "<redacted>"`).
 
 Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
 keys) are replaced whatever their value, and so is the value of a `{name,

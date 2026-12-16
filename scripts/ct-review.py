@@ -24,7 +24,7 @@ import sys
 import uuid
 import yaml
 from ct_core import (AGENT_REPORTED, CAPTURE_TYPES, atomic_json, digest, identity, load_review, local_file, redact,
-                     redact_across, redact_document,
+                     redact_document, redact_stream,
                      review_record_hash, review_shape_problem)
 
 HERE = Path(__file__).resolve().parent
@@ -103,7 +103,7 @@ def scrub_text(text, suffix):
         if suffix == '.cast':
             for code in {r[1] for r in records if is_event(r)}:
                 events = [r for r in records if is_event(r) and r[1] == code]
-                for event, data in zip(events, redact_across([e[2] for e in events], '', personal=True, strict=True)):
+                for event, data in zip(events, redact_stream([e[2] for e in events], personal=True, strict=True)):
                     event[2] = data
         records = redact_document(records, personal=True, strict=True)
         return '\n'.join(json.dumps(r) if p else r for r, p in zip(records, parsed)) + '\n'

@@ -105,6 +105,9 @@ _PSTRONG = (r'authorization|access_token|refresh_token|id_token|session_token|to
             r'x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential')
 _PWEAK = r'code|state|sig|key|auth'
 _UPW = r'[^\s@<>"\'/?#]'  # a character of a URL password
+# A value that is nothing but an earlier replacement ("<redacted>", \"<redacted>\", <redacted>), so a secret
+# assignment leaves it as it is; a quoted value that only starts with one ("<redacted> rest") goes whole.
+_ONLY_REDACTED = r'''(?:\\*"<redacted[^<>"]*>\\*"|'<redacted[^<>']*>'|<redacted[^<>]*>)'''
 _PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
 
 
@@ -150,9 +153,9 @@ def _quoted_pairs():
                r'\1<redacted>')
     # A quoted header name, then ':' (a dict) or ',' (a tuple), then the quoted value; a value followed by
     # ':' is a key, as in {"name": "Cookie", "value": ...}, not a header value. A value cut off at the end
-    # of the line goes too.
+    # of the line goes too, and so does a bytes value (b'...', as httpx prints raw headers).
     for quote, body in _QUOTED:
-        yield ('quoted header', r'(?i:(\\?["\'](?:' + _HEADER + r')\\?["\']\s*[:,]\s*' + quote + r'))(?!<redacted)'
+        yield ('quoted header', r'(?i:(\\?["\'](?:' + _HEADER + r')\\?["\']\s*[:,]\s*b?' + quote + r'))(?!<redacted)'
                + body + r'(?:(?=' + quote + r')(?!' + quote + r'\s*:)|(?=[\r\n]|\Z))', r'\1<redacted>')
 
 
@@ -192,15 +195,15 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     ('jwt', r'(?<![A-Za-z0-9])eyJ[\w-]{6,}\.[\w-]{2,}\.[\w-]*', '<redacted>'),
     # Vendor key shapes: OpenAI/Anthropic, Stripe, Slack, GitHub, AWS. A key may be glued to a word by an
     # underscore (key_sk_live_...), so only a letter or digit before it stops a match. `sk-`, the GitHub
-    # prefixes and AKIA match in any case and `sk-` with any 16 or more word characters or dashes, as in
-    # baf4a28 (so the CSS class sk-spinner-double-bounce is redacted too).
+    # prefixes and AKIA match in any case and `sk-` with any 16 or more word characters or dashes (so
+    # the CSS class sk-spinner-double-bounce is redacted too).
     ('vendor key', r'(?<![A-Za-z0-9])(?:(?i:sk-[\w-]{16,}|gh[pousr]_\w{20,}|AKIA[A-Z0-9]{16})|[sr]k_(?:live|test)_\w{8,}|'
                    r'whsec_[A-Za-z0-9]{16,}|xox[abeposr]-[A-Za-z0-9-]{8,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{8,}|'
                    r'github_pat_\w{20,}|ASIA[A-Z0-9]{16})(?![A-Za-z0-9])',
      '<redacted>'),
     # NAME: value and NAME=value where the name says it is a secret ("password": "...", token=...).
     ('secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*))'''
-                          r'''(?!\\*"?<redacted)(?:"[^"]+"|'[^']+'|[^,\s}]+)''', r'\1"<redacted>"'),
+                          r'''(?!''' + _ONLY_REDACTED + r'''(?![^,\s}]))(?:"[^"]+"|'[^']+'|[^,\s}]+)''', r'\1"<redacted>"'),
     ('secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=))(?!<redacted)[^&\s"<>]+', r'\1<redacted>'),
     # The same where the name only holds the word as a part (AWS_SECRET_ACCESS_KEY=..., access_token = ...,
     # "client_secret": ...), spaces allowed around the sign. A number alone (max_tokens=500) is not a secret,
@@ -210,7 +213,7 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                           r'''(?<![_.-]type)(?<![_.-]count)(?<![_.-]hint)(?<![_.-]url)(?<![_.-]uri)(?<![_.-]endpoint)'''
                           r'''(?<![_.-]expires)(?<![_.-]expires_in)(?<![_.-]name)(?<![_.-]length)(?<![_.-]limit)'''
                           r'''["']?[ \t]*[=:][ \t]*))'''
-                          r'''(?!\\*["']?<redacted)(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^&\s,;}"'<>]+)''',
+                          r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^&\s,;}"'<>]+)''',
      r'\1<redacted>'),
 ))
 SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS))
@@ -243,8 +246,10 @@ STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     ('url password', r'(?i:\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:))(?!<redacted)[^/\s@]+@', r'\1<redacted>@'),
     ('any header value', r'(?im:\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["\'])?\s*:\s*)[^\r\n]+)',
      r'\1\2<redacted>'),
-    ('secret name', r'(?i:(?<![\w.\-])([\w.\-]{0,64}(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'
-                    r'credential)[\w.\-]{0,64}["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;&"\'<>]+))', r'\1<redacted>'),
+    # The name is found by a lookahead from its start and then taken whole (possessive), so a long name costs
+    # linear time without a length cap.
+    ('secret name', r'(?i:(?<![\w.\-])((?=[\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'
+                    r'credential))[\w.\-]++["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;&"\'<>]+))', r'\1<redacted>'),
 ))
 _PLAIN = re.compile(r'[\t\n\r\x20-\x7e]*')
 
@@ -314,24 +319,26 @@ def _put_leaves(value, new):
     return value
 
 
-def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=()):
-    """`strings` with every secret that spans two or more of them replaced: a private key printed one line
-    per JSON value, a token split between two terminal output events. The strings are read joined by
-    `joiner` ('\n' for lines, '' for a stream cut into chunks); in each string a match crosses, the part it
-    covers becomes <redacted>. A match inside one string is left to redact(). A key whose BEGIN line has no
-    END line after it takes everything after it, as in one text."""
-    strings = list(strings)
-    if len(strings) < 2:
-        return strings
+def _patterns(personal=False, strict=False, patterns=()):
+    """(compiled pattern, replacement) for SECRET_PATTERNS, then STRICT_PATTERNS and PERSONAL_PATTERNS when
+    asked, then the caller's own `patterns` (replaced whole)."""
+    return ([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+             + (PERSONAL_PATTERNS if personal else ())] + [(re.compile(p), '<redacted>') for p in patterns])
+
+
+def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
+    """(plain texts, {string index: [(start, end), ...]}): the parts of each string covered by a match that
+    crosses from one string into another, the strings read joined by `joiner`."""
     plains = [plain_text(s) for s in strings]
+    found = {}
+    if len(plains) < 2:
+        return plains, found
     starts, pos = [], 0
     for text in plains:
         starts.append(pos)
         pos += len(text) + len(joiner)
     joined = joiner.join(plains)
-    found = {}
-    for pattern in [p for _, p, _ in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
-                    + (PERSONAL_PATTERNS if personal else ())] + [re.compile(p) for p in patterns]:
+    for pattern, _ in _patterns(personal, strict, patterns):
         for m in pattern.finditer(joined):
             first = bisect.bisect_right(starts, m.start()) - 1
             last = bisect.bisect_right(starts, max(m.start(), m.end() - 1)) - 1
@@ -339,16 +346,64 @@ def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=(
                 a, b = max(m.start() - starts[i], 0), min(m.end() - starts[i], len(plains[i]))
                 if a < b:
                     found.setdefault(i, []).append((a, b))
+    return plains, found
+
+
+def _own_spans(text, personal=False, strict=False, patterns=()):
+    """The parts of `text` (plain) that redact_text() and the caller's `patterns` replace, each match read
+    on the text as it is: what a replacement keeps (a header name, `password=`) is left out."""
+    spans = []
+    for pattern, replacement in _patterns(personal, strict, patterns):
+        groups = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
+        for m in pattern.finditer(text):
+            a, b = m.span()
+            ends = [m.end(g) for g in groups if m.group(g) is not None]
+            if ends:
+                a = max(ends)
+            if replacement.endswith('@'):
+                b -= 1
+            if a < b:
+                spans.append((a, b))
+    return spans
+
+
+def _masked(text, spans):
+    """`text` with each of `spans` replaced by <redacted> (overlapping or touching spans as one)."""
+    out, end = [], 0
+    for a, b in sorted(spans):
+        if a > end:
+            out.append(text[end:a])
+        if b > end:
+            if not out or out[-1] != '<redacted>':
+                out.append('<redacted>')
+            end = b
+    return ''.join(out) + text[end:]
+
+
+def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=()):
+    """`strings` with every secret that spans two or more of them replaced: a private key printed one line
+    per JSON value, a token split between two terminal output events. The strings are read joined by
+    `joiner` ('\n' for lines, '' for a stream cut into chunks); in each string a match crosses, the part it
+    covers becomes <redacted>. A match inside one string is left to redact(). A key whose BEGIN line has no
+    END line after it takes everything after it, as in one text."""
+    strings = list(strings)
+    plains, found = _across_spans(strings, joiner, personal, strict, patterns)
     for i, spans in found.items():
-        text, out, end = plains[i], [], 0
-        for a, b in sorted(spans):
-            if a > end:
-                out.append(text[end:a])
-            if b > end:
-                if not out or out[-1] != '<redacted>':
-                    out.append('<redacted>')
-                end = b
-        strings[i] = ''.join(out) + text[end:]
+        strings[i] = _masked(plains[i], spans)
+    return strings
+
+
+def redact_stream(strings, personal=False, strict=False, patterns=()):
+    """`strings`, pieces of one text cut anywhere (terminal output events, JSON Lines records), read raw
+    with nothing between them: a string a match crosses into has the part the match covers replaced, and
+    also, read on its own text as it was, every secret of its own, so a match that runs on from the string
+    before and takes the start of the string's own secret (the word Bearer) cannot leave that secret's rest.
+    Personal data is not looked for across them (a file name ending one string and a word starting the next
+    read as an email address), only in each string's own text."""
+    strings = list(strings)
+    plains, found = _across_spans(strings, '', False, strict, patterns)
+    for i, spans in found.items():
+        strings[i] = _masked(plains[i], spans + _own_spans(plains[i], personal, strict, patterns))
     return strings
 
 
@@ -384,13 +439,18 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     split across its strings (redact_across): all of them read as lines, and the strings under one path
     (leaf_streams) read as one text cut anywhere, so a token cut mid-token between two records or two list
     items is caught."""
+    # The streams are read twice. Raw first (redact_stream), so a token whose first piece is long enough to
+    # match by itself is masked in every piece; and again once each string's own secrets are replaced, so a
+    # piece that ends next to a replacement (a Bearer token cut after the word Bearer) is read with it.
+    leaves = list(text_leaves(value))
+    for group in leaf_streams(value):
+        for i, text in zip(group, redact_stream([leaves[i] for i in group], personal, strict, patterns)):
+            leaves[i] = text
+    value = _put_leaves(value, iter(leaves))
     value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
     value = redact(value, extra_keys, patterns, personal, strict)
-    # The streams are read once each string's own secrets are replaced: read raw, a match running on from
-    # the string before (a key glued to the next record's first word) could take the start of a secret's
-    # own text, such as the word Bearer, and leave its token. Personal data is not looked for across them:
-    # read with nothing between, a file name ending one string and a word starting the next look like an
-    # email address (icon@3x.avif + http...).
+    # Personal data is not looked for across the streams: read with nothing between, a file name ending one
+    # string and a word starting the next look like an email address (icon@3x.avif + http...).
     leaves = list(text_leaves(value))
     for group in leaf_streams(value):
         for i, text in zip(group, redact_across([leaves[i] for i in group], '', False, strict, patterns)):

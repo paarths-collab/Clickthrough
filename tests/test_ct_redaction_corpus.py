@@ -692,6 +692,87 @@ class SplitTextTest(unittest.TestCase):
         self.assertTrue(secret_found(text))
 
 
+# Round 3: tokens cut between two strings AFTER the first piece is long enough to match by itself. Read
+# once each piece was redacted, the stream started with <redacted> and the rest of the token went out.
+LONG_CUTS = [
+    (['$ export GH=ghp_aBcDeFgHiJkLmNoPqRsT', 'uVwXyZ0123456789'], 'uVwXyZ0123456789'),
+    (['key sk_live_abcdefgh12', '345678SECRETTAIL'], 'SECRETTAIL'),
+    (['KEY=sk_live_51HabcdefghijXX', 'TAILSK42zz'], 'TAILSK42zz'),
+    (['tok xoxb-1111-2222-abcdefgh', 'SLACKTAIL42xyz'], 'SLACKTAIL42xyz'),
+    (['got Bearer 4f9a8b7c', '6d5eTAILBEAR2 ok'], 'TAILBEAR2'),
+    (['Authorization: Bearer S3cr', '3tTokenXYZ123'], 'TokenXYZ123'),
+    (['Authorization: Bear', 'er abcTAILAUTHZ9'], 'TAILAUTHZ9'),
+]
+
+
+class Round3Test(unittest.TestCase):
+    """What a review of the third version got past."""
+
+    def test_token_cut_after_its_minimum_length_is_masked_in_every_piece(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for parts, leak in LONG_CUTS:
+                with self.subTest(parts=parts):
+                    made = {}
+                    (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps({'type': 'stdout', 'text': p}) + '\n'
+                                                               for p in parts))
+                    (Path(tmp) / 'c.json').write_text(json.dumps({'stdout_lines': parts, 'rc': 0}))
+                    for name in ('c.jsonl', 'c.json'):
+                        out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--out', 'o-' + name],
+                                             cwd=tmp, text=True, capture_output=True, timeout=60)
+                        self.assertEqual(out.returncode, 0, out.stderr)
+                        made['export ' + name] = (Path(tmp) / ('o-' + name)).read_text()
+                        (Path(tmp) / ('o-' + name)).unlink()
+                    made['packet .jsonl'] = CR.scrub_text((Path(tmp) / 'c.jsonl').read_text(), '.jsonl')
+                    for suffix in ('.json', '.har'):
+                        made['packet ' + suffix] = CR.scrub_text((Path(tmp) / 'c.json').read_text(), suffix)
+                    made['packet .cast'] = CR.scrub_text(json.dumps({'version': 2, 'width': 80, 'height': 24}) + '\n' + ''.join(
+                        json.dumps([0.1 * n, 'o', p]) + '\n' for n, p in enumerate(parts)), '.cast')
+                    made['redact_document'] = json.dumps(redact_document([{'text': p} for p in parts]))
+                    for where, text in made.items():
+                        self.assertNotIn(leak, text, where)
+                    self.assertEqual([json.loads(line)['type'] for line in (Path(tmp) / 'c.jsonl').read_text().splitlines()],
+                                     ['stdout'] * len(parts))
+
+    def test_a_cut_token_keeps_the_text_around_it(self):
+        out = redact_document([{'text': '$ export GH=ghp_aBcDeFgHiJkLmNoPqRsT', 'type': 'stdout'},
+                               {'text': 'uVwXyZ0123456789 done', 'type': 'stdout'}])
+        self.assertEqual(out, [{'text': '$ export GH=<redacted>', 'type': 'stdout'},
+                               {'text': '<redacted> done', 'type': 'stdout'}])
+
+    def test_quoted_secret_value_goes_whole_when_an_earlier_shape_took_its_first_word(self):
+        # The guard against replacing a replacement again also skipped "<redacted> REST": final/integration
+        # removed the whole quoted value.
+        for text, leak in (('secret: "Bearer abc SECRETWORD42"', 'SECRETWORD42'),
+                           ('{"api_token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig and TAILJWT42"}', 'TAILJWT42'),
+                           ('password: "ghp_' + 'a' * 36 + ' rest0fTheP4ss"', 'rest0fTheP4ss'),
+                           ('password: "Bearer abc BRPWTAIL42"', 'BRPWTAIL42'),
+                           ('DB_PASSWORD="Bearer abc DBPWTAIL42"', 'DBPWTAIL42')):
+            with self.subTest(text):
+                for shown in (redact(text), CS.clean(text), redact(text, personal=True, strict=True)):
+                    self.assertNotIn(leak, shown)
+                self.assertFalse(unredacted(redact(text)))
+        # A value that is nothing but a replacement is left as it is.
+        for text in ('token: "<redacted>"', '{"password": "<redacted>"}', 'x \\"password\\": \\"<redacted>\\"',
+                     'DB_PASSWORD="<redacted>" ok'):
+            self.assertEqual(redact(text), text)
+
+    def test_strict_secret_name_has_no_length_cap(self):
+        for text, leak in (('X' * 70 + '_ACCESS_KEY=LONGPREFIXSECRET', 'LONGPREFIXSECRET'),
+                           ('APP_SECRET_' + 'Y' * 70 + '=LONGSUFFIXVAL42', 'LONGSUFFIXVAL42'),
+                           ('"' + 'n' * 70 + '_credential": "LONGCRED42"', 'LONGCRED42')):
+            with self.subTest(text[:20]):
+                self.assertNotIn(leak, CR.scrub_text(text, '.txt'))
+                self.assertNotIn(leak, CR.scrub_text(json.dumps({'log': text}), '.json'))
+
+    def test_bytes_header_tuples_and_dicts(self):
+        for text, leak in (("[(b'cookie', b'session=BYTESC00KIE42')]", 'BYTESC00KIE42'),
+                           ("[(b'authorization', b'Token BYTEST0KEN42')]", 'BYTEST0KEN42'),
+                           ("{b'cookie': b'sid=BYTESDICT42'}", 'BYTESDICT42')):
+            with self.subTest(text):
+                self.assertNotIn(leak, redact(text))
+                self.assertNotIn(leak, CS.clean(text))
+
+
 class DashboardMapTest(unittest.TestCase):
     def test_map_labels_are_redacted_before_they_are_shortened(self):
         # The flow map shortens titles to 38 characters; shortened first, a JWT lost its pattern and its

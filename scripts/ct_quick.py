@@ -458,13 +458,19 @@ def secret_names(config):
 def redact(value, secrets):
     """value with every secret string replaced, through lists and dicts. secrets: {env name: value}. Each
     value is also replaced as a URL encodes it (a form sent with GET puts 'Pa ss@w0rd!' in the address as
-    'Pa+ss%40w0rd%21'). The longest text goes first, so a shorter one inside it cannot leave the rest of it
-    in clear."""
+    'Pa+ss%40w0rd%21'; a browser's form encoding also turns '~' into %7E and keeps '*'), with upper- or
+    lower-case hex. The longest text goes first, so a shorter one inside it cannot leave the rest of it in
+    clear."""
     if isinstance(value, str):
         forms = {(form, name) for name, secret in secrets.items() if secret
-                 for form in (secret, quote_plus(secret, safe=''), quote(secret, safe=''), quote(secret))}
+                 for form in (secret, quote_plus(secret, safe=''), quote(secret, safe=''), quote(secret),
+                              quote_plus(secret, safe='*').replace('~', '%7E'))}
         for form, name in sorted(forms, key=lambda item: (-len(item[0]), item)):
-            value = value.replace(form, f'<value of {name}>')
+            if '%' in form:  # percent-encoded: its hex digits in either case
+                hex_any_case = re.sub(r'%([0-9A-F]{2})', r'%(?i:\1)', re.escape(form))
+                value = re.sub(hex_any_case, lambda _, name=name: f'<value of {name}>', value)
+            else:
+                value = value.replace(form, f'<value of {name}>')
         return value
     if isinstance(value, list):
         return [redact(v, secrets) for v in value]
