@@ -569,7 +569,6 @@ class ProdGuardTest(unittest.TestCase):
         self.assertTrue(env.command_is_local("CONN='Address=localhost;Database=app' ./seed"))
 
     def test_round4_host_lists_separated_by_whitespace_or_semicolons(self):
-        env = load_env()
         self.write()
         for value in ('localhost:11211 db.example.com:11211', 'http://localhost:9200;http://db.example.com:9200',
                       'localhost db.example.com', 'localhost;db.example.com'):
