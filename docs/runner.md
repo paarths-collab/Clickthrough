@@ -874,6 +874,16 @@ check journeys type or choose (from `clickthrough.json`) and values echoed by
 parameter value except paging and sorting (`page`, `limit`, `sort`, ...), email
 addresses, and inline `data:` images. It prints what it removed, by class, with
 `review_required`: a person must review the copy before sharing it.
+In a JSON or JSONL file the value of every key that names a credential
+(`password`, `pass`, `token`, `secret`, `authorization`, `cookie`, `api_key`,
+`auth`, `session`, `sessionid`, `sid`, `csrf`, `jwt`, `credentials`,
+`private_key`), a card or one-time code field (`card_number`, `cvv`, `otp`,
+`pin`), or an environment variable (`NAME_WITH_UNDERSCORE`, or any value under
+`env` or `environment`) is masked whole, as is the `value` of a
+`{"name": ..., "value": ...}` pair that names one (how a HAR stores headers),
+and the text and field values of a submitted form (`postData`); a form body
+in text (`email=...&card=...`) keeps only its paging and sorting values. Every
+masked value is counted in the list of what was removed.
 **`--private`** keeps the full local evidence as recorded (only your own
 `--redact-key` and `--redact-pattern` are applied); it is for the owner, not for
 sharing. In either mode export never overwrites a file: the destination must
@@ -928,15 +938,29 @@ removed), the routes the run's journeys open (such as `/home/dashboard` or
 `/private/messages/1`), one-segment routes such as `/dashboard` and `/settings`,
 a request path right after an HTTP method (`GET /api/users/42`), and plain
 words such as `text/html` or `2/3`. Any other word with a `/` (an absolute or
-relative path, a `file:` URL, `-I/opt/...`), or a Windows path, is replaced
-together with the rest of its clause, up to `; `, ` | `, a kept URL or route,
-or the end of the text, by `<local path>`: `wrote /home/al/out/Final
-Report.pdf; retry at http://127.0.0.1:4318/login` becomes `wrote <local path>;
-retry at http://127.0.0.1:4318/login`. The words after a path go with it,
-because they may still be part of its name, so an error can lose more than
-the private detail; the home and project are not shown as `<home>` or
-`<project>` either, since the file names under them are private too. A
-path or route that matches the home or project folder is never kept. The
+relative path, a `file:` URL, `-I/opt/...`), a percent-encoded path
+(`%2F`), or a Windows path, is replaced together with the rest of its clause
+by `<local path>`. A clause ends at a kept URL or at the end of the text, and
+at `; ` or ` | ` only where the path's name visibly ended: its last word looks
+like a file name (`x.txt`) and the words after it are not the rest of one. So
+`wrote /home/al/out/Final Report.pdf; retry at http://127.0.0.1:4318/login`
+becomes `wrote <local path>; retry at http://127.0.0.1:4318/login`, but in
+`wrote /home/al/out/Budget; Q3 merger plan.pdf` the whole name goes. The words
+after a path go with it, because they may still be part of its name, so an
+error can lose more than the private detail; the home and project are not
+shown as `<home>` or `<project>` either, since the file names under them are
+private too. A journey's route is kept only as a word of its own, never inside
+or after a path (`Projects (2024)/settings backup.json` goes whole). A path or
+route that matches the home or project folder is never kept; with the home at
+the root (`HOME=/`), a one-segment word that ends like a file name, or is
+followed by one (`/Final Report.pdf`, `/secrets.env`), is not taken for a
+route; and a request path under the folder that holds the home (`POST
+/Users/alice/...` when the home is `/Users/al`) is not kept. A kept URL is
+shown without the home or project path (`http://localhost:8000/<local path>`)
+and without the user or machine name, even inside a word
+(`http://<user>-laptop.local:3000`). A configured step's text keeps its
+routes (`/home/dashboard`) but not the home or project, nor a `~/`, drive or
+`file:` path. The
 report ends with what it removed, by class, and a reminder that a person must
 review it before it is shared: selectors and page text are copied as recorded,
 and no pattern-based scanner removes everything sensitive. Never commit raw

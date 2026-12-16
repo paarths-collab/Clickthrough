@@ -22,9 +22,13 @@ parameter values other than paging and sorting, email addresses and inline
 images, and lists what it removed with a reminder that a person must review the
 copy before sharing it; screenshots, traces and recordings are never included.
 It shows only text it recognises as safe instead of guessing where a folder
-name ends, so the words after a path, up to the end of its clause, go with it,
-and the home and project are no longer shown as `<home>/...` and `<project>/...`
-with the file names under them. Routes such as `/dashboard` stay readable.
+name ends, so the words after a path, up to the end of its clause, go with it
+(a `; ` or ` | ` ends the clause only after a complete file name), and the home
+and project are no longer shown as `<home>/...` and `<project>/...` with the
+file names under them, in errors, kept URLs or configured step text. Routes
+such as `/dashboard` stay readable. A JSON export masks credential, card,
+form and environment values by their key, also in HAR-style name/value pairs,
+and counts them in its list of what was removed.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 

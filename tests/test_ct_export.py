@@ -234,9 +234,10 @@ class BrowserRunExportTest(unittest.TestCase):
             text = (Path(tmp) / 'a.md').read_text()
             for private in ('Big Backup', 'Disk', 'x.txt', 'Jane', 'Notes.txt', 'acme-internal', 'Final', 'Report.pdf'):
                 self.assertNotIn(private, text)
-            # The words after a path up to the end of its clause go with it: "done" could be part of a spaced name.
-            for kept in ('copied to <local path>;', 'cc -I<local path>;', 'wrote <local path>;', 'http://127.0.0.1:4318/login'):
-                self.assertIn(kept, text)
+            # The words after a path up to the end of its clause go with it: "done" could be part of a spaced name,
+            # and so could the "; " after it (a file or folder name may hold one), so the path's clause only ends
+            # where its name visibly ended, at "Report.pdf; retry", before the kept URL (sweep N102 repair).
+            self.assertIn('copied to <local path>; retry at http://127.0.0.1:4318/login', text)
 
     def test_paths_behind_a_prefix_in_another_case_or_with_a_bracketed_tail_are_not_shared(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -427,6 +428,19 @@ MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthe
            TYPED, CHOSEN, 'urltok-', 'urlmail', 'urlcode-', 'urluser', 'urlpass-', 'urlfrag-', 'urlstate-',
            'private.person', 'iVBORw0KGgo', '9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc')
 
+# The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
+JSON_CORPUS = {
+    'session': {'sessionid': 'jsonsess-k3j4h5', 'sid': 'jsonsid-abcd', 'private_key': 'jsonpk-1', 'auth': 'jsonauth-2'},
+    'credentials': {'pass': 'jsonpass-3'},
+    'request': {'headers': [{'name': 'Authorization', 'value': 'Basic jsonbasic-4'},
+                            {'name': 'Cookie', 'value': 'theme=jsoncookie-5'},
+                            {'name': 'X-Api-Key', 'value': 'jsonapikey-6'}],
+                'postData': {'text': 'email=jsonform%40example.test&card=jsoncard-7&cvv=jsoncvv-8'}},
+    'env': {'DEPLOY_HOOK': 'jsonenv-9'},
+}
+JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
+                'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-')
+
 
 def corpus_summary(root):
     """A quick-check summary whose error, warnings and title carry the whole corpus and the home's paths."""
@@ -506,14 +520,15 @@ class ShareableExportPolicyTest(unittest.TestCase):
             (Path(tmp) / 'clickthrough.json').write_text(json.dumps({'flows': data['flows'][:1]}))
             (Path(tmp) / 'run.log').write_text('\n'.join(CORPUS.values()) + '\n')
             (Path(tmp) / 'run.json').write_text(json.dumps({'lines': list(CORPUS.values()),
-                                                            'headers': {'X-Note': CORPUS['basic auth']}}))
+                                                            'headers': {'X-Note': CORPUS['basic auth']},
+                                                            **JSON_CORPUS}))
             outputs = {'report': text}
             for name in ('run.log', 'run.json'):
                 done = self.run_export(tmp, name, '--out', f'shared-{name}', extra_env=env)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 outputs[name] = (Path(tmp) / f'shared-{name}').read_text()
             for where, made in outputs.items():
-                for marker in MARKERS + ('acme-contract',):
+                for marker in MARKERS + JSON_MARKERS + ('acme-contract',):
                     with self.subTest(where=where, marker=marker):
                         self.assertNotIn(marker, made)
                 # Paging and the product's routes and hosts stay readable.
@@ -594,6 +609,151 @@ class ShareableExportPolicyTest(unittest.TestCase):
             out = self.run_export(tmp, 'run.log', '--out', 'private.log', '--private', home=home)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual((Path(tmp) / 'private.log').read_text(), (Path(tmp) / 'run.log').read_text())
+
+
+class ShareableExportRepairTest(unittest.TestCase):
+    """Bypasses of the shareable export found in review (sweep N102 repair round 1)."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+
+    def file_export(self, tmp, name, content, **kw):
+        (Path(tmp) / name).write_text(content)
+        out = self.run_export(tmp, name, '--out', f'shared-{name}', **kw)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return (Path(tmp) / f'shared-{name}').read_text(), json.loads(out.stdout)
+
+    def browser_export(self, tmp, error, steps=None, **kw):
+        data = summary(tmp)
+        data['flows'][0]['error'] = error
+        if steps is not None:
+            data['flows'][0]['steps'], data['flows'][0]['step_log'] = steps, []
+        folder = self.project(tmp, data)
+        out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md', **kw)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return (Path(tmp) / 'a.md').read_text()
+
+    def test_json_credential_and_form_fields_are_masked_by_their_key(self):
+        # The text path masked "sessionid: ..." but a JSON export cleaned each key and value apart, so a session token,
+        # private key or card number stored under its own key went out unchanged.
+        record = {'sessionid': 'k3j4h5g6f7d8s9a0', 'sid': 'abcdEFGH1234', 'private_key': 'pk-short-1', 'auth': 'dXNlcjpw',
+                  'credentials': {'pass': 'b0bpass'}, 'X-CSRF-Token': 'csrfval-77', 'card_number': '4111111111111111',
+                  'cvv': '123', 'otp': '918273', 'pin': '4321', 'pass': 'plainpass-9', 'author': 'kept-author',
+                  'env': {'STRIPE': 'plainvalue-env'}, 'DATABASE_URL': 'pg-plain-value', 'page': 2}
+        secrets = ('k3j4h5g6f7d8s9a0', 'abcdEFGH1234', 'pk-short-1', 'dXNlcjpw', 'b0bpass', 'csrfval-77',
+                   '4111111111111111', '"123"', '918273', '4321', 'plainpass-9', 'plainvalue-env', 'pg-plain-value')
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in (('s.json', json.dumps(record)), ('s.jsonl', json.dumps(record) + '\n' + json.dumps([record]))):
+                made, _ = self.file_export(tmp, name, content)
+                for secret in secrets:
+                    self.assertNotIn(secret, made, (name, secret))
+                self.assertIn('kept-author', made)
+                self.assertIn('"page": 2', made)
+
+    def test_json_header_and_form_pairs_are_masked(self):
+        # A HAR or network log stores headers and form fields as {"name": ..., "value": ...} and a form body as text.
+        har = {'log': {'entries': [{'request': {
+            'method': 'POST', 'url': 'https://app.example.test/login',
+            'headers': [{'name': 'Authorization', 'value': 'Basic Ym9iOmh1bnRlcjI='},
+                        {'name': 'Cookie', 'value': 'theme=dark; uid=bob42'},
+                        {'name': 'X-CSRF-Token', 'value': 'csrf-pair-99'},
+                        {'name': 'Accept', 'value': 'text/html'}],
+            'postData': {'mimeType': 'application/x-www-form-urlencoded',
+                         'text': 'email=a%40corp.test&password=hunter2&card=4111111111111111&cvv=123',
+                         'params': [{'name': 'nickname', 'value': 'formnick-5'}]}}}]},
+               'note': 'body was email=x%40corp.test&card=4222222222222222&cvv=456&page=3'}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'n.json', json.dumps(har))
+            for secret in ('Ym9iOmh1bnRlcjI', 'uid=bob42', 'theme=dark', 'csrf-pair-99', 'hunter2', '4111111111111111',
+                           'cvv=123', 'formnick-5', '4222222222222222', 'cvv=456', 'corp.test'):
+                self.assertNotIn(secret, made)
+            for kept in ('text/html', 'https://app.example.test/login', 'page=3', '"Accept"'):
+                self.assertIn(kept, made)
+
+    def test_the_removed_summary_counts_what_json_keys_masked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, printed = self.file_export(tmp, 'h.json', json.dumps({
+                'Authorization': 'Basic abc', 'Cookie': 'a=b', 'X-Api-Key': 'k-1', 'Proxy-Authorization': 'Basic def'}))
+            credential = next(item for item in printed['removed'] if item.startswith('Authorization headers'))
+            self.assertTrue(credential.endswith(': 4 found'), credential)
+
+    def test_a_file_directly_in_a_home_at_the_root_is_not_a_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = self.browser_export(tmp, 'Error: wrote /Final Report.pdf; read /secrets.env; redirected to /settings; '
+                                            'open /dashboard to retry', home='/')
+            for private in ('Final', 'Report.pdf', 'secrets.env'):
+                self.assertNotIn(private, text)
+            for kept in ('redirected to /settings', 'open /dashboard to retry', 'Open /login'):
+                self.assertIn(kept, text)
+
+    def test_a_url_never_shows_the_home_user_or_machine_name(self):
+        import socket
+        host = socket.gethostname().split('.')[0]
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home = Path(users).resolve() / 'home' / 'bob'
+            home.mkdir(parents=True)
+            env = {'USER': 'bob', 'LOGNAME': 'bob', 'USERNAME': 'bob'}
+            error = (f'Failed to load http://localhost:8000{home}/out/Final%20Report.pdf; '
+                     f'dev server http://bob-laptop.local:3000/dashboard; Network: http://{host}:3000/dashboard')
+            text = self.browser_export(tmp, error, home=str(home), extra_env=env)
+            for private in (str(home), 'Final', 'Report.pdf', 'bob'):
+                self.assertNotIn(private, text)
+            if len(host) >= 2 and host.lower() not in ('localhost', 'local', 'runner', 'build', 'docker'):
+                self.assertNotIn(f'//{host}:', text)
+            self.assertIn('http://<user>-laptop.local:3000/dashboard', text)
+            self.assertIn('http://localhost:8000/<local path>', text)
+
+    def test_a_journey_route_inside_a_path_does_not_end_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = str(Path(tmp).resolve() / 'al')
+            steps = [{'action': 'goto', 'path': '/login'}, {'action': 'goto', 'path': '/settings'}]
+            text = self.browser_export(tmp, f'Could not read {home}/Projects (2024)/settings backup.json; '
+                                            f'see {home}/My Projects /settings old.json; redirected to /settings',
+                                       steps=steps, home=home)
+            for private in ('backup.json', 'old.json', 'Projects', '(2024)'):
+                self.assertNotIn(private, text)
+            self.assertIn('redirected to /settings', text)
+            self.assertIn('Open /settings', text)
+
+    def test_a_configured_steps_text_never_shows_the_home_or_its_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / 'home' / 'bob'
+            steps = [{'action': 'goto', 'path': '/home/dashboard'},
+                     {'action': 'text', 'selector': '.toast', 'value': f'Saved to {home}/out/Final Report.pdf'},
+                     {'action': 'text', 'selector': '.toast', 'value': 'Saved to ~/out/Other Report.pdf'},
+                     {'action': 'click', 'selector': 'a[href="/settings/profile"]'}]
+            text = self.browser_export(tmp, 'h1 not found', steps=steps, home=str(home))
+            for private in (str(home), 'Final Report', 'Other Report', 'out/'):
+                self.assertNotIn(private, text)
+            for kept in ('Open /home/dashboard', 'a[href="/settings/profile"]', 'Saved to <local path>'):
+                self.assertIn(kept, text)
+
+    def test_a_semicolon_or_bar_inside_a_file_or_folder_name_does_not_end_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = str(Path(tmp).resolve() / 'al')
+            lines = [f'wrote {home}/out/Budget; Q3 merger plan.pdf', f'wrote {home}/My; Secret Client Folder/x.pdf',
+                     f'wrote {home}/out/a.pdf; Q4 merger plan.pdf', f'wrote {home}/A | Hidden Deal/x.pdf']
+            text = self.browser_export(tmp, '; '.join(lines), home=home)
+            made, _ = self.file_export(tmp, 'w.log', '\n'.join(lines) + '\n', home=home)
+            for where, out in (('report', text), ('log', made)):
+                for private in ('merger', 'Secret Client', 'Hidden Deal', 'x.pdf', 'Q3', 'Q4'):
+                    self.assertNotIn(private, out, where)
+            # A name that visibly ended still ends its clause.
+            made, _ = self.file_export(tmp, 'e.log', f'see {home}/notes.txt; request sent ok\n', home=home)
+            self.assertEqual(made, 'see <local path>; request sent ok\n')
+
+    def test_other_spellings_of_paths_and_credentials_are_removed(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home = Path(users).resolve() / 'al'
+            home.mkdir()
+            sibling = Path(users).resolve() / 'alice'
+            lines = ['open failed: file%3A%2F%2F%2Fhome%2Fbob%2Fout%2FFinal%20Report.pdf',
+                     'sent Authorization Basic Ym9iOnNlY3JldA== and failed',
+                     f'POST {sibling}/Documents/a.pdf answered 500', 'GET /api/users/42 answered 200']
+            made, _ = self.file_export(tmp, 'o.log', '\n'.join(lines) + '\n', home=str(home))
+            for private in ('Final%20Report', 'Ym9iOnNlY3JldA', 'alice', 'Documents'):
+                self.assertNotIn(private, made)
+            self.assertIn('GET /api/users/42 answered 200', made)
 
 
 if __name__ == '__main__':
