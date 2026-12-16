@@ -90,19 +90,24 @@ def loopback_url(value, label):
 
 
 URL_START = re.compile(r'(?:[A-Za-z][A-Za-z0-9+.-]*:)+//')  # also jdbc:postgresql:// and similar stacked schemes
-# A list of URLs in one value (ES_HOSTS=http://a:9200,http://b:9200): split before each further scheme://.
-URL_LIST = re.compile(r'[\s,]+(?=(?:[A-Za-z][A-Za-z0-9+.-]*:)+//)')
-DSN_HOST = re.compile(r'(?i)(?:^|[\s;(])(?:host|hostaddr|server|data source)\s*=\s*([\'"]?)((?:\(local(?:db)?\))?[^;\'"\s()]*)\1')
+# A list of URLs in one value (ES_HOSTS=http://a:9200,http://b:9200, also ; or whitespace): split before each scheme://.
+URL_LIST = re.compile(r'[\s,;]+(?=(?:[A-Za-z][A-Za-z0-9+.-]*:)+//)')
+DSN_KEYS = r'(?:host|hostaddr|server|servername|data ?source|address|addr|network ?address)'  # libpq, ADO.NET, ODBC
+DSN_HOST = re.compile(r'(?i)(?:^|[\s;(])' + DSN_KEYS + r'\s*=\s*([\'"]?)((?:\(local(?:db)?\))?[^;\'"\s()]*)\1')
 LABEL = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?')
 # A bare value such as db.example.com, db.example.com:5432, 10.0.0.5 or [2001:db8::1]:5432 (a *_HOST variable).
 BARE_HOST = re.compile(r'(?i)(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+\.?)(?::\d+)?')
 # [user[/password]@]host:port[/path]: db.example.com:5432/app, 10.0.0.5:6379/0, scott/tiger@db.example.com:1521/ORCL.
 HOST_PORT = re.compile(r'(?i)(?:[^\s@]*@)?(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?):(\d+)(?:[/?#:].*)?', re.S)
+# user/password@host[/path] or user:password@host/path without a port: Oracle EZConnect scott/tiger@db.example.com/ORCL,
+# u:p@db.example.com/app. A plain name@domain (an e-mail address) is not read: the userinfo needs a / or :, or a path.
+USER_AT_HOST = re.compile(r'(?i)(?:[^\s@/:]+[/:][^\s@]*@(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?)(?::\d+)?(?:[/?#].*)?'
+                          r'|[^\s@/:]+@(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?)(?::\d+)?[/?#].*)', re.S)
 # Go MySQL user:pw@tcp(host:port)/db; Oracle jdbc:oracle:thin:@host:1521:SID, @//host:1521/svc and (HOST=host).
 TCP_ADDRESS = re.compile(r'(?i)(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(([^)]*)\)')
-ORACLE = re.compile(r'(?i)\bjdbc:oracle:[a-z0-9]+:[^@\s]*@(?://)?(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)|@//(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)')
+ORACLE = re.compile(r'(?i)\bjdbc:oracle:[a-z0-9]+:[^@\s]*@(?:[a-z][a-z0-9+.-]*://|//)?(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)|@//(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)')
 # Text that names a connection; when nothing in it parses as a host, the value is refused, not taken for local.
-HOST_SHAPED = re.compile(r'(?i)://|(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(|\bjdbc:|@//|(?:^|[\s;(])(?:host|hostaddr|server|data source)\s*=\s*[^\s;()]')
+HOST_SHAPED = re.compile(r'(?i)://|(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(|\bjdbc:|@//|(?:^|[\s;(])' + DSN_KEYS + r'\s*=\s*[^\s;()]')
 # Embedded and in-memory JDBC databases name no host: jdbc:h2:mem:x, jdbc:sqlite:app.db, jdbc:derby:memory:x.
 EMBEDDED_JDBC = re.compile(r'(?i)jdbc:(?:sqlite|duckdb|h2:(?!tcp:|ssl:)|hsqldb:(?:mem|file|res):|derby:(?!//|net:))[^@]*')
 # A web URL whose authority is missing or malformed (http:///host/x, http:/host/x, http:host): curl still connects to host.
@@ -117,10 +122,12 @@ CANNOT_READ = '\x00unreadable'  # a value that names a connection this check can
 def url_authorities(rest):
     """Authorities of the text after scheme://. Two readings are returned and both are checked:
     the standard one (userinfo ends at the last @ before the first / ? #), and one that lets an
-    unencoded / in a password through (last @ before the first ? #), so neither hides a host."""
+    unencoded / in a password through (last @ before the first ? #), so neither hides a host. A backslash in the
+    authority is read as / by browsers and Node (WHATWG) but as part of the name by curl and Python, so such an
+    authority is refused (CANNOT_READ) instead of guessed at."""
     standard = re.split(r'[/?#]', rest, maxsplit=1)[0]
     lenient = re.split(r'[?#]', rest, maxsplit=1)[0]
-    out = []
+    out = [CANNOT_READ] if '\\' in standard else []
     for text in (standard, lenient):
         text = re.split(r'[/;]', text[text.rfind('@') + 1:], maxsplit=1)[0]
         out.append(text)
@@ -157,6 +164,22 @@ def numeric_ipv4(host, loose=False):
     return True
 
 
+def address_path(part):
+    """The address of an IP address written with no scheme, alone or before a path: 10.0.0.5/reset, 10.0.0.5:8080/x,
+    [2001:db8::1], [2001:db8::1]:80/x, 2001:db8::1/reset, 0xa000005/x; None for other text."""
+    head = re.split(r'[/?#]', part.strip(), maxsplit=1)[0]
+    if head.startswith('['):
+        inner, close, port = head[1:].partition(']')
+        return inner.lower() if close and ipv6_literal(inner) and re.fullmatch(r'(?::\d*)?', port) else None
+    if ipv6_literal(head):
+        return head.lower()
+    head = re.sub(r':\d+$', '', head)
+    labels = head.split('.')
+    if (len(labels) == 4 and all(x.isdigit() for x in labels)) or (numeric_ipv4(head) and not head.isdigit()):
+        return head
+    return None
+
+
 def bare_host(part):
     """The host of one bare entry: a dotted name or address with an optional port, an IPv6 address with or without
     brackets, a hex address (0xa000005), or [user@]host:port[/path] (also with an integer address, 167772165:6379);
@@ -167,6 +190,14 @@ def bare_host(part):
         return part.lower()
     if numeric_ipv4(part) and not part.isdigit():
         return part
+    if address_path(part):
+        return '[' + address_path(part) + ']' if ':' in address_path(part) else address_path(part)
+    match = USER_AT_HOST.fullmatch(part)
+    if match and _dotted_host(match.group(1) or match.group(2)):
+        return match.group(1) or match.group(2)
+    head = re.split(r'[/?#]', part, maxsplit=1)[0]
+    if head != part and _dotted_host(head):  # db.example.com/app: a scheme-less host and path
+        return head
     match = BARE_HOST.fullmatch(part)
     if match and not LOCALE.fullmatch(part):
         host = match.group(1)
@@ -180,8 +211,9 @@ def bare_host(part):
 
 
 def bare_hosts(value):
-    """Hosts in a value that is only host[:port] entries (one, or a comma-separated list); [] for other text."""
-    return [h for h in (bare_host(p) for p in value.split(',')) if h]
+    """Hosts in a value that is only host[:port] entries (one, or a list separated by commas, semicolons or
+    whitespace); [] for other text."""
+    return [h for h in (bare_host(p) for p in re.split(r'[,;\s]+', value)) if h]
 
 
 def value_hosts(value):
@@ -209,6 +241,10 @@ def value_hosts(value):
             dsn = [m.group(2) for m in DSN_HOST.finditer(element)]
             ports_allowed += dsn  # Server=tcp:db,1433: the number after the comma is a port
             found += dsn or bare_hosts(element)
+            # A URL later in the element, as the data-command scan reads one: jdbc:oracle:thin:@tcps://db.example.com,
+            # jdbc:h2:mem:x;INIT=RUNSCRIPT FROM 'http://x.example.com/a.sql'.
+            for inner in URL_START.finditer(element):
+                found += url_authorities(element[inner.end():])
     found += [m.group(1) for m in TCP_ADDRESS.finditer(value)]
     found += [m.group(1) if m.group(1) is not None else m.group(2) for m in ORACLE.finditer(value)]
     hosts = []
@@ -224,7 +260,8 @@ def value_hosts(value):
                 hosts.append(part)
             elif not (part.isdigit() and index and item in ports_allowed):
                 hosts.append(re.sub(r':\d*$', '', part).rstrip('.'))
-    if not any(hosts) and HOST_SHAPED.search(value) and not EMBEDDED_JDBC.fullmatch(value) and not re.fullmatch(r'(?:[a-z][a-z0-9+.-]*:)+//(?:[^@/?#]*@)?(?:[/?#].*)?',
+    embedded = EMBEDDED_JDBC.fullmatch(value) and not re.search(r'(?i)://|@|\b' + DSN_KEYS + r'\s*=', value)
+    if not any(hosts) and HOST_SHAPED.search(value) and not embedded and not re.fullmatch(r'(?:[a-z][a-z0-9+.-]*:)+//(?:[^@/?#]*@)?(?:[/?#].*)?',
                                                                          value, re.I | re.S):
         return [CANNOT_READ]
     return hosts
@@ -345,7 +382,8 @@ NETWORK_TOOLS = {
              '-B --base', 'all'),
     'aria2c': ('-d --dir -o --out -i --input-file -x -s -j --header --user-agent', '--all-proxy --http-proxy --https-proxy', 'all'),
     'http': ('-a --auth -A --auth-type -o --output --session --session-read-only --verify --cert --cert-key --print -p '
-             '--style -s --format-options --max-redirects --timeout', '--proxy', 'httpie'),
+             '--style -s --format-options --max-redirects --timeout --pretty --boundary --response-charset '
+             '--response-mime --default-scheme --ssl --ciphers --cert-key-pass -P --history-print', '--proxy', 'httpie'),
     'nc': ('-p -s -w -i -q -e -c -X -I -O -T -V -m --source-port --source --wait --exec --sh-exec --proxy-type --proxy-auth',
            '-x --proxy', 'first'),
     'telnet': ('-l -n -e -b', '', 'first'),
@@ -383,7 +421,7 @@ SSH_VALUE_OPTIONS = frozenset('bcDEeFiJLlmOoPpQRSWwBI')  # ssh, scp, sftp: the o
 HOST_FLAG = re.compile(r'(?i)--?[a-z0-9_-]*(?:host|hostname|hostaddr|server)')  # long forms; -H is often a header
 HOST_NAME = re.compile(r'(?i)[A-Za-z_][A-Za-z0-9_]*(?:host|hostname|hostaddr|server|_addr)')
 SIMPLE_HOST = re.compile(r'(?i)\[[0-9a-f:.%]+\](?::\d+)?|[a-z0-9_.-]+(?::\d+)?')
-DSN_IN_TEXT = re.compile(r'(?i)(?:^|[\s;\'"(,])(?:host|hostaddr|server|data source|address|addr|network address)'
+DSN_IN_TEXT = re.compile(r'(?i)(?:^|[\s;\'"(,=])' + DSN_KEYS +
                          r'\s*=\s*([^;\'"\s]*)')
 SOCAT_ADDRESS = re.compile(r'(?i)(tcp[46]?|tcp[46]?-connect|openssl|openssl-connect|ssl|udp[46]?|udp[46]?-connect|'
                            r'udp[46]?-sendto|sctp[46]?|sctp[46]?-connect|proxy|proxy-connect|socks4a?|socks5|'
@@ -723,7 +761,12 @@ def _network_hosts(tool, words, found):
         if tool in ('http', 'https', 'xh', 'xhs', 'httpie') and seen == 0 and word.upper() in HTTP_METHODS:
             continue  # the method, in any case (xh post ...)
         if operands == 'httpie' and seen:
-            continue  # request items (name=value, Header:value) after the URL
+            # Request items (name=value, Header:value) follow the URL. An option missing from the table above shifts
+            # the URL along (http --pretty all POST api.example.com/reset), so a later word that is no request item
+            # and is written as a host, an address or host:port counts too.
+            if not re.match(r'[^/]*?(?::=|==|=|@)', word) and not re.match(r'[^/:]*:(?!\d)', word):
+                found += [(h, False) for h in _address(word) if _dotted_host(h) or numeric_ipv4(h)]
+            continue
         seen += 1
         if operands == 'first' and seen > 1:
             # Later operands of nc, telnet, mongosh and the like: an option missing from the table above can shift
@@ -831,6 +874,13 @@ def _literal_hosts(text):
         if ipv6_literal(part):
             out.append(part)
             continue
+        if address_path(part):  # 10.0.0.5/reset, [2001:db8::1], 2001:db8::1/reset
+            out.append(address_path(part))
+            continue
+        user = USER_AT_HOST.fullmatch(part)  # scott/tiger@db.example.com/ORCL, u:p@db.example.com/app
+        if user and (_dotted_host(user.group(1) or user.group(2)) or numeric_ipv4(user.group(1) or user.group(2))):
+            out.append(user.group(1) or user.group(2))
+            continue
         match = HOST_PORT.fullmatch(part)
         host = match.group(1) if match else part
         if (match or re.fullmatch(r'[0-9.]+', part)) and (_dotted_host(host) or match and numeric_ipv4(host)):
@@ -889,6 +939,13 @@ def _data_words(words):
     return data
 
 
+def _file_name(text):
+    """seed.json, notes.md: a name with a file extension (db.acme.pl, three parts with a TLD extension, is a host)."""
+    ext = text.rpartition('.')[2].lower()
+    return bool(re.fullmatch(r'[A-Za-z0-9_.-]+', text)) and ext in FILE_EXTENSIONS and not (
+        ext in TLD_EXTENSIONS and text.count('.') > 1)
+
+
 def _scan_words(words, found, depth):
     """Hosts one simple command names, as (host, loopback_only) pairs added to found."""
     data = _data_words(words)
@@ -899,24 +956,27 @@ def _scan_words(words, found, depth):
         for match in re.finditer(r'/dev/(?:tcp|udp)/([^/\s]*)', word):  # bash's > /dev/tcp/host/port
             found.append((match.group(1).lower() or CANNOT_READ, False))
         name, eq, rest = word.partition('=')
+        if eq and name.endswith('+') and VAR.fullmatch(name[:-1]):
+            name = name[:-1]  # PGHOST+=db.example.com appends to the variable: read as PGHOST=db.example.com
+        assignment = bool(eq and VAR.fullmatch(name))
         option = word if word.startswith('-') and not eq else (name if name.startswith('-') else None)
         if (eq and VAR.fullmatch(name) and SETTING_NAME.fullmatch(name) or option and SETTING_OPTION.fullmatch(option)) \
                 and production_word(rest if eq else (nxt or '')):
             found.append((PRODUCTION_SETTING, False))  # RAILS_ENV=production, --env=production, --context prod-cluster
         if i in data:
             continue  # curl -d '{"url":"https://example.com"}': a body, not a destination
-        if not spaced:
-            if eq and VAR.fullmatch(name) and not HOST_NAME.fullmatch(name):
-                # NAME=value: read as run.env values are, except that a file name is a file (FIXTURES=seed.json)
-                # and names that hold a module, path or locale (DJANGO_SETTINGS_MODULE, LANG) read only literal hosts.
-                if NOT_HOST_NAME.fullmatch(name) or (re.fullmatch(r'[A-Za-z0-9_.-]+', rest)
-                                                     and rest.rpartition('.')[2].lower() in FILE_EXTENSIONS
-                                                     and not (rest.rpartition('.')[2].lower() in TLD_EXTENSIONS
-                                                              and rest.count('.') > 1)):
-                    found += [(h, False) for h in _literal_hosts(rest)]
-                else:
-                    found += [(h, False) for h in value_hosts(rest)]
-            elif eq and option and HINT_OPTION.fullmatch(option):
+        if assignment and not HOST_NAME.fullmatch(name):
+            # NAME=value, with or without whitespace in a quoted value (DSN="host=db.example.com dbname=x",
+            # URL=" postgres://..."): read as run.env values are, except that a file name is a file
+            # (FIXTURES=seed.json) and names that hold a module, path or locale (DJANGO_SETTINGS_MODULE, LANG) read
+            # only literal hosts.
+            if NOT_HOST_NAME.fullmatch(name) or _file_name(rest):
+                found += [(h, False) for part in rest.split() for h in _literal_hosts(part)]
+            else:  # ARGS="--file seed.sql": a file name among other words is a file too
+                found += [(h, False) for h in value_hosts(' '.join(t for t in rest.split() if not _file_name(t))
+                                                          if spaced else rest)]
+        elif not spaced:
+            if eq and option and HINT_OPTION.fullmatch(option):
                 found += [(h, False) for h in value_hosts(rest) or (option_hosts(rest) if _host_like(rest, True) else [])]
             else:
                 found += [(h, False) for h in _literal_hosts(rest if eq and option else word)]
@@ -927,13 +987,10 @@ def _scan_words(words, found, depth):
             for match in URL_START.finditer(word):
                 found += [(h, False) for h in value_hosts(word[match.start():])]
         else:
-            lead = re.match(r'(?:[A-Za-z_][A-Za-z0-9_-]*=)?', word).end()
-            if URL_START.match(word, lead):
+            lead = re.match(r'(?:-{0,2}[A-Za-z_][A-Za-z0-9_-]*\+?=)?', word).end()
+            if URL_START.match(word, lead) or re.match(r'(?i)jdbc:', word[lead:]):
                 found += [(h, False) for h in value_hosts(word[lead:])]
         found += [(h, False) for m in DSN_IN_TEXT.finditer(word) for h in option_hosts(m.group(1))]
-        name, eq, rest = word.partition('=')
-        if spaced and eq and VAR.fullmatch(name) and JSON_HOST.search(rest):  # CONFIG='{"host": "db.example.com"}'
-            found += [(h, False) for h in value_hosts(rest)]
         if eq and (HOST_FLAG.fullmatch(name) or HOST_NAME.fullmatch(name)):
             found += [(h, False) for h in option_hosts(rest)]
         elif HOST_FLAG.fullmatch(word) and word != '-h' and nxt is not None:

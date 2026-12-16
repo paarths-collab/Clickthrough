@@ -165,16 +165,24 @@ the `run:` commands; the registry template has it as `env: []`.
 
 Before `up`, `seed` and `reset`, every `run.env` value that is a URL with a host
 (`scheme://[user[:pw]@]host...`, stacked schemes such as `jdbc:postgresql://`,
-a `?host=` parameter, comma-separated host lists, and a list of URLs such as
-`http://es1:9200,http://es2:9200`), a key/value DSN with `host=`, `hostaddr=`,
-`server=` or `data source=` (also inside an Oracle descriptor,
-`(HOST=db.example.com)`), Go's `user:pw@tcp(host:port)/db`, Oracle's
-`jdbc:oracle:thin:@host:1521:SID` and `@//host:1521/service`, a bare dotted host
-name or address with an optional port, one or a comma-separated list
-(`DB_HOST=db.example.com`, `db.example.com:5432`, `10.0.0.5`,
-`es1.example.com:9200,es2.example.com:9200`), `[user[/pw]@]host:port/path`
-(`db.example.com:5432/app`, `scott/tiger@db.example.com:1521/ORCL`), and an IPv6
-address with or without brackets (`2001:db8::1`, `::ffff:10.0.0.5`) is checked.
+a `?host=` parameter, host lists, and a list of URLs such as
+`http://es1:9200,http://es2:9200`; a URL later in the value counts too, so
+`jdbc:h2:mem:x;INIT=RUNSCRIPT FROM 'http://...'` is not local), a key/value DSN
+with `host=`, `hostaddr=`, `server=`, `servername=`, `data source=`,
+`datasource=`, `address=`, `addr=` or `network address=` (also inside an Oracle
+descriptor, `(HOST=db.example.com)`), Go's `user:pw@tcp(host:port)/db`, Oracle's
+`jdbc:oracle:thin:@host:1521:SID`, `@//host:1521/service` and
+`@tcps://host:2484/service` (also `@tcp://` and `@ldap://`), a bare dotted host
+name or address with an optional port, one or a list separated by commas,
+semicolons or whitespace (`DB_HOST=db.example.com`, `db.example.com:5432`,
+`10.0.0.5`, `es1.example.com:9200,es2.example.com:9200`,
+`localhost:11211 db.example.com:11211`), a host or address followed by a path
+(`db.example.com/app`, `10.0.0.5/reset`), `[user[/pw]@]host:port/path`
+(`db.example.com:5432/app`, `scott/tiger@db.example.com:1521/ORCL`), a user and
+password before a host without a port (Oracle EZConnect
+`scott/tiger@db.example.com/ORCL`, `u:p@db.example.com/app`; a plain
+`name@domain` is an e-mail address and is not read), and an IPv6 address with
+or without brackets (`2001:db8::1`, `::ffff:10.0.0.5`) is checked.
 An address may be written in any form the system resolver accepts: an
 all-digit host (`postgres://u@167772165/app` is 10.0.0.5), hex or octal parts,
 and an IPv4-mapped IPv6 address are read as the IPv4 address they stand for.
@@ -187,9 +195,12 @@ reads it, and a JSON object is read for keys that name a host or URL
 (`{"host": "db.example.com"}`, `{"db_url": "postgres://..."}`). A value that has
 the shape of a connection (`://`, `tcp(`, `jdbc:`, `@//`, `host=`) but in which
 no host can be read, such as a curl range glob in a host
-(`http://[a-c]pi.example.com`), is refused as well. Embedded and in-memory JDBC
-databases name no host and are allowed (`jdbc:h2:mem:testdb`,
-`jdbc:sqlite:app.db`, `jdbc:hsqldb:mem:test`, `jdbc:derby:memory:demo`). An `@` in the path, query or fragment never stands in
+(`http://[a-c]pi.example.com`), is refused as well, and so is a URL with a
+backslash in its authority (`http://api.example.com\@localhost/`), which
+browsers and Node read as a different host than curl and Python do. Embedded and
+in-memory JDBC databases name no host and are allowed (`jdbc:h2:mem:testdb`,
+`jdbc:sqlite:app.db`, `jdbc:hsqldb:mem:test`, `jdbc:derby:memory:demo`), unless
+the value also holds a URL, an `@` or a host key such as `serverName=`. An `@` in the path, query or fragment never stands in
 for the host. A bare dotted value is treated as a host even when it is a file
 name such as `app.db`; write a file path with a slash (`./app.db`). These are allowed: `localhost`,
 `127.0.0.0/8`, `::1`, Unix socket paths, single-label names (compose services
@@ -243,11 +254,14 @@ expanded the same way. In each simple command these hosts are read:
   client (`curl -d '{"url":"https://..."}'`, `--json`, `-F`, `-H`, an httpie
   request item `url=https://...`, with or without httpie's `--form`, `-f` or
   `--json` flags);
-- in any word of any program, and in the value of any option: an IP address
-  (`./seed --target 10.0.0.5`, `2001:db8::1`), an address or dotted name with a
-  port (`--url=db.example.com:5432`, `db.example.com:5432/app`), Go's
-  `tcp(host:port)` and Oracle's `@host` and `@//host` forms, each entry of a
-  comma-separated list included;
+- in any word of any program, and in the value of any option: an IP address,
+  alone or before a path (`./seed --target 10.0.0.5`, `10.0.0.5/reset`,
+  `2001:db8::1/reset`, `[2001:db8::1]`), an address or dotted name with a port
+  (`--url=db.example.com:5432`, `db.example.com:5432/app`), a user and password
+  before a dotted host (`scott/tiger@db.example.com/ORCL`), Go's
+  `tcp(host:port)` and Oracle's `@host`, `@//host` and `@tcps://host` forms,
+  each entry of a comma-separated list included; a URL with a backslash in its
+  authority is refused;
 - the value of an option whose name says it is a destination (`--db`,
   `--database`, `--url`, `--uri`, `--target`, `--endpoint`, `--addr`,
   `--address`, `--dsn`, `--broker`, `--hosts`, `--servers`, `--cluster`,
@@ -256,17 +270,21 @@ expanded the same way. In each simple command these hosts are read:
   (`--db 167772165`, `--db 0x0a000005`, `--url 167772165:5432`, `--target=10.1`;
   a number below 16777216, such as a database index `--db 3`, is not an
   address);
-- an inline assignment `NAME=value` (`REDIS_URL=10.0.0.5:6379 ./seed`) is read
-  the same way as a `run.env` value, so the two checks agree (a JSON value with
-  spaces included), except that a dotted value ending in a file extension is a
-  file (`FIXTURES=seed.json`), unless the extension is also a top-level domain
+- an inline assignment `NAME=value` or `NAME+=value`
+  (`REDIS_URL=10.0.0.5:6379 ./seed`, `export PGHOST+=10.0.0.5`), with or without
+  whitespace in a quoted value (`DSN="host=db.example.com dbname=app"`,
+  `URL=" postgres://..."`, a JSON value), is read the same way as a `run.env`
+  value, so the two checks agree, except that a dotted word ending in a file
+  extension is a file (`FIXTURES=seed.json`, `ARGS="--file seed.sql"`), unless the extension is also a top-level domain
   (`.pl`, `.sh`, `.py`, `.md`, `.zip`) and the value has three parts or more
   (`DB=db.acme.pl` is a host, `SEED=seed.py` a file), and
   a variable named `LANG`, `LC_*`, `TZ` or ending in `_MODULE`, `_FILE`,
   `_PATH`, `_DIR` or `PATH` is read only for the address forms of the item
   above (`DJANGO_SETTINGS_MODULE=app.settings.local` is a module, not a host);
 - a key/value connection string (`host=`, `hostaddr=`, `server=`,
-  `data source=`, `address=`), including SQL Server forms such as
+  `servername=`, `data source=`, `datasource=`, `address=`, `addr=`,
+  `network address=`), also as an option value (`psql --dbname=host=...`,
+  `--dbname='host=10.0.0.5 port=5432'`), including SQL Server forms such as
   `Server=tcp:db.example.com,1433` and `db\INSTANCE`;
 - the value of `--host`, `--db-host` or any `--...host`/`--...server` option, and
   of a `NAME_HOST=`, `NAME_SERVER=` or `NAME_ADDR=` assignment, including a
@@ -284,7 +302,9 @@ expanded the same way. In each simple command these hosts are read:
 - the operands of network clients, with or without a scheme and with or
   without a user and password (`curl admin:secret@api.example.com/reset`):
   `curl`, `wget`, `aria2c`, `websocat` (every operand), `httpie`/`xh` (the URL;
-  the method in any case: `xh post ...`), `nc` (a number after `nc -l` is a
+  the method in any case: `xh post ...`; a later word that is no request item
+  and is written as a host, so an option missing from the table, as in
+  `http --pretty all POST api.example.com/reset`, cannot hide it), `nc` (a number after `nc -l` is a
   port), `telnet`, `mongosh`, `cqlsh`, `grpcurl`, `ftp` (the first operand, and
   for all but `grpcurl` any later operand written as an address or a dotted
   name, so a value option missing from the tool's table, as in
@@ -326,8 +346,15 @@ checked as above, and other variables are not passed to the step.
 `run.install` and `run.boot` are not scanned. The scan is a heuristic over the
 command text. In a positional operand or in the value of an option that does
 not say it is a destination, a dotted name without a port
-(`./seed db.example.com`) and an all-digit address (`./seed 167772165`) are not
-read. An all-digit address without a port is not read in a `run.env` value or
+(`./seed db.example.com`, `./seed --pg db.example.com`,
+`kcat -b db.example.com`) and an all-digit address (`./seed 167772165`) are not
+read. A network client the scan cannot see by name is not read as one: a
+program name from a command substitution (`$(printf curl) api.example.com/x`),
+a shell function, `xargs` fed from a pipe (`echo api.example.com/x | xargs
+curl`), or a script written to a file and then run. Server-side and client
+shell escapes (redis `MIGRATE`, psql `\!`, mysql `system`),
+`openssl s_client -connect host` without a port, and YAML or JS objects
+(`{host: db.example.com}`) are not read either. An all-digit address without a port is not read in a `run.env` value or
 an inline assignment either (`REDIS_HOST=167772165` is, as a host variable), as
 it reads the same as a count or a size, and neither is a short dotted form
 (`10.1`) outside a destination option, as it reads the same as a version. In a

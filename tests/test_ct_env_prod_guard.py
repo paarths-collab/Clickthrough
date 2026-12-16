@@ -498,6 +498,117 @@ class ProdGuardTest(unittest.TestCase):
                 self.clear()
                 self.assertEqual(self.ct('seed', env={'DATABASE_URL': value}).returncode, 0)
 
+    def test_round4_inline_assignment_with_whitespace_in_the_value_is_read_like_run_env(self):
+        self.assert_seed_refused(f'DSN="host=db.example.com dbname=app" {PY} mark.py seed; '
+                                 f'DATABASE_URL=" postgres://u@10.0.0.5/app" {PY} mark.py seed2')
+        env = load_env()
+        for command in ('DSN="host=db.example.com dbname=x" ./s', 'DATABASE_URL=" postgres://db.example.com/x" ./s',
+                        'DATABASE_URL="10.0.0.5:5432 " ./s', 'H="host=db.example.com port=5432" ./s',
+                        'export DATABASE_URL=" postgres://db.example.com/x"; ./s',
+                        'env DSN="host=db.example.com dbname=x" ./s', "DATABASE_URL=$'\\tpostgres://db.example.com/x' ./s"):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command))
+        for command in ('DSN="host=localhost dbname=app" ./seed', 'ARGS="--file seed.sql" ./seed',
+                        'JAVA_OPTS="-Xmx1g -Dspring.profiles.active=test" ./gradlew bootRun', 'MSG="hello world" ./seed'):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command))
+
+    def test_round4_append_assignments_are_read(self):
+        self.assert_seed_refused(f'PGHOST+=10.0.0.5 {PY} mark.py seed')
+        self.assert_seed_refused(f'export PGHOST+=db.example.com; {PY} mark.py seed')
+        env = load_env()
+        self.assertFalse(env.command_is_local('PGHOST=; PGHOST+=db.example.com; export PGHOST; psql'))
+        self.assertFalse(env.command_is_local('DATABASE_URL+=postgres://db.example.com/x ./s'))
+
+    def test_round4_libpq_conninfo_as_an_option_value(self):
+        self.assert_seed_refused(f'{PY} mark.py seed --dbname=host=db.example.com -f seed.sql')
+        self.assert_seed_refused(f"{PY} mark.py seed --dbname='host=10.0.0.5 port=5432' -f out.sql")
+        env = load_env()
+        self.assertTrue(env.command_is_local("psql --dbname='host=localhost port=5432' -f seed.sql"))
+        self.assertTrue(env.command_is_local('psql --dbname=app -f seed.sql'))
+
+    def test_round4_oracle_tcps_ldap_and_ezconnect_forms_agree_in_run_env_and_commands(self):
+        env = load_env()
+        self.write()
+        for value in ('jdbc:oracle:thin:@tcps://db.example.com:2484/svc', 'jdbc:oracle:thin:@tcp://db.example.com:1521/svc',
+                      'jdbc:oracle:thin:@ldap://ldap.example.com:389/orcl,cn=x', 'scott/tiger@db.example.com/ORCL',
+                      'u:p@db.example.com/app'):
+            with self.subTest(value=value):
+                self.clear()
+                self.refused(self.ct('seed', env={'DATABASE_URL': value}), 'DATABASE_URL')
+                self.assertFalse(env.command_is_local(f"./seed '{value}'"))
+        self.assert_seed_refused(f'{PY} mark.py seed scott/tiger@db.example.com/ORCL @seed.sql')
+        self.write()
+        for value in ('jdbc:oracle:thin:@tcps://localhost:2484/svc', 'scott/tiger@localhost/ORCL'):
+            with self.subTest(value=value):
+                self.clear()
+                result = self.ct('seed', env={'DATABASE_URL': value})
+                self.assertEqual(result.returncode, 0, result.stderr)
+        for command in ('sqlplus scott/tiger@orcl @seed.sql', 'EMAIL=dev@example.com ./seed', 'npm install @scope/pkg@1.2.3'):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command))
+
+    def test_round4_an_embedded_jdbc_url_that_loads_from_a_host_is_not_local(self):
+        env = load_env()
+        for value in ("jdbc:h2:mem:x;INIT=RUNSCRIPT FROM 'http://x.example.com/a.sql'", 'jdbc:derby:x;serverName=db.example.com'):
+            with self.subTest(value=value):
+                self.assertFalse(all(env.local_host(h) for h in env.value_hosts(value)))
+                self.assertFalse(env.command_is_local(f'./seed "{value}"'))
+        self.assertEqual(env.value_hosts('jdbc:h2:mem:test;DB_CLOSE_DELAY=-1'), [])
+
+    def test_round4_ado_and_odbc_host_keys(self):
+        env = load_env()
+        self.write()
+        for value in ('Address=db.example.com;Database=app;User Id=sa', 'Addr=db.example.com;Database=app',
+                      'Network Address=db.example.com;Database=app', 'DataSource=db.example.com;Database=app',
+                      'SERVERNAME=db.example.com;DATABASE=app'):
+            with self.subTest(value=value):
+                self.clear()
+                self.refused(self.ct('seed', env={'DATABASE_URL': value}), 'DATABASE_URL')
+                self.assertFalse(env.command_is_local(f"CONN='{value}' ./seed"))
+        self.assertTrue(env.command_is_local("CONN='Address=localhost;Database=app' ./seed"))
+
+    def test_round4_host_lists_separated_by_whitespace_or_semicolons(self):
+        env = load_env()
+        self.write()
+        for value in ('localhost:11211 db.example.com:11211', 'http://localhost:9200;http://db.example.com:9200',
+                      'localhost db.example.com', 'localhost;db.example.com'):
+            with self.subTest(value=value):
+                self.clear()
+                self.refused(self.ct('seed', env={'DATABASE_URL': value}), 'DATABASE_URL')
+        for value in ('localhost:11211 127.0.0.1:11211', 'http://localhost:9200;http://127.0.0.1:9201'):
+            with self.subTest(value=value):
+                self.clear()
+                self.assertEqual(self.ct('seed', env={'DATABASE_URL': value}).returncode, 0)
+
+    def test_round4_a_backslash_in_a_url_authority_is_refused(self):
+        self.assert_seed_refused(f"{PY} mark.py seed 'http://api.example.com\\@localhost/reset'")
+        self.assert_seed_refused([PY, 'mark.py', 'seed', 'http://api.example.com\\.localhost/reset'])
+        self.write()
+        self.clear()
+        self.refused(self.ct('seed', env={'DATABASE_URL': 'http://api.example.com\\.localhost/reset'}), 'DATABASE_URL')
+
+    def test_round4_an_ip_address_with_a_path_in_any_word(self):
+        self.assert_seed_refused(f'echo 10.0.0.5/reset | xargs {PY} mark.py seed')
+        env = load_env()
+        for command in ('./seed 10.0.0.5/reset', './seed [2001:db8::1]', './seed 2001:db8::1/reset',
+                        './seed 10.0.0.5:8080/reset'):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command))
+        for command in ('./seed 127.0.0.1/reset', './seed [::1]:3000/x', 'cp a/b.txt c/d.txt', 'echo 1.2.3 > VERSION'):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command))
+
+    def test_round4_httpie_option_missing_from_the_table_does_not_hide_the_url(self):
+        env = load_env()
+        for command in ('http --pretty all POST api.example.com/reset', 'http --unknown-opt x POST api.example.com/reset',
+                        'xh --unknown-opt x post 10.0.0.5:8080/reset'):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command))
+        for command in ('http --pretty all POST localhost:3000/reset', 'http POST localhost:3000/reset name=x Accept:json'):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command))
+
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')
         repeat = importlib.util.module_from_spec(spec)
