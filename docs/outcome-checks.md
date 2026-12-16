@@ -119,8 +119,11 @@ while the runner's `probes.json` is still in the folder is invalid as well, and
 so is deleting `probes.json` and its listing too: `output.txt` (hashed) records
 that the runner ran probes, in a line written before the test starts (receipts
 recorded before that line existed are refused for this only by the gate's
-check of the flow's current receipt). Rewriting `probes.json` and its hash as
-well is not detected here.
+check of the flow's current receipt). Without that line no probe result counts:
+probe assertions, `outcome_checks` or a runner `probes.json` added to a receipt
+whose `output.txt` does not record that probes ran make it invalid evidence,
+even when the added `probes.json` is listed with its hash. Rewriting
+`probes.json` and its hash as well is not detected here.
 
 A test that writes an assertion with `"source": "runner"` is refused: its run is
 recorded as a failure.

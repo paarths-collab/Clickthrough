@@ -6,6 +6,7 @@ does not stop result.json from being compared with what the run recorded. Every 
 assertions is compared (case_ids, check_ids, flag, outcome), and the runner's own assertions are compared with
 what the runner recorded: probe results with the hashed probes.json, trace-rule results with the trace and rules
 they were checked against. Each test edits result.json alone (and the registry to match), with no rehash."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -233,9 +234,9 @@ class FailClosedReceiptTest(unittest.TestCase):
         result = self.flow()['last_run']['result']
         for extra, message in (
                 ({'expected': 'x', 'observed': 'pass: y', 'passed': True, 'source': 'runner', 'probe_id': 'p'},
-                 'probes.json is missing'),
+                 'output.txt records no probes the runner ran'),
                 ({'expected': 'x', 'observed': 'y', 'passed': True, 'source': 'runner'},
-                 'no trace_checks record'),
+                 'output.txt records no trace rules the runner checked'),
                 ({'expected': 'x', 'observed': 'y', 'passed': True}, 'neither the test')):
             with self.subTest(extra=extra):
                 original = self.receipt()
@@ -244,6 +245,82 @@ class FailClosedReceiptTest(unittest.TestCase):
                 code, data = self.gate()
                 self.assertNotEqual(code, 0, data)
                 (self.root / result).write_text(json.dumps(original))
+
+    def cover_only_s1(self):
+        """F1 observes case S1-C1 only, so the gate cannot tell G1-C1 is covered; an honest pass, not READY."""
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("'case_ids':['S1-C1','G1-C1']", "'case_ids':['S1-C1']"))
+        self.assertEqual(self.run_flow().returncode, 0)
+        self.assertEqual(self.receipt()['assertions'][0]['case_ids'], ['S1-C1'])
+        code, data = self.gate()
+        self.assertNotEqual((code, data['verdict']), (0, 'READY'), data)
+        self.honest_history = history_flow(self.root)  # the fixture's own READY run and this one, both valid passes
+        self.assertEqual(self.honest_history, (2, 2))
+        return self.flow()['last_run']['result']
+
+    def assert_forgery_refused(self, result, receipt, message):
+        self.assertIn(message, recorded_assertions_problem(self.root, receipt, result) or '')
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data['verdict'].startswith(('CANNOT TELL', 'NOT READY')), data['verdict'])
+        self.assertTrue(any('does not match what its run recorded' in e and message in e for e in data['errors']),
+                        data['errors'])
+        self.assertEqual(history_flow(self.root), (1, 1))  # the forged receipt is no longer a valid pass
+
+    def test_runner_trace_results_appended_to_a_flow_without_trace_rules_are_invalid(self):
+        # sweep N01 (append) / N04: the flow declares no trace_rules, so output.txt names no trace rules. A rules
+        # file and trace dropped into the receipt folder (listed with their hashes or not), runner trace results
+        # recomputed from them that carry a case nobody observed, and a matching trace_checks must not reach READY.
+        from ct_core import run_trace_rules
+        result = self.cover_only_s1()
+        folder = self.root / os.path.dirname(result)
+        original = self.receipt()
+        rules = yaml.safe_dump({'rules': [{'id': 'X', 'kind': 'must_not_call', 'tool': 'nothing_ever',
+                                           'case_ids': ['G1-C1']}]}).encode()
+        for name, listed in (('t.ndjson', False), ('t.jsonl', True)):
+            with self.subTest(trace=name):
+                rules_file = os.path.join(os.path.dirname(result), 'forged-rules.txt')
+                (self.root / rules_file).write_bytes(rules)
+                (folder / name).write_text(json.dumps({'type': 'tool_call', 'name': 'search'}) + '\n')
+                added, checks = run_trace_rules(self.root, {'rules': rules_file, 'file': name}, folder,
+                                                hashlib.sha256(rules).hexdigest())
+                self.assertEqual([a['case_ids'] for a in added], [['G1-C1']])
+                self.assertTrue(checks['passed'])
+
+                def change(r):
+                    r['assertions'] += added
+                    r['trace_checks'] = checks
+                    if listed:
+                        for path in ('forged-rules.txt', TRACE_RULES_COPY, name):
+                            if (folder / path).exists():
+                                r['artifacts'].append({'path': os.path.join(os.path.dirname(result), path),
+                                                       'sha256': hashlib.sha256((folder / path).read_bytes()).hexdigest()})
+                receipt = self.edit_receipt(change)
+                try:
+                    self.assert_forgery_refused(result, receipt, 'output.txt records no trace rules the runner checked')
+                finally:
+                    (self.root / result).write_text(json.dumps(original))
+                self.assertEqual(history_flow(self.root), self.honest_history)
+
+    def test_runner_probe_results_appended_to_a_flow_without_probes_are_invalid(self):
+        # sweep N01 (append): no probes ran, so output.txt names none. A probes.json in the runner's shape added
+        # to the folder and listed with its hash, outcome_checks equal to it and a passing probe assertion must not
+        # make the receipt valid.
+        result = self.cover_only_s1()
+        folder = self.root / os.path.dirname(result)
+        record = {'checked_by': 'runner', 'probes_sha256': '0' * 64, 'claimed_by_test_only': [],
+                  'probes': [{'id': 'p', 'kind': 'file', 'backs': 'G1-C1', 'verdict': 'pass', 'before': None,
+                              'after': {'held': True, 'observed': 'y', 'error': None}}]}
+        (folder / 'probes.json').write_text(json.dumps(record))
+
+        def change(r):
+            r['assertions'].append({'expected': 'runner probe p (file) backs: G1-C1', 'observed': 'pass: y',
+                                    'passed': True, 'source': 'runner', 'probe_id': 'p'})
+            r['outcome_checks'] = record
+            r['artifacts'].append({'path': os.path.join(os.path.dirname(result), 'probes.json'),
+                                   'sha256': hashlib.sha256((folder / 'probes.json').read_bytes()).hexdigest()})
+        receipt = self.edit_receipt(change)
+        self.assert_forgery_refused(result, receipt, 'output.txt records no probes the runner ran')
 
 
 class ProbeReceiptForgeryTest(unittest.TestCase):

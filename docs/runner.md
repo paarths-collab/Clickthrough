@@ -603,7 +603,14 @@ writes anything: one line with the trace rules file, trace file and rules hash
 when the flow declares `trace_rules`, and one line when probes run. Those
 results must then be in `result.json`: a receipt whose `trace_checks` were
 dropped or name another rules hash, or whose probe results were dropped with
-`probes.json` deleted and unlisted too, is invalid evidence. Trace-rule results
+`probes.json` deleted and unlisted too, is invalid evidence. Runner results
+need those lines as well: runner trace-rule results or `trace_checks` in a
+receipt whose `output.txt` names no trace rules, or runner probe results,
+`outcome_checks` or a runner `probes.json` in one whose `output.txt` names no
+probes, are invalid evidence, whatever rules, trace or `probes.json` sit in
+the receipt folder (listed among the artifacts or not). So a flow without
+`trace_rules` or probes cannot gain runner results, or the `case_ids` they
+carry, after the run. Trace-rule results
 are recomputed from the copy of the rules file `ct.py run` keeps in the receipt
 folder (`runner-trace-rules.txt`, hashed among the artifacts) when it has the
 recorded rules hash, so editing or deleting the project's rules file after the
@@ -623,9 +630,11 @@ and the guard catch; an edit of the trace file when its name has an extension
 the runner does not hash (it is listed among the artifacts only as `.json`,
 `.jsonl`, `.txt`, `.log` and the other artifact types); and, in receipts
 recorded before `output.txt` named the runner's own checks, trace-rule results
-dropped together with `trace_checks`, a forged rules hash, and probe results
-dropped together with `probes.json` and its listing, which only the gate's
-`trace_rules` and `probes` checks of the flow's current receipt refuse.
+dropped together with `trace_checks`, and probe results dropped together with
+`probes.json` and its listing, which only the gate's `trace_rules` and
+`probes` checks of the flow's current receipt refuse. Such a receipt whose
+runner results are still there is invalid evidence (nothing the run hashed
+says the runner checked them): rerun the flow.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
 group, exits 130 and records no result. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so

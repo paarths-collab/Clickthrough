@@ -253,6 +253,12 @@ rules hash) and probes it checks into `output.txt` before the test starts, so
 trace-rule or probe results dropped from `result.json` (with `probes.json` and
 its listing deleted too), or a forged rules hash that would skip the
 recompute, make the receipt invalid in the history as well as at the gate.
+Runner trace-rule or probe results (with `trace_checks`, `outcome_checks` or a
+runner `probes.json`) in a receipt whose `output.txt` does not record that the
+runner checked them are invalid too, so appending them to a flow without
+`trace_rules` or probes no longer adds `case_ids` nobody observed. Receipts
+recorded before `output.txt` carried those lines and that hold runner results
+are therefore invalid evidence: rerun those flows.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A

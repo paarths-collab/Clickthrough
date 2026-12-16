@@ -966,7 +966,8 @@ def run_trace_rules(root, spec, evidence_dir, rules_sha256, rules_path=None, kee
 # ct.py run writes what it checks itself after the test into output.txt, right after the Command line and before
 # the test writes anything: the trace rules with the hash of the rules file, and whether probes run. output.txt is
 # hashed among the artifacts, so a receipt cannot drop these results, or claim another rules hash, by editing
-# result.json alone (recorded_assertions_problem). Receipts recorded before this have no such lines.
+# result.json alone (recorded_assertions_problem), nor add runner results the runner never recorded checking.
+# Receipts recorded before this have no such lines, so runner results in them are not taken as evidence.
 TRACE_HEADER = 'Clickthrough: the runner checks trace rules '
 PROBES_HEADER = 'Clickthrough: the runner checks probes and keeps their results in probes.json'
 
@@ -2193,7 +2194,7 @@ def runner_assertions_problem(root, receipt, folder, result, extra, declared=(No
     in probes.json that ran, which must equal outcome_checks), and, only when every assertion passed but the command
     did not exit 0, the failed exit-code assertion with nothing but expected, observed and passed. declared is what
     output.txt says the runner checked (runner_checks_declared): those results must be there, with the rules hash
-    it names."""
+    it names, and no runner result (trace_checks, outcome_checks, a runner probes.json) it does not name."""
     code = receipt.get('exit_code')
     declared_trace, declared_probes = declared
     trace, probes, rest = [], [], list(extra)
@@ -2204,20 +2205,28 @@ def runner_assertions_problem(root, receipt, folder, result, extra, declared=(No
     if rest and (rest != [{'expected': EXIT_ASSERTION, 'observed': f'exit {code}', 'passed': False}] or code == 0
                  or not all(a.get('passed') is True for a in result[:-1])):
         return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
+    # Runner results exist only where output.txt (hashed) records, from before the test started, that the runner
+    # checks them. Without that line nothing the receipt folder holds can back them: a rules file, trace or
+    # probes.json added afterwards (or a runner result appended in result.json) would add coverage nobody observed.
+    if declared_trace is None and (trace or receipt.get('trace_checks') is not None):
+        return ('it has runner trace-rule results, but output.txt records no trace rules the runner checked (ct.py '
+                'run records them before the test starts)')
+    if not declared_probes and (probes or receipt.get('outcome_checks') is not None
+                                or _runner_probes_kept(root, receipt, folder)):
+        return ('it has runner probe results, but output.txt records no probes the runner ran (ct.py run records '
+                'them before the test starts)')
     if declared_trace is not None:
         checks = receipt.get('trace_checks')
         if not isinstance(checks, dict) or {k: checks.get(k) for k in ('rules', 'file', 'rules_sha256')} != declared_trace:
             return ('its trace_checks are not the trace rules output.txt records the runner checked (rules file, trace '
                     'file and rules hash)')
-    if trace or receipt.get('trace_checks') is not None or declared_trace is not None:
+    if declared_trace is not None:
         problem = _trace_checks_problem(root, receipt, folder, trace)
         if problem:
             return problem
-    # probes.json the runner kept means the run had probe results: dropping them together with outcome_checks does
-    # not skip the comparison (a probes.json the test wrote itself, with no runner record, is the test's own file).
-    # output.txt saying the runner ran probes means the same, even with probes.json gone from the folder and the list.
-    if probes or receipt.get('outcome_checks') is not None or declared_probes \
-            or _runner_probes_kept(root, receipt, folder):
+    # output.txt saying the runner ran probes means the run had probe results, even with probes.json gone from the
+    # folder and the list.
+    if declared_probes:
         return _probe_checks_problem(root, receipt, folder, probes)
     return None
 
