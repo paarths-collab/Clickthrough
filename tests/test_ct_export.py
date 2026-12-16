@@ -310,13 +310,17 @@ class BrowserRunExportTest(unittest.TestCase):
     def test_a_sibling_whose_name_goes_on_with_any_character_is_not_shared_as_the_home_or_project(self):
         # Sweep N102: the whole-folder guard stopped only at letters, digits, . and -, so a sibling named
         # "<project> copy", "<project> (1)", "al+work" or "al@corp" was shared as <project> copy/secret-client/... and
-        # the absolute path scrub no longer saw the private folders under it.
+        # the absolute path scrub no longer saw the private folders under it; so was "<project>, Inc" or "al. copy",
+        # whose closing punctuation was taken for the end of the folder.
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
             home = Path(users).resolve() / 'al'
             home.mkdir()
             project = Path(tmp).resolve()
             siblings = [f'{project} copy', f'{project} (1)', f'{project}+old', f'{home}+work', f'{home}@corp',
-                        f'{home}~old', f'{home}=x', f'{home},bak', f'{home}(1)', f"{home}'s", f'{home} my old copy']
+                        f'{home}~old', f'{home}=x', f'{home},bak', f'{home}(1)', f"{home}'s", f'{home} my old copy',
+                        # Closing punctuation, then spaced words that go on with a / (sweep N102 repair).
+                        f'{project}, Inc', f'{project}. copy', f'{project}) bak', f'{home}, old', f'{home}. copy',
+                        f'{home}! copy', f'{home}: old', f'{home}.. x', f'{home}? x', f'{home}. my old copy']
             data = summary(tmp)
             data['flows'][0]['error'] = 'h1 not found; ' + '; '.join(
                 f'see {s}/secret-client-{n}/contract.txt' for n, s in enumerate(siblings))
@@ -330,6 +334,24 @@ class BrowserRunExportTest(unittest.TestCase):
             self.assertNotIn(str(project), text)
             self.assertNotIn('contract', text)
             self.assertIn('- slow; in <home>/x.txt, (<project>), "<home>" and <project>.', text)
+
+    def test_a_project_in_the_home_followed_by_a_quoted_path_is_still_the_project(self):
+        # Sweep N102 repair: closing punctuation ends the project only when no spaced words go on with a /; a quoted
+        # path that follows is a path of its own, not more of the project's name.
+        with tempfile.TemporaryDirectory() as users:
+            home = Path(users).resolve() / 'al'
+            project = home / 'proj'
+            project.mkdir(parents=True)
+            data = summary(project)
+            data['flows'][0]['error'] = f'h1 not found; see {project}, Inc/secret-client/contract.pdf'
+            data['flows'][0]['warnings'] = [f'slow; in ({project}), "{home}/x.txt" and {project}.']
+            folder = self.project(project, data)
+            out = export(project, '--from-browser-run', folder, '--out', 'a.md', home=str(home))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (project / 'a.md').read_text()
+            self.assertNotIn('<project>, Inc', text)
+            self.assertNotIn(users, text)
+            self.assertIn('- slow; in (<project>), "<home>/x.txt" and <project>.', text)
 
     @unittest.skipUnless(os.path.isdir(str(Path(tempfile.gettempdir()).resolve()).swapcase()),
                          'needs a case-insensitive disk (macOS, Windows)')

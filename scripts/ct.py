@@ -834,24 +834,31 @@ MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 
 # is a page of the product.
 EMBEDDED_PATH = re.compile(rf"""/(?:{'|'.join(sorted(MACHINE_ROOTS))})/{_PATH_CHARS}*""")
 URL_WITH_HOST = re.compile(r'[A-Za-z][\w+.-]*://[^/\s]+')
-# What follows a scrubbed path and still belongs to it: an attached remainder after a bracket or comma
-# (<local path>[tenant]/page.tsx), or spaced words that go on with a / ((acme-merger)/client/app.js).
-PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)')
 # Punctuation that may end a folder named in text (/home/al, or "/home/al") without being part of its name.
 _CLOSERS = frozenset(')]}>\'"`.,;:!?')
+# Spaced words that go on with a /: more of a folder whose name has spaces (/home/al copy/x, /home/al, Inc/x), not
+# a quoted or bracketed path of its own ("/home/al" and ("/tmp/x")).
+_GOES_ON = rf'''(?:(?:\s+{_PATH_WORD})+/|\s+(?!\S*://)(?![("'`<\[{{]+/)[^\s/]\S*/)'''
+# What follows a scrubbed path and still belongs to it: an attached remainder after a bracket or comma
+# (<local path>[tenant]/page.tsx), spaced words that go on with a / ((acme-merger)/client/app.js), or closing
+# punctuation and spaced words that go on with a / (<local path>, Inc/client/a.pdf, <local path>) bak/client/a.txt).
+_SPACED_TAIL = r'(?:\s+(?!\S*://)[^\s/]\S*/\S*)*'
+PATH_TAIL = re.compile(rf'<local path>(\S*/\S*)?({_SPACED_TAIL})'
+                       rf'([{re.escape("".join(sorted(_CLOSERS)))}]+(?:\s+{_PATH_WORD})*\s+(?!\S*://)[^\s/]\S*/\S*{_SPACED_TAIL})?')
 
 
 def folder_ends(text, end):
     """Whether a folder named in text ends at end rather than going on as a longer name (/home/al in /home/alice,
     /home/al+work/x, /home/al (1)/x or /home/al copy/x): at a /, at the end of the text, at closing punctuation
-    that is all that is left of its word (/home/al), or "/home/al".), or at a space when the following spaced words
-    do not go on with a /."""
+    that is all that is left of its word (/home/al), or "/home/al".), or at a space, in both cases only when the
+    following spaced words do not go on with a / (/home/al, Inc/x or /home/al. copy/x name a sibling)."""
     rest = text[end:]
     if not rest or rest[0] == '/':
         return True
     if rest[0].isspace():
-        return not (re.match(rf'(?:\s+{_PATH_WORD})+/', rest) or re.match(r'\s+(?!\S*://)[^\s/]\S*/', rest))
-    return all(c in _CLOSERS for c in rest.split(None, 1)[0])
+        return not re.match(_GOES_ON, rest)
+    word = rest.split(None, 1)[0]
+    return all(c in _CLOSERS for c in word) and not re.match(_GOES_ON, rest[len(word):])
 
 
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
