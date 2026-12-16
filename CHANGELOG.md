@@ -189,6 +189,10 @@ copies the gate verdict. It is not an OS service and starts only when someone
 runs it. `ct-parallel.py --stop-on-change` stops a batch when the product or a
 flow's test inputs change while it runs; it never records or removes a receipt.
 `ct-new-run.py --keep-current` creates a run without moving `runs/CURRENT`.
+The watcher refuses to write through a symlinked `runs/watch` folder, lock or
+batch output; a file vanishing while the tree is hashed, or a half-edited
+flows.yaml under `--select all`, is an `error` cycle (exit 2), not a crash; and
+saving a `changed_by_batch` file again, even unchanged, tests it.
 
 A target can declare `isolation:` in flows.yaml. With `env` (required, any OS)
 the test command `ct.py run` starts gets only the listed variables, the base

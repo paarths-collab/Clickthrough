@@ -19,6 +19,7 @@ Two levels:
 - `exact_state(root)` is the product fingerprint receipts record plus a digest of
   the audit inputs that make a receipt stale. A flow's `status`, `last_run` and
   `finding` are left out, so a runner writing its result never counts as a change.
+  A file that vanishes while it is read makes it read the tree again.
 
 `changed_paths(before, after)` names the paths whose entry differs between two
 scans. It says what changed, never who changed it.
@@ -29,6 +30,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ct_core import (content_digest, identity, own_path, product_files, read_registry,  # noqa: E402
@@ -195,9 +197,22 @@ def audit_digest(root, registry=None):
     return h.hexdigest()
 
 
+# How often exact_state reads the tree again when a file vanished (or was replaced) while it was read.
+EXACT_ATTEMPTS = 5
+
+
 def exact_state(root):
-    """{'product_sha256', 'audit_sha256'}: the product fingerprint receipts record, and audit_digest."""
-    return {'product_sha256': identity(root)['product_sha256'], 'audit_sha256': audit_digest(root)}
+    """{'product_sha256', 'audit_sha256'}: the product fingerprint receipts record, and audit_digest.
+    A file deleted or replaced between being listed and being read (an editor's temporary file, a build) is
+    an OSError from the reader: the tree is still moving, so it is read again a moment later. Only when it
+    keeps failing is the OSError raised."""
+    for attempt in range(EXACT_ATTEMPTS):
+        try:
+            return {'product_sha256': identity(root)['product_sha256'], 'audit_sha256': audit_digest(root)}
+        except OSError:
+            if attempt == EXACT_ATTEMPTS - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
 
 
 def compare(before, after):
