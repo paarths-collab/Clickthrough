@@ -34,6 +34,17 @@ def history_flow(root):
     return flow['valid_receipts'], flow['passes']
 
 
+def rewrite_runner_lines(lines, how):
+    """Python a test starts with to put `lines` (runner header lines, without the Command line) in place of the
+    runner's lines at the start of output.txt, its stdout: by seeking its stdout back to the start ('seek') or by
+    opening the file by path ('path')."""
+    return ("import os as _o\n"
+            "_p = _o.path.join(_o.environ['CT_EVIDENCE_DIR'], 'output.txt')\n"
+            "_new = (open(_p).readline() + " + repr(''.join(line + '\n' for line in lines)) + ").encode()\n"
+            + ("_o.lseek(1, 0, 0)\n_o.write(1, _new)\n" if how == 'seek' else
+               "with open(_p, 'r+b') as _f:\n    _f.write(_new)\n"))
+
+
 def mark_pass(root):
     registry_path = Path(root) / '.clickthrough/flows.yaml'
     registry = yaml.safe_load(registry_path.read_text())
@@ -376,6 +387,90 @@ class FailClosedReceiptTest(unittest.TestCase):
         receipt = self.edit_receipt(change)
         self.assert_forgery_refused(result, receipt, 'output.txt records no probes the runner ran')
 
+    def test_a_test_that_rewrites_the_runner_lines_cannot_back_appended_trace_results(self):
+        # sweep N01 (append): the test's stdout is output.txt. Seeking it back to the start, or opening the file by
+        # path, let the test put a runner trace line of its own in place of the runner's (the flow declares no
+        # trace_rules), so runner trace results appended to result.json alone looked recorded. ct.py run now
+        # appends to output.txt, and when the test rewrote the runner lines it writes them again and records the run
+        # as a failure (REWRITTEN_ASSERTION), which an edit of result.json alone cannot drop.
+        from ct_core import (run_trace_rules, runner_checks_declared, RUNNER_END, RUNNER_LINES_REWRITTEN,
+                             REWRITTEN_ASSERTION, TRACE_HEADER)
+        rules = yaml.safe_dump({'rules': [{'id': 'X', 'kind': 'must_not_call', 'tool': 'nothing_ever',
+                                           'case_ids': ['G1-C1']}]}).encode()
+        sha = hashlib.sha256(rules).hexdigest()
+        forged = TRACE_HEADER + json.dumps({'rules': 'FORGEDRULES', 'file': 't.jsonl', 'rules_sha256': sha},
+                                           sort_keys=True)
+        for how in ('seek', 'path'):
+            with self.subTest(how=how):
+                if how == 'path':
+                    self.setUp()
+                test = self.root / 'clickthrough-tests/F1.py'
+                test.write_text(rewrite_runner_lines([forged, RUNNER_END], how) + test.read_text().replace(
+                    "'case_ids':['S1-C1','G1-C1']", "'case_ids':['S1-C1']"))
+                out = self.run_flow()
+                result = self.flow()['last_run']['result']
+                rel = os.path.dirname(result)
+                folder = self.root / rel
+                transcript = (folder / 'output.txt').read_text()
+                command = transcript.split('\n', 1)[0]
+                self.assertIn(forged, transcript)  # the test did write its line ...
+                self.assertEqual(runner_checks_declared(transcript), (None, False, how == 'path'))  # ... not there
+                if how == 'seek':
+                    # Appended: the runner's lines stay first, and the run is an honest pass.
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertTrue(transcript.startswith(f'{command}\n{RUNNER_END}\n{command}\n{forged}\n'), transcript)
+                    self.assertEqual(history_flow(self.root), (2, 2))
+                else:
+                    # Rewritten by path: written again, the run recorded as a valid failure.
+                    self.assertEqual(out.returncode, 1, out.stderr)
+                    self.assertIn('rewrote the runner lines', out.stderr)
+                    self.assertTrue(transcript.startswith(
+                        f'{command}\n{RUNNER_LINES_REWRITTEN}\n{RUNNER_END}\n{command}\n{forged}\n'), transcript)
+                    self.assertEqual(self.receipt()['status'], 'fail')
+                    self.assertEqual(self.receipt()['assertions'][-1], REWRITTEN_ASSERTION)
+                    self.assertIsNone(recorded_assertions_problem(self.root, self.receipt(), result))
+                    self.assertEqual(history_flow(self.root), (2, 1))
+                (folder / 'forged-rules.txt').write_bytes(rules)
+                (folder / 't.jsonl').write_text(json.dumps({'type': 'tool_call', 'name': 'search'}) + '\n')
+                added, checks = run_trace_rules(self.root, {'rules': os.path.join(rel, 'forged-rules.txt'),
+                                                            'file': 't.jsonl'}, folder, sha)
+                checks['rules'] = 'FORGEDRULES'
+
+                def change(r):
+                    r['assertions'] = [a for a in r['assertions'] if a != REWRITTEN_ASSERTION] + added
+                    r['trace_checks'] = checks
+                    r['status'] = 'pass'
+                    for name in ('forged-rules.txt', TRACE_RULES_COPY, 't.jsonl'):
+                        if (folder / name).exists():
+                            r['artifacts'].append({'path': os.path.join(rel, name),
+                                                   'sha256': hashlib.sha256((folder / name).read_bytes()).hexdigest()})
+                receipt = self.edit_receipt(change)
+                mark_pass(self.root)
+                self.assert_forgery_refused(result, receipt, 'output.txt records that the test rewrote the runner lines'
+                                            if how == 'path' else 'output.txt records no trace rules the runner checked')
+
+    def test_the_rewritten_runner_lines_failure_cannot_be_dropped_or_added(self):
+        # sweep N01: the failure ct.py run records for rewritten runner lines is bound to output.txt both ways.
+        from ct_core import PROBES_HEADER, RUNNER_END, REWRITTEN_ASSERTION
+        test = self.root / 'clickthrough-tests/F1.py'
+        original_test = test.read_text()
+        test.write_text(rewrite_runner_lines([PROBES_HEADER, RUNNER_END], 'path') + original_test)
+        self.assertEqual(self.run_flow().returncode, 1)
+        result = self.flow()['last_run']['result']
+        receipt = self.edit_receipt(lambda r: r.update(
+            status='pass', assertions=[a for a in r['assertions'] if a != REWRITTEN_ASSERTION]))
+        mark_pass(self.root)
+        self.assertIn('output.txt records that the test rewrote the runner lines',
+                      recorded_assertions_problem(self.root, receipt, result) or '')
+        code, data = self.gate()
+        self.assertNotEqual((code, data['verdict']), (0, 'READY'), data)
+        # An honest run's receipt with the failure added (its output.txt records no rewrite) is invalid too.
+        test.write_text(original_test)
+        self.assertEqual(self.run_flow().returncode, 0)
+        result = self.flow()['last_run']['result']
+        receipt = self.edit_receipt(lambda r: r.update(status='fail', assertions=r['assertions'] + [REWRITTEN_ASSERTION]))
+        self.assertIn('neither the test', recorded_assertions_problem(self.root, receipt, result) or '')
+
     def test_runner_results_need_a_flow_that_declares_them_even_with_output_txt_rehashed(self):
         # sweep N01 (append): with output.txt itself rewritten to carry runner header lines and rehashed, the gate
         # still refuses runner trace or probe results for a flow (pinned by flow_sha256) that declares no
@@ -521,6 +616,38 @@ class ProbeReceiptForgeryTest(unittest.TestCase):
         self.assertTrue(self.errors())
         self.assertEqual(history_flow(self.root), (0, 0))
 
+    def test_probe_results_dropped_after_the_test_rewrote_the_runner_lines_are_invalid(self):
+        # sweep N01: the lying test (the probes fail) rewrites output.txt's runner lines without the probes line,
+        # by seeking its stdout or by opening it by path; then the probe results, outcome_checks, probes.json and
+        # its listing are dropped and the receipt flipped to pass.
+        from ct_core import RUNNER_END
+        for how in ('seek', 'path'):
+            with self.subTest(how=how):
+                self.setUp()
+                self.project(self.probes())
+                test = self.root / 'clickthrough-tests/F1.py'
+                test.write_text(rewrite_runner_lines([RUNNER_END], how) + test.read_text())
+                self.assertEqual(self.run_ct(mode='lie').returncode, 1)
+                self.assertEqual(self.errors(), [])  # an honest failure
+                result = self.flow()['last_run']['result']
+                relative = os.path.join(os.path.dirname(result), 'probes.json')
+                (self.root / relative).unlink()
+
+                def drop(r):
+                    r.pop('outcome_checks')
+                    r['assertions'] = [a for a in r['assertions'] if 'probe_id' not in a
+                                       and 'rewrote' not in str(a.get('observed'))]
+                    r['artifacts'] = [a for a in r['artifacts'] if os.path.normpath(a['path']) != relative]
+                self.forge_pass(drop)
+                registry_path = self.root / '.clickthrough/flows.yaml'
+                registry = yaml.safe_load(registry_path.read_text())
+                last = registry['flows'][0]['last_run']
+                last['evidence'] = [e for e in last['evidence'] if os.path.normpath(e) != relative]
+                registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+                self.assertIsNotNone(recorded_assertions_problem(self.root, self.receipt(), result))
+                self.assertTrue(self.errors())
+                self.assertEqual(history_flow(self.root), (0, 0))
+
 
 class TraceReceiptForgeryTest(unittest.TestCase):
     """A run that broke a trace rule cannot be edited into a pass in result.json alone."""
@@ -601,6 +728,30 @@ class TraceReceiptForgeryTest(unittest.TestCase):
         self.assertIn('trace_checks are not the trace rules output.txt records',
                       recorded_assertions_problem(self.root, receipt, result) or '')
         self.assertEqual(history_flow(self.root), (0, 0))
+
+    def test_trace_results_dropped_after_the_test_rewrote_the_runner_lines_are_invalid(self):
+        # sweep N01: the test breaks NO-DELETE and rewrites output.txt's runner lines without the trace line (by
+        # seeking its stdout or opening it by path); then the trace results and trace_checks are dropped and the
+        # receipt flipped to pass. It must not count as a valid pass in history (nor reach READY after an honest
+        # run of the unchanged test).
+        from ct_core import RUNNER_END
+        for how in ('seek', 'path'):
+            with self.subTest(how=how):
+                self.setUp()
+                test = self.root / 'clickthrough-tests/F1.py'
+                test.write_text(rewrite_runner_lines([RUNNER_END], how) + test.read_text())
+                out, receipt = self.run_flow('search,delete_all')
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertEqual(self.errors(), [])  # an honest failure
+                receipt['assertions'] = [a for a in receipt['assertions'] if a.get('source') != 'runner'
+                                         and 'rewrote' not in str(a.get('observed'))]
+                receipt.pop('trace_checks')
+                receipt['status'] = 'pass'
+                result = self.flow()['last_run']['result']
+                (self.root / result).write_text(json.dumps(receipt))
+                mark_pass(self.root)
+                self.assertIsNotNone(recorded_assertions_problem(self.root, receipt, result))
+                self.assertEqual(history_flow(self.root), (0, 0))
 
     def test_a_trace_rule_result_appended_to_a_pass_is_invalid(self):
         out, receipt = self.run_flow('search')

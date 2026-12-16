@@ -973,28 +973,37 @@ PROBES_HEADER = 'Clickthrough: the runner checks probes and keeps their results 
 # Always the last runner line, even when the runner checks nothing itself: the test's output starts after it, so a
 # test that prints TRACE_HEADER or PROBES_HEADER cannot pass its line off as the runner's (runner_checks_declared).
 RUNNER_END = 'Clickthrough: the test output follows'
+# The test's stdout is output.txt, which it can also open by path or seek back in: ct.py run compares the file's
+# start with what it wrote once the test is done and, when the test rewrote it, writes its own lines again with this
+# one before RUNNER_END, keeps what the file held after them, and records REWRITTEN_ASSERTION as a failure.
+RUNNER_LINES_REWRITTEN = 'Clickthrough: the test rewrote the runner lines above; ct.py run wrote them again'
+REWRITTEN_ASSERTION = {'expected': 'the runner lines in output.txt stay as ct.py run wrote them',
+                       'observed': 'the test rewrote them', 'passed': False}
 
 
 def runner_probes_planned(probes):
     return bool(probes and (probes['probes'] or probes['claims']))
 
 
-def runner_checks_header(trace_spec, rules_sha256, probes):
+def runner_checks_header(trace_spec, rules_sha256, probes, rewritten=False):
     lines = ''
     if trace_spec is not None:
         lines += TRACE_HEADER + json.dumps({'rules': trace_spec['rules'], 'file': trace_spec['file'],
                                             'rules_sha256': rules_sha256}, sort_keys=True) + '\n'
     if runner_probes_planned(probes):
         lines += PROBES_HEADER + '\n'
+    if rewritten:
+        lines += RUNNER_LINES_REWRITTEN + '\n'
     return lines + RUNNER_END + '\n'
 
 
 def runner_checks_declared(text):
-    """(trace, probes) from the lines ct.py run wrote after the Command line of output.txt: trace is the
-    {rules, file, rules_sha256} it checked (None when none), probes whether it ran probes. Those lines count only
-    when RUNNER_END follows them: without it (a receipt from before it, or lines the test printed itself) the
-    runner recorded no checks, so (None, False)."""
-    lines = text.split('\n')[1:4]
+    """(trace, probes, rewritten) from the lines ct.py run wrote after the Command line of output.txt: trace is the
+    {rules, file, rules_sha256} it checked (None when none), probes whether it ran probes, rewritten whether the
+    test rewrote those lines (RUNNER_LINES_REWRITTEN). Those lines count only when RUNNER_END follows them: without
+    it (a receipt from before it, or lines the test printed itself) the runner recorded no checks, so
+    (None, False, False)."""
+    lines = text.split('\n')[1:5]
     trace = None
     if lines and lines[0].startswith(TRACE_HEADER):
         try:
@@ -1006,9 +1015,27 @@ def runner_checks_declared(text):
     probes = bool(lines) and lines[0] == PROBES_HEADER
     if probes:
         lines.pop(0)
+    rewritten = bool(lines) and lines[0] == RUNNER_LINES_REWRITTEN
+    if rewritten:
+        lines.pop(0)
     if not lines or lines[0] != RUNNER_END:
-        return None, False
-    return trace, probes
+        return None, False, False
+    return trace, probes, rewritten
+
+
+def keep_runner_lines(path, runner_lines, rewritten_lines):
+    """After the test: the runner lines (`runner_lines`, the Command line and runner_checks_header) that output.txt
+    at `path` must still start with. When the test rewrote them (its stdout is that file, which it can seek in or
+    open by path), output.txt is replaced by `rewritten_lines` (the same with RUNNER_LINES_REWRITTEN) followed by
+    everything the file held. Returns (rewritten, the bytes output.txt must now start with)."""
+    data = Path(path).read_bytes()
+    if data.startswith(runner_lines.encode('utf-8')):
+        return False, runner_lines.encode('utf-8')
+    # A new file in place of the old one: a process still holding the old one open cannot write into it.
+    temporary = Path(str(path) + '.runner')
+    temporary.write_bytes(rewritten_lines.encode('utf-8') + data)
+    os.replace(temporary, path)
+    return True, rewritten_lines.encode('utf-8')
 
 
 def runner_results_flow_problem(flow, receipt):
@@ -2221,7 +2248,7 @@ def recorded_assertions_problem(root, receipt, result_path):
     return runner_assertions_problem(root, receipt, folder, result, extra, runner_checks_declared(transcript))
 
 
-def runner_assertions_problem(root, receipt, folder, result, extra, declared=(None, False)):
+def runner_assertions_problem(root, receipt, folder, result, extra, declared=(None, False, False)):
     """Why the assertions ct.py run appended after the test's own disagree with what it recorded, or None.
 
     In order: the trace-rule results (source "runner", recomputed from the trace file in the receipt folder and the
@@ -2229,16 +2256,22 @@ def runner_assertions_problem(root, receipt, folder, result, extra, declared=(No
     in probes.json that ran, which must equal outcome_checks), and, only when every assertion passed but the command
     did not exit 0, the failed exit-code assertion with nothing but expected, observed and passed. declared is what
     output.txt says the runner checked (runner_checks_declared): those results must be there, with the rules hash
-    it names, and no runner result (trace_checks, outcome_checks, a runner probes.json) it does not name."""
+    it names, and no runner result (trace_checks, outcome_checks, a runner probes.json) it does not name. When it
+    says the test rewrote the runner lines, REWRITTEN_ASSERTION takes the exit-code assertion's place, and must be
+    there."""
     code = receipt.get('exit_code')
-    declared_trace, declared_probes = declared
+    declared_trace, declared_probes, rewritten = (tuple(declared) + (False,))[:3]
     trace, probes, rest = [], [], list(extra)
     while rest and rest[0].get('source') == 'runner' and 'probe_id' not in rest[0]:
         trace.append(rest.pop(0))
     while rest and rest[0].get('source') == 'runner' and 'probe_id' in rest[0]:
         probes.append(rest.pop(0))
-    if rest and (rest != [{'expected': EXIT_ASSERTION, 'observed': f'exit {code}', 'passed': False}] or code == 0
-                 or not all(a.get('passed') is True for a in result[:-1])):
+    if rewritten:
+        if rest != [REWRITTEN_ASSERTION]:
+            return ('output.txt records that the test rewrote the runner lines, but result.json does not record that '
+                    'as the failure ct.py run records')
+    elif rest and (rest != [{'expected': EXIT_ASSERTION, 'observed': f'exit {code}', 'passed': False}] or code == 0
+                   or not all(a.get('passed') is True for a in result[:-1])):
         return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
     # Runner results exist only where output.txt (hashed) records, from before the test started, that the runner
     # checks them. Without that line nothing the receipt folder holds can back them: a rules file, trace or

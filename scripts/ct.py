@@ -37,6 +37,7 @@ _no_bytecode_in_project(sys.argv[1:])
 import argparse
 import atexit
 import contextlib
+import hashlib
 import signal
 from datetime import datetime, timezone
 import json
@@ -56,7 +57,7 @@ try:
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
-                         runner_checks_header, runner_probes_planned)
+                         runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -619,18 +620,21 @@ def main():
         # Before the test: each probe's expected state must be absent, or it proves nothing.
         before = ct_probe.run_phase(root, probes, 'before') if probes else {}
         output = attempt / 'output.txt'
-        stream = output.open('w')
+        # Appending: the test's writes to its stdout land after the runner's lines even if it seeks back to the
+        # start (keep_runner_lines checks the file afterwards, for a test that opens it by path).
+        stream = output.open('a')
     except BaseException:
         if isolation:
             isolation.close()  # the private TMPDIR is removed on every path
         raise
+    command_line = 'Command: ' + json.dumps(command) + '\n'
+    runner_lines = command_line + runner_checks_header(trace_spec, rules_hash, probes)
     with stream:
         process = None
         try:
-            stream.write('Command: ' + json.dumps(command) + '\n')
             # What the runner itself checks after the test, in the hashed transcript before the test writes to it,
             # so a receipt whose runner results were dropped or edited shows (ct_core.runner_checks_declared).
-            stream.write(runner_checks_header(trace_spec, rules_hash, probes))
+            stream.write(runner_lines)
             stream.flush()
             # Held while starting, so a stop cannot land after the test started but
             # before `process` names it; the test itself starts with signals unblocked.
@@ -669,6 +673,10 @@ def main():
                 isolation.close()
         # The exit code in the hashed transcript too, so an edit of result.json alone shows.
         stream.write(f'\nClickthrough: the command exited with code {code}\n')
+    # The runner's lines must still open output.txt: a test that rewrote them (to claim checks the runner did not
+    # run, or to hide ones it did) gets them written again, and its run is a recorded failure.
+    rewritten, kept_lines = keep_runner_lines(
+        output, runner_lines, command_line + runner_checks_header(trace_spec, rules_hash, probes, rewritten=True))
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
@@ -710,12 +718,24 @@ def main():
         checked, outcome = ct_probe.conclude(probes, before, after)
         assertions = assertions + checked
         atomic_json(attempt / 'probes.json', outcome)
+    if rewritten:
+        print('Clickthrough: the test rewrote the runner lines at the start of output.txt (its stdout); they were '
+              'written again and the run is recorded as a failure. A test must only append to its output',
+              file=sys.stderr)
+        assertions = assertions + [dict(REWRITTEN_ASSERTION)]
     status = 'pass' if code == 0 and all(a['passed'] for a in assertions) else 'fail'
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})
     paths = {str(output.relative_to(root)), *args.artifact}
     paths.update(str(p.relative_to(root)) for p in attempt.rglob('*') if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES)
     artifacts = hash_artifacts(root, paths)
+    # What was hashed must be what was checked: a process the test left outside its group could rewrite output.txt
+    # between the check above and the hashing.
+    kept = output.read_bytes()
+    if not kept.startswith(kept_lines) or not any(
+            a['path'] == str(output.relative_to(root)) and a['sha256'] == hashlib.sha256(kept).hexdigest()
+            for a in artifacts):
+        raise ValueError('output.txt changed while ct.py run hashed it; evidence retained, result not accepted')
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
                'test_support_sha256': support_hash,

@@ -124,7 +124,9 @@ probe assertions, `outcome_checks` or a runner `probes.json` added to a receipt
 whose `output.txt` does not record that probes ran make it invalid evidence,
 even when the added `probes.json` is listed with its hash. The line counts only
 when the runner's end line (`Clickthrough: the test output follows`) follows
-it, so a test that prints it itself does not count. The gate also refuses
+it, so a test that prints it itself does not count, and a test that rewrites
+the runner's lines in `output.txt` (its stdout) gets them written again and its
+run recorded as a failure (`docs/runner.md`). The gate also refuses
 probe results for a flow that declares no probes or claims, even with
 `output.txt` rewritten and rehashed. Rewriting `probes.json` and its hash as
 well, for a flow that has probes, is not detected here.

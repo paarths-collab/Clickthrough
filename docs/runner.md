@@ -604,7 +604,18 @@ when the flow declares `trace_rules`, one line when probes run, and always a
 last line, `Clickthrough: the test output follows`, after which the test's own
 output starts. Runner lines count only when that last line follows them, so a
 test that prints a runner line itself (its output comes after the end line)
-does not make its run look checked. Those results must then be in
+does not make its run look checked. The test's output is appended to
+`output.txt`, so seeking its stdout back to the start writes after the runner's
+lines too; and after the test exits `ct.py run` checks that the file still
+starts with exactly the lines it wrote. A test that rewrote them (by opening
+`output.txt` by path, for instance) gets them written again, with
+`Clickthrough: the test rewrote the runner lines above; ct.py run wrote them
+again` before the end line and everything the file held kept after it, and its
+run is recorded as a failure (`the runner lines in output.txt stay as ct.py run
+wrote them`), which `result.json` must keep: dropping it, or adding it to a run
+whose `output.txt` does not say so, makes the receipt invalid evidence. A file
+the runner sees changed again while it hashes it is not accepted as a result.
+Those results must then be in
 `result.json`: a receipt whose `trace_checks` were
 dropped or name another rules hash, or whose probe results were dropped with
 `probes.json` deleted and unlisted too, is invalid evidence. Runner results
@@ -640,7 +651,10 @@ does not declare, as above, but `ct-history.py` and the run comparison (`ct.py s
 read receipts without the flow they ran against and do not); a genuine
 `output.txt` from another run of the same flow put in place of the receipt's
 own, with its rules copy and trace, and rehashed (nothing compares its
-`Command:` line with the receipt's `command`); an edit of the trace file when its name has an extension
+`Command:` line with the receipt's `command`); a process the test left running
+outside its process group that rewrites `output.txt` after `ct.py run` has
+hashed it (the receipt is then invalid, not a forged pass, so a failure can
+drop out of the history that way); an edit of the trace file when its name has an extension
 the runner does not hash (it is listed among the artifacts only as `.json`,
 `.jsonl`, `.txt`, `.log` and the other artifact types); and, in receipts
 recorded before `output.txt` named the runner's own checks (and ended them
