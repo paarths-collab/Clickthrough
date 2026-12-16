@@ -909,14 +909,23 @@ class Shareable:
 
     def __init__(self, root, typed=(), keys=(), patterns=(), captures=()):
         self.keys, self.patterns = keys, patterns
-        # Capture names (F001/trace.zip) and their file names (trace.zip), longest first.
-        self.captures = sorted({n for name in captures for n in (name, Path(name).name)}, key=len, reverse=True)
         self.removed = {kind: 0 for kind, _ in SHAREABLE_CLASSES}
-        self.typed = sorted({v for v in typed if isinstance(v, str) and len(v.strip()) >= 2}, key=len, reverse=True)
-        self.env = sorted({v for k, v in os.environ.items() if k not in _ENV_KEPT and not k.startswith('LC_')
-                           and len(v) >= 8 and not re.match(r'[/~.\\]|[A-Za-z]:[\\/]', v) and ':/' not in v
-                           and re.search(r'[A-Za-z]', v)
-                           and v.lower() not in _COMMON_ACCOUNTS}, key=len, reverse=True)
+        # Capture names (F001/trace.zip) and their file names (trace.zip); typed text (a short value only as a whole
+        # word); the values of this environment's variables (not its paths, which go as paths).
+        captures = {n for name in captures for n in (name, Path(name).name)}
+        typed = {v for v in typed if isinstance(v, str) and len(v.strip()) >= 2}
+        env = {v for k, v in os.environ.items() if k not in _ENV_KEPT and not k.startswith('LC_') and len(v) >= 8
+               and not re.match(r'[/~.\\]|[A-Za-z]:[\\/]', v) and ':/' not in v and re.search(r'[A-Za-z]', v)
+               and v.lower() not in _COMMON_ACCOUNTS}
+
+        def any_of(values, word=lambda v: False):
+            alternatives = [rf'(?<!\w){re.escape(v)}(?!\w)' if word(v) else re.escape(v)
+                            for v in sorted(values, key=len, reverse=True)]
+            return re.compile('|'.join(alternatives)) if alternatives else None
+        self.known = [(kind, pattern, shown) for kind, pattern, shown in (
+            ('path', any_of(captures), '<private capture>'),
+            ('entered', any_of(typed, lambda v: len(v) < 6), '<entered text>'),
+            ('env', any_of(env), '<redacted>')) if pattern]
         home = Path.home()
         names = {('<user>', n) for n in (home.name, os.environ.get('USER'), os.environ.get('LOGNAME'),
                                           os.environ.get('USERNAME')) if n}
@@ -928,8 +937,10 @@ class Shareable:
             host = socket.gethostname()
             names |= {('<host>', host), ('<host>', host.split('.')[0])}
         names.add(('<project>', Path(root).resolve().name))
-        self.names = sorted({(label, n) for label, n in names if len(n) >= 2 and n.lower() not in _COMMON_ACCOUNTS},
-                            key=lambda item: len(item[1]), reverse=True)
+        self.names = [(label, re.compile(rf'(?i)(?<![\w.-]){re.escape(n)}(?![\w-])'))
+                      for label, n in sorted({(label, n) for label, n in names
+                                              if len(n) >= 2 and n.lower() not in _COMMON_ACCOUNTS},
+                                             key=lambda item: len(item[1]), reverse=True)]
         # The home and project themselves: a one-segment one (HOME=/al) is no route.
         self.places = {str(p) for base in (home, Path(root)) for p in (base, base.resolve()) if p != p.parent}
 
@@ -1055,13 +1066,8 @@ class Shareable:
 
     def _line(self, text, paths, keep):
         held = []
-        for name in self.captures:
-            text = self._sub(re.compile(re.escape(name)), held, 'path', '<private capture>', text)
-        for value in self.typed:
-            pattern = re.compile(re.escape(value) if len(value) >= 6 else rf'(?<!\w){re.escape(value)}(?!\w)')
-            text = self._sub(pattern, held, 'entered', '<entered text>', text)
-        for value in self.env:
-            text = self._sub(re.compile(re.escape(value)), held, 'env', '<redacted>', text)
+        for kind, pattern, shown in self.known:
+            text = self._sub(pattern, held, kind, shown, text)
         text = self._sub(_DATA_URL, held, 'capture', '<inline file>', text)
         text = self._sub(_TYPED_CALL, held, 'entered', lambda m: f'{m.group(1)}{m.group(3)}<entered text>{m.group(3)}', text)
         text = self._sub(_HEADER, held, 'credential', lambda m: (m.group(1) or m.group(3)) + (m.group(2) or m.group(4))
@@ -1076,8 +1082,8 @@ class Shareable:
             text = re.sub(rf'(?<![\w.~/-]){re.escape(route)}(?![\w/.-])', lambda m: self._hold(held, m.group(0), '\x01'), text)
         if paths:
             text = self._words(text, held)
-        for label, name in self.names:
-            text = self._sub(re.compile(rf'(?i)(?<![\w.-]){re.escape(name)}(?![\w-])'), held, 'name', label, text)
+        for label, pattern in self.names:
+            text = self._sub(pattern, held, 'name', label, text)
         text = redact(text, self.keys, self.patterns)
         for _ in range(3):  # a held text may itself hold another
             text = re.sub(r'([\x00\x01])(\d+)\1', lambda m: held[int(m.group(2))], text)
