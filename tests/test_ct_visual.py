@@ -1071,6 +1071,114 @@ class BaselineEntryValidationTests(Project):
                 self.assertIn("--by", err)
 
 
+    def test_a_value_that_does_not_match_its_yaml_tag_is_invalid_input_not_a_crash(self):
+        # PyYAML's constructors raise AttributeError (!!timestamp yesterday), KeyError (!!bool x), IndexError
+        # (!!int '') or ValueError for these, not YAMLError: each was an uncaught traceback, outcome "error".
+        text = self.index.read_text()
+        today = self.good["baselines"][0]["approved_on"]
+        for tagged in ("!!timestamp yesterday", "!!timestamp ''", "!!timestamp 2026-13-45", "!!bool x",
+                       "!!int ''", "!!float ''", "!!int x"):
+            with self.subTest(tagged):
+                bad = text.replace(f"'{today}'", tagged)
+                self.assertNotEqual(bad, text)
+                self.index.write_text(bad)
+                self.assert_invalid("cannot be read as YAML")
+                self.assertNotIn("Traceback", self.compare()[2])
+
+    def test_a_trailing_newline_does_not_make_an_id_or_hash_valid(self):
+        # re.match with "$" accepts a match before a final newline.
+        e = self.entry()
+        for name, change in {"flow": dict(flow="checkout\n", file="checkout\n/1-1280x800.png"),
+                             "step": dict(step="1\n", file="checkout/1\n-1280x800.png"),
+                             "viewport": dict(viewport="1280x800\n", file="checkout/1-1280x800\n.png"),
+                             "sha256": dict(sha256=e["sha256"] + "\n"),
+                             "date": dict(approved_on=e["approved_on"] + "\n")}.items():
+            with self.subTest(name):
+                self.write_index([self.entry(**change)])
+                self.assert_invalid("baseline index entry 1")
+
+    def test_approver_reason_and_date_are_visible_text_and_a_plausible_date(self):
+        for name, change in {"zero-width approver": dict(approved_by="​"),
+                             "approver with a line separator": dict(approved_by="a b"),
+                             "approver with a paragraph separator": dict(approved_by="a b"),
+                             "approver with a bidi override": dict(approved_by="‮evil"),
+                             "approver with a zero-width joiner": dict(approved_by="own‍er"),
+                             "reason with NUL": dict(ignore=[{"x": 0, "y": 0, "width": 4, "height": 4,
+                                                              "reason": "clock\x00"}]),
+                             "reason on two lines": dict(ignore=[{"x": 0, "y": 0, "width": 4, "height": 4,
+                                                                  "reason": "clock ok"}]),
+                             "date in year 1": dict(approved_on="0001-01-01"),
+                             "date before 2000": dict(approved_on="1999-12-31")}.items():
+            with self.subTest(name):
+                self.write_index([self.entry(**change)])
+                self.assert_invalid("baseline index entry 1")
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        for by in ("a b", "​", "‮evil"):
+            with self.subTest(by=repr(by)):
+                code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image", image,
+                                    "--by", by], self.root)
+                self.assertEqual(code, 1, err)
+                self.assertIn("--by", err)
+        code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image", image,
+                            "--by", "owner", "--ignore", "0,0,4,4 clock\x7fnow"], self.root)
+        self.assertEqual(code, 1, err)
+        self.assertIn("reason", err)
+        self.assertFalse(Path(self.root, ".clickthrough/baselines/signup").exists())
+
+    def test_the_index_must_be_a_regular_file_inside_the_project(self):
+        full = dict(os.environ)
+        full["CT_ASSERTIONS_FILE"] = str(self.target)
+
+        def compare():
+            self.target.unlink(missing_ok=True)
+            p = subprocess.run([sys.executable, SCRIPT, "--root", self.root, "compare", "--flow", "checkout",
+                                "--run", "browser-1"], capture_output=True, text=True, env=full, timeout=60)
+            self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
+            recorded = json.loads(self.target.read_text())
+            self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+            return json.loads(p.stderr.strip().splitlines()[-1])["error"]
+
+        good = self.index.read_bytes()
+        outside = Path(self.root, "outside.yaml")
+        outside.write_bytes(good)
+        with self.subTest("FIFO"):   # used to block in read_text forever
+            self.index.unlink()
+            os.mkfifo(self.index)
+            self.assertIn("not a regular file", compare())
+        with self.subTest("link out of the folder"):
+            self.index.unlink()
+            self.index.symlink_to(outside)
+            self.assertIn("is a link", compare())
+        with self.subTest("dangling link"):   # was read as "no index": every step "no baseline"
+            self.index.unlink()
+            self.index.symlink_to(Path(self.root, "missing.yaml"))
+            self.assertIn("is a link", compare())
+        with self.subTest("too large"):
+            self.index.unlink()
+            self.index.write_bytes(good + b"#" * (visual.MAX_INDEX_BYTES + 1) + b"\n")
+            self.assertIn("byte limit", compare())
+        with self.subTest("baselines folder linked out of the project"):
+            self.index.write_bytes(good)
+            elsewhere = tempfile.TemporaryDirectory()
+            self.addCleanup(elsewhere.cleanup)
+            folder = Path(self.root, ".clickthrough/baselines")
+            moved = Path(elsewhere.name, "baselines")
+            folder.rename(moved)
+            folder.symlink_to(moved, target_is_directory=True)
+            self.assertIn("link out of the project", compare())
+
+    def test_approve_refuses_a_dangling_link_as_the_flow_folder_without_a_traceback(self):
+        folder = Path(self.root, ".clickthrough/baselines/signup")
+        folder.symlink_to(Path(self.root, "nowhere"), target_is_directory=True)
+        code, out, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image",
+                              self.write("shots/s.png", encode(64, 48, page(64, 48))), "--by", "owner"], self.root)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("is a link out of", json.loads(err.strip().splitlines()[-1])["error"])
+        self.assertFalse(Path(self.root, "nowhere").exists())
+
+
 class IgnoredAreaCeilingTests(Project):
     def test_max_ignored_above_the_ceiling_is_refused(self):
         self.approve(1, self.shot(1, page(64, 48)))
@@ -1170,6 +1278,44 @@ class AcceptanceTests(Project):
                 self.assertIn("approved baseline", err)
 
 
+class RunScreenshotIsTheBaselineTests(Project):
+    """The run's own step-N.png gets the --image check too: a link to the approved image is not a screenshot."""
+
+    def setUp(self):
+        super().setUp()
+        self.approve(1, self.shot(1, page(64, 48)))
+        self.baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        self.step = self.run_dir / "step-1.png"
+        self.step.unlink()
+        self.target = Path(self.root, "assertions.json")
+
+    def assert_refused(self):
+        code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(self.target)})
+        self.assertEqual((code, report), (1, None), err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("approved baseline", json.loads(err.strip().splitlines()[-1])["error"])
+        recorded = json.loads(self.target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+
+    def test_a_symbolic_link_to_the_baseline_is_refused(self):
+        self.step.symlink_to(self.baseline)
+        self.assert_refused()
+
+    def test_a_hard_link_to_the_baseline_is_refused(self):
+        os.link(self.baseline, self.step)
+        self.assert_refused()
+
+    def test_a_run_flow_folder_linked_to_the_baselines_is_refused(self):
+        self.run_dir.rmdir()
+        self.run_dir.symlink_to(self.baseline.parent, target_is_directory=True)
+        os.link(self.baseline, self.baseline.parent / "step-1.png")
+        self.assert_refused()
+
+    def test_a_copy_of_the_baseline_is_still_a_screenshot_and_passes(self):
+        self.step.write_bytes(self.baseline.read_bytes())
+        self.assertEqual(self.compare()[0], 0)
+
+
 class IndexFuzzTests(Project):
     """No index content, however malformed, ends in a traceback or a pass it did not earn."""
 
@@ -1214,6 +1360,12 @@ class IndexFuzzTests(Project):
                 return "".join(text)
             if shape == 4:
                 return bytes(rng.randrange(256) for _ in range(rng.randrange(1, 200))).decode("latin-1")
+            if shape == 5 and rng.random() < 0.5:
+                # A value under an explicit YAML tag it does not match: PyYAML raises AttributeError, KeyError,
+                # IndexError or ValueError from its constructors, not YAMLError.
+                tag = rng.choice(["!!timestamp", "!!int", "!!float", "!!bool", "!!binary", "!!set", "!!omap"])
+                val = rng.choice(["yesterday", "x", "''", "1.5", "2026-13-45", "~", "[1]", "{a: 1}"])
+                return good_text.replace("width: 64", f"width: {tag} {val}")
             return yaml.safe_dump({"version": 1, "baselines": [value(1) for _ in range(rng.randrange(3))]})
 
         target = Path(self.root, "assertions.json")

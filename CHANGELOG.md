@@ -154,6 +154,9 @@ unless it can positively classify a repository as having no interface, and
 dimensions, date, approver, ignore regions inside the image, no unknown fields
 or letter-case duplicates) and refuses a baseline image linked out of the
 baselines folder; `--max-ignored` can no longer be raised above 0.5.
+A damaged index (a value that does not match its YAML tag, a FIFO, a link, over
+8 MiB) is invalid input, never a traceback or a hang, and a run screenshot that
+is a link to its approved baseline is refused like `--image`.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old

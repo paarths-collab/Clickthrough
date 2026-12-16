@@ -35,6 +35,7 @@ import stat
 import struct
 import sys
 import tempfile
+import unicodedata
 import zlib
 from itertools import accumulate
 from pathlib import Path
@@ -51,13 +52,14 @@ MAX_SIDE = 16384             # pixels per side
 MAX_PIXELS = 16 * 1024 * 1024  # e.g. 1280 x 13107: a long full-page screenshot
 MAX_FILE_BYTES = 128 * 1024 * 1024   # checked before reading: an uncompressed 16-bit RGBA PNG at MAX_PIXELS fits
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+# Patterns end in \Z, not $: with re.match, $ also matches before a trailing newline ('checkout\n').
+NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 # A flow id, or JOURNEY@VIEWPORT as a flow with `viewports` names its variants (long@desktop). One folder name:
 # no slash, no backslash, no "..", so the id can never point outside the run or the baselines folder.
-FLOW = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.-]*)?$')
-STEP = re.compile(r'^[0-9]+(?:-[A-Za-z0-9_.-]+)?$')
-SHOT = re.compile(r'^step-([0-9]+(?:-[A-Za-z0-9_.-]+)?)\.png$')
-VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$')
+FLOW = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.-]*)?\Z')
+STEP = re.compile(r'^[0-9]+(?:-[A-Za-z0-9_.-]+)?\Z')
+SHOT = re.compile(r'^step-([0-9]+(?:-[A-Za-z0-9_.-]+)?)\.png\Z')
+VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})\Z')
 IGNORE = re.compile(r'^\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s+(\S.*?)\s*$')
 CELL = 16                    # changed pixels are clustered on a 16 px grid
 # Per-channel difference not counted as a change. Repeated captures of the same page in one browser image
@@ -68,8 +70,10 @@ DEFAULT_MAX_IGNORED = 0.25
 # (and with all of it ignored, nothing at all), so no option can raise the limit above this.
 MAX_IGNORED_CEILING = 0.5
 MAX_APPROVER = 200           # characters in approved_by / --by
-HEX64 = re.compile(r'^[0-9a-f]{64}$')
-ISO_DATE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+MAX_INDEX_BYTES = 8 * 1024 * 1024   # index.yaml: thousands of entries fit; checked before reading
+EARLIEST_APPROVAL = datetime.date(2000, 1, 1)   # an approved_on before this is a damaged entry, not a date
+HEX64 = re.compile(r'^[0-9a-f]{64}\Z')
+ISO_DATE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z')
 ENTRY_FIELDS = ('flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on',
                 'ignore', 'record_sha256')
 # LOOSENED_FLAG goes on a passing assertion reached only with loosened settings, as ct_quick.py flags
@@ -456,6 +460,8 @@ def check_rect(r, where):
         raise InputError(f'{where}: ignore region coordinates must be non-negative integers with a nonzero size')
     if not isinstance(r['reason'], str) or not r['reason'].strip():
         raise InputError(f'{where}: ignore region needs a reason')
+    if invisible(r['reason']):
+        raise InputError(f'{where}: ignore region reason must be one line of visible text')
 
 
 def approver_problem(by):
@@ -466,9 +472,16 @@ def approver_problem(by):
         return 'must not start or end with spaces'
     if len(by) > MAX_APPROVER:
         return f'is longer than {MAX_APPROVER} characters'
-    if any(ord(c) < 32 or 0x7f <= ord(c) < 0xa0 for c in by):
-        return 'must be one line without control characters'
+    if invisible(by):
+        return 'must be one line of visible text (no control, format, line or paragraph separator characters)'
     return None
+
+
+def invisible(text):
+    """Whether text has a character that is not visible on one line: control characters (C0, C1), format
+    characters (zero-width spaces and joiners, bidi overrides), line and paragraph separators (U+2028, U+2029),
+    surrogates, private-use and unassigned code points."""
+    return any(unicodedata.category(c)[0] == 'C' or unicodedata.category(c) in ('Zl', 'Zp') for c in text)
 
 
 def check_entry(e, where):
@@ -508,6 +521,8 @@ def check_entry(e, where):
         raise InputError(f'{where}: approved_on must be a date written YYYY-MM-DD')
     if day > datetime.date.today() + datetime.timedelta(days=1):   # one day of slack for time zones
         raise InputError(f'{where}: approved_on {day} is in the future')
+    if day < EARLIEST_APPROVAL:
+        raise InputError(f'{where}: approved_on {day} is before {EARLIEST_APPROVAL}')
     if 'source' in e:
         src = e['source']
         if (not isinstance(src, str) or not src or src.startswith(('/', '\\')) or '\\' in src
@@ -523,14 +538,32 @@ def check_entry(e, where):
 
 
 def load_index(root):
-    path = root / BASELINES / 'index.yaml'
-    if not path.exists():
+    folder = root / BASELINES
+    path = folder / 'index.yaml'
+    if not os.path.lexists(path):
         return []
+    name = BASELINES / 'index.yaml'
+    if not folder.resolve().is_relative_to(root.resolve()):
+        raise InputError(f'{BASELINES} is a link out of the project; approved baselines must live in it')
+    if path.resolve() != folder.resolve() / 'index.yaml':
+        raise InputError(f'baseline index {name} is a link, not a file inside {BASELINES}')
     try:
-        data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError):
-        # ValueError: an impossible date (2026-13-45) fails in PyYAML's constructor, not its parser.
-        raise InputError('baseline index cannot be read as YAML: ' + str(BASELINES / 'index.yaml'))
+        info = os.stat(str(path))
+        if not stat.S_ISREG(info.st_mode):   # a FIFO would block the read forever
+            raise InputError(f'baseline index {name} is not a regular file')
+        with open(str(path), 'rb') as stream:
+            raw = stream.read(MAX_INDEX_BYTES + 1)
+    except OSError as exc:
+        raise InputError(f'baseline index {name} cannot be read: {exc.strerror}')
+    if len(raw) > MAX_INDEX_BYTES:
+        raise InputError(f'baseline index {name} is larger than the {MAX_INDEX_BYTES} byte limit')
+    try:
+        data = yaml.safe_load(raw.decode('utf-8'))
+    except Exception:
+        # Not only YAMLError: PyYAML's constructors raise ValueError for an impossible date (2026-13-45),
+        # AttributeError for a tagged value that does not match its tag (!!timestamp yesterday), and others.
+        # Whatever the cause, a damaged index is invalid input, never a traceback.
+        raise InputError('baseline index cannot be read as YAML: ' + str(name))
     if data is None:
         return []
     if (not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1
@@ -652,9 +685,15 @@ def approve(root, args):
         if source.is_relative_to(root):   # never record a path outside the project
             entry['source'] = str(source.relative_to(root))
         entry['record_sha256'] = record_hash(entry)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        linked = InputError(f'{BASELINES / args.flow} is a link out of {BASELINES}; refusing to write through it')
+        if os.path.lexists(target.parent) and target.parent.resolve() != folder.resolve() / args.flow:
+            raise linked   # checked before mkdir too: a dangling link would make mkdir fail
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise InputError(f'cannot create {BASELINES / args.flow}: {exc.strerror}')
         if target.parent.resolve() != folder.resolve() / args.flow:
-            raise InputError(f'{BASELINES / args.flow} is a link out of {BASELINES}; refusing to write through it')
+            raise linked
         fd, tmp = tempfile.mkstemp(dir=target.parent, prefix='.ct-')
         try:
             with os.fdopen(fd, 'wb') as stream:
@@ -733,6 +772,11 @@ def compare(root, args):
         for p in flow_dir.iterdir():
             m = SHOT.match(p.name)
             if m and p.is_file():
+                if is_baseline(root, p, index):
+                    # A link (symbolic or hard) to an approved image, or a run flow folder that is a link into
+                    # the baselines folder: comparing a baseline with itself proves nothing about the run.
+                    raise InputError(f'{p.relative_to(root)}: that is an approved baseline under {BASELINES} '
+                                     '(by a link or another path to the same file), not a screenshot of this run')
                 shots[m.group(1)] = p
     for pair in args.image or []:
         step, sep, path = pair.partition('=')

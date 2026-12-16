@@ -63,7 +63,11 @@ Rules:
 - An existing baseline is never overwritten without `--replace`. A stray image
   at the baseline path without an index entry also needs `--replace`.
 - The image must be a PNG the tool can decode; otherwise nothing is recorded.
-- `--by` is one line of visible text, at most 200 characters.
+- `--by` is one line of visible text, at most 200 characters: no control
+  characters, no line or paragraph separators (U+2028, U+2029), no format
+  characters such as zero-width spaces or bidi overrides.
+- `.clickthrough/baselines/<flow>` must be a real folder inside the baselines
+  folder: a link there (even a dangling one) is refused, never written through.
 - Ignore regions (for clocks, avatars, ads, anything that differs on every
   run) must lie inside the image and carry a reason. Ignore regions covering
   more than 25% of the image are refused (`--max-ignored`). `--max-ignored`
@@ -124,7 +128,8 @@ The index also makes a hand edit visible without CI:
 | Approved image, or its flow folder, is a link (even to a copy with the approved hash) | **cannot compare**: it is not a file inside the baselines folder |
 | Approved image is not a regular file (a folder, a FIFO) | **cannot compare** |
 | Entry with `source` approved before `record_sha256` covered `source` | **cannot compare**: a person re-approves it with `--replace` |
-| Index not valid YAML or wrong shape, or any entry (of any flow) fails validation | invalid input, exit 1, recorded as a failing assertion |
+| Index not valid YAML (including a value that does not match its tag, such as `!!timestamp yesterday`) or wrong shape, or any entry (of any flow) fails validation | invalid input, exit 1, recorded as a failing assertion |
+| Index is not a regular file (a FIFO), is larger than 8 MiB, or is a link; or the baselines folder is a link out of the project | invalid input, exit 1, recorded as a failing assertion |
 
 Every entry is validated before anything is compared, whichever flow it
 belongs to:
@@ -132,18 +137,20 @@ belongs to:
 - `version` is the integer 1 and `baselines` a list of mappings with exactly
   the fields above (`source` optional). An unknown field is refused:
   `record_sha256` does not cover it.
-- `flow`, `step` and `viewport` follow the command-line rules, and `file` is
+- `flow`, `step` and `viewport` follow the command-line rules (a trailing
+  newline is not part of a valid id), and `file` is
   exactly `<flow>/<step>-<viewport>.png`, so it cannot point outside the folder.
 - `sha256` and `record_sha256` are 64 lowercase hex digits.
 - `width` and `height` are positive integers within the decoder's limits
   (16384 per side, 16,777,216 pixels).
 - `approved_by` is one line of visible text, at most 200 characters, without
-  leading or trailing spaces.
-- `approved_on` is a real date written `YYYY-MM-DD`, not later than tomorrow
-  (one day of slack for time zones).
+  leading or trailing spaces (the same characters as `--by`).
+- `approved_on` is a real date written `YYYY-MM-DD`, not before 2000-01-01
+  and not later than tomorrow (one day of slack for time zones).
 - `source`, when present, is a project-relative path without `..`.
 - Each ignore region has non-negative integer `x`, `y`, a nonzero `width` and
-  `height`, a reason, and lies inside `width` x `height`.
+  `height`, a reason (one line of visible text), and lies inside `width` x
+  `height`.
 - No two entries share a flow, step and viewport, or a `file` that differs
   only in letter case.
 
@@ -187,6 +194,10 @@ as invalid input: comparing a baseline with itself proves nothing. So is any
 other path to the same file: another letter case on a case-insensitive
 filesystem, a bind mount, or a hard link to an approved baseline image (a
 copy is a different file and is not detected).
+The run's own screenshots get the same check: a `step-N.png` in the run that
+is a symbolic or hard link to an approved baseline image, or a run flow folder
+that is a link into `.clickthrough/baselines/`, is refused as invalid input
+(exit 1, recorded as a failing assertion).
 Only `same` passes: a step with no baseline is never reported as a pass.
 
 Options and defaults:
