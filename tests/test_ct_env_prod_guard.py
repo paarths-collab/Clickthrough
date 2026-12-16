@@ -749,9 +749,110 @@ class ProdGuardTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('ran-seed', self.ran())
         env = load_env()
-        known = env.step_variables({'env': ['DATABASE_URL']}, {'DATABASE_URL': 'postgres://u@127.0.0.1/app'})
+        known = env.step_variables({'env': ['DATABASE_URL']}, {'DATABASE_URL': 'postgres://u@127.0.0.1/app'},
+                                   'run.snapshot.restore')
         self.assertTrue(env.command_is_local(['sh', '-c', 'pg_dump -Fc "$DATABASE_URL" > "$CT_SNAPSHOT_DIR/db.dump"'],
                                              known))
+
+    # Round 6 (N5): names the command can set without writing NAME=value, $0, $PWD, ct-env's CT_ names outside the
+    # step that gets them, and a file run in the command's own shell are never read as known values.
+
+    def test_round6_dollar_zero_is_the_first_argument_after_a_shell_script(self):
+        for command in (f"bash -c '{PY} mark.py seed http://$0/reset' api.example.com",
+                        f"sh -c '{PY} mark.py seed -h \"${{0}}\"' db.example.com",
+                        ['sh', '-c', f'{PY} mark.py seed http://$0/reset', 'api.example.com']):
+            with self.subTest(command=command):
+                result = self.seed_with(command)
+                self.refused(result, 'expands $0')
+                self.assert_hidden(result)
+        env = load_env()
+        for command in ("sh -c 'psql -h \"$0\" -c \"delete from t\"' db.example.com",
+                        "bash -c 'mysql -h $0 -e \"delete from t\"' db.example.com", 'curl -X POST http://$0/reset',
+                        ['sh', '-c', 'curl -X POST http://$0/reset', 'api.example.com']):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, env.step_variables({}, {})))
+
+    def test_round6_a_known_name_the_command_sets_through_quotes_escapes_or_a_builtin_is_not_known(self):
+        (self.root / 'hostfile').write_text('db.example.com\n')
+        for setter in ("printf -v H''X db.example.com", 'printf -v H\\X db.example.com', 'printf -vH\\X db.example.com',
+                       "printf -v 'HX' db.example.com", 'printf -v H{X,Y} db.example.com',
+                       'declare "H"X=db.example.com', 'typeset H\\X=db.example.com', 'read -r H\\X < hostfile',
+                       'mapfile -t H\\X < hostfile', 'readarray H\\X < hostfile', 'getopts a: H\\X -a db.example.com',
+                       "eval 'H''X=db.example.com'", "trap 'read H\\X < hostfile' RETURN", '(( H\\X = 167772165 ))'):
+            with self.subTest(setter=setter):
+                result = self.seed_with(f'{setter}; {PY} mark.py seed -h "$HX"', ['HX'], {'HX': 'localhost'})
+                self.refused(result, 'expands $HX')
+                self.assert_hidden(result)
+        env = load_env()
+        known = {'DB': 'localhost'}
+        for command in ('read -r D\\B < hostfile; mysql -h "$DB" -e "delete from t"',
+                        'printf -v D\\B %s db.example.com; mysql -h "$DB"', 'mapfile -t D\\B < f; mysql -h "$DB"',
+                        'readarray D\\B < f; mysql -h "$DB"', 'getopts a: D\\B -a db.example.com; mysql -h "$DB"',
+                        "declare -n R=D'B'; R=db.example.com; mysql -h \"$DB\""):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, known))
+
+    def test_round6_a_run_env_or_host_variable_the_command_sets_without_expanding_it_is_refused(self):
+        (self.root / 'hostfile').write_text('db.example.com\n')
+        for setter in ("printf -v 'PGHOST' db.example.com", 'for PGHOST in db.example.com; do :; done',
+                       'read PGHOST <<< db.example.com', 'read PGHOST < hostfile', 'printf -vPGHOST %s 167772165',
+                       '(( PGHOST = 167772165 ))', 'declare -n R=PGHOST; R=db.example.com', 'PGHOST[0]=db.example.com',
+                       'exec {PGHOST}>/dev/null'):
+            for listed in (True, False):
+                with self.subTest(setter=setter, in_run_env=listed):
+                    names, values = (['PGHOST'], {'PGHOST': 'localhost'}) if listed else ((), None)
+                    result = self.seed_with(f'{setter}; export PGHOST; {PY} mark.py seed', names, values)
+                    self.refused(result, 'sets PGHOST other than by NAME=value', 'run.env')
+                    self.assert_hidden(result)
+        result = self.seed_with(f'read SEED_TARGET < hostfile; {PY} mark.py seed', ['SEED_TARGET'], {'SEED_TARGET': 'x'})
+        self.refused(result, 'sets SEED_TARGET')  # any run.env name: the program may read it
+
+    def test_round6_pwd_oldpwd_and_shell_names_the_command_sets_are_not_known(self):
+        result = self.seed_with(f'cd / && {PY} {self.root / "mark.py"} seed http:/$PWD/reset')
+        self.refused(result, 'expands $PWD')
+        env = load_env()
+        known = env.step_variables({}, {})
+        for command in ('cd /api.example.com && curl -X POST http:/$PWD/reset',
+                        'printf -v PWD %s db.example.com; mysql -h "$PWD" -e "delete from t"',
+                        'read OLDPWD < hostfile; curl -X POST "http://$OLDPWD/reset"',
+                        'printf -v SHLVL %s db.example.com; mysql -h "$SHLVL"',
+                        'read BASH_VERSION < hostfile; curl "http://$BASH_VERSION/reset"'):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, known))
+
+    def test_round6_ct_names_are_known_only_in_the_step_ct_env_gives_them_to(self):
+        for name in ('CT_SNAPSHOT_DIR', 'CT_CLOCK_TO', 'CT_PERSONA'):
+            with self.subTest(name=name):
+                result = self.seed_with(f'{PY} mark.py seed -h ${name} db.example.com -e "delete from t"')
+                self.refused(result, f'expands ${name}')
+                self.assert_hidden(result)
+        env = load_env()
+        command = 'mysql -h $CT_SNAPSHOT_DIR db.example.com -e "delete from t"'
+        self.assertFalse(env.command_is_local(command, env.step_variables({}, {}, 'run.seed')))
+        self.assertTrue(env.command_is_local('pg_restore -d app "$CT_SNAPSHOT_DIR/db.dump"',
+                                             env.step_variables({}, {}, 'run.snapshot.restore')))
+        self.assertFalse(env.command_is_local('pg_restore -d app "$CT_SNAPSHOT_DIR/db.dump"',
+                                              env.step_variables({}, {}, 'run.clock.set')))
+        self.assertTrue(env.command_is_local('./set-clock "$CT_CLOCK_TO"', env.step_variables({}, {}, 'run.clock.set')))
+
+    def test_round6_a_file_sourced_into_the_command_shell_is_refused(self):
+        (self.root / 'vars.sh').write_text('DB=db.example.com\n')
+        for prefix in ('source ./vars.sh;', '. ./vars.sh;', 'if . ./vars.sh; then :; fi;', 'builtin source vars.sh;',
+                       'X=1 . ./vars.sh;', 'read D* < hostfile;'):
+            with self.subTest(prefix=prefix):
+                result = self.seed_with(f'{prefix} {PY} mark.py seed -h "$DB"', ['DB'], {'DB': 'localhost'})
+                self.refused(result, 'runs a file in its own shell')
+                self.assert_hidden(result)
+
+    def test_round6_honest_commands_that_mention_names_or_a_dot_still_run(self):
+        for command in (f'{PY} mark.py seed . "$HOME"', f'export PGHOST; {PY} mark.py seed -h "$PGHOST"',
+                        f'PGHOST=localhost {PY} mark.py seed', f'export PGHOST=127.0.0.1; {PY} mark.py seed',
+                        f"bash -c '{PY} mark.py seed -h \"$PGHOST\"'", f'{PY} mark.py seed --label PGHOST',
+                        f'cd . && {PY} mark.py seed $$ $?', f'{PY} mark.py seed "$CT_BASE_URL"'):
+            with self.subTest(command=command):
+                result = self.seed_with(command, ['PGHOST'], {'PGHOST': 'localhost'})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ran-seed', self.ran())
 
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')

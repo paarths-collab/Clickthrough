@@ -343,26 +343,44 @@ def loopback_host(host):
 # ---- where a data command connects ------------------------------------------------
 #
 # A string command runs through bash, so it is read the way bash reads it: quotes are removed, $NAME and ${NAME}
-# expand to nothing (${NAME:-default} to its default), $(...), `...` and <(...) are read as commands of their own and
-# leave a mark that no host passes, and a here-document is read as commands only when a shell reads it. An argument
-# array is read word for word. Each simple command (split at ; & | ( ) and newlines) is then read for the hosts it
-# names. Hosts it reaches through a script in another language, a file it reads or a variable it expands are not seen.
+# expand to the value the step's environment gives them when ct-env knows it, and anything else ($0, $1, a name the
+# command may set, $(...), `...`, $((...))) is unresolved and refused; $(...), `...` and <(...) are also read as
+# commands of their own, and a here-document is read as commands only when a shell reads it. An argument array is
+# read word for word. Each simple command (split at ; & | ( ) and newlines) is then read for the hosts it names.
+# Hosts it reaches through a script in another language or a file it reads are not seen.
 
 UNREADABLE = '\x00'  # stands for text only the shell knows: a command substitution
 UNRESOLVED = UNREADABLE + 'unresolved '  # an expansion whose value this check cannot know: never local
 SPLIT = '\x01'  # where bash splits the unquoted value of a known variable into words
-# Shell parameters whose value cannot name a host (numbers, flags, bash's own version and counters, the working
-# directory), with a value of the same kind. $1..$9, $@ and $* are not among them: they are never resolved.
-SHELL_KNOWN = {'?': '0', '#': '0', '$': '0', '!': '0', '-': 'hB', '0': 'bash', 'BASH_VERSION': '5.2.0(1)-release',
+# Shell parameters whose value cannot name a host (numbers, flags, bash's version and counters), with a value of the
+# same kind. $0..$9, $@ and $* are not among them: they are never resolved ($0 is the first argument after the
+# script in bash -c SCRIPT ARG). Nor are $PWD and $OLDPWD, which cd changes without naming them. A named one the
+# command may set (printf -v SHLVL ...) is not resolved either.
+SHELL_KNOWN = {'?': '0', '#': '0', '$': '0', '!': '0', '-': 'hB', 'BASH_VERSION': '5.2.0(1)-release',
                'BASHPID': '0', 'PPID': '0', 'UID': '0', 'EUID': '0', 'RANDOM': '0', 'SECONDS': '0', 'LINENO': '0',
-               'SHLVL': '1', 'PWD': '/project', 'OLDPWD': '/project'}
-# Variables ct-env itself gives some data commands, with a value of the same kind (a local folder, a time, an id).
-STEP_KNOWN = {'CT_SNAPSHOT_DIR': '/project/.clickthrough/snapshots/x/data', 'CT_CLOCK_TO': '2030-01-01T00:00:00Z',
-              'CT_PERSONA': 'persona'}
+               'SHLVL': '1'}
+# Variables ct-env itself gives a data command, by the command's label, with a value of the same kind (a local
+# folder, a time). Every other CT_ name except CT_BASE_URL is unset in a data step, so it is not resolved there.
+STEP_KNOWN = {'run.snapshot.restore': {'CT_SNAPSHOT_DIR': '/project/.clickthrough/snapshots/x/data'},
+              'run.clock.set': {'CT_CLOCK_TO': '2030-01-01T00:00:00Z'}}
+# Names a client may read a destination from in its environment: a variable the command sets other than by a
+# NAME=value word (read PGHOST, printf -v DATABASE_URL ..., for REDIS_URL in ...) is refused when it is one of
+# these or a run.env name.
+DESTINATION_NAME = re.compile(r'(?i)(?:[A-Za-z_][A-Za-z0-9_]*)?(?:host|hostname|hostaddr|server|servers|hosts|_addr|addr'
+                              r'|address|url|uri|dsn|endpoint|service|servicefile|brokers?|connection|conn|conninfo'
+                              r'|connection_string|sysconfdir)|PGSERVICE|PGSERVICEFILE|PGSYSCONFDIR|PGDATABASE')
+# Builtins that set a variable named by an operand (read NAME, printf -v NAME, for NAME in ...).
+SETTERS = frozenset('read printf mapfile readarray getopts declare typeset local export readonly unset for select '
+                    'wait coproc let'.split())
+# Words after which a word starts a command: `if . ./vars.sh; then`, `builtin source vars.sh`.
+COMMAND_PREFIX = frozenset('if then do else elif while until { ! time builtin command exec'.split())
+SOURCED = UNREADABLE + 'sourced'  # the command runs a file in its own shell (source FILE, . FILE)
+SETS = UNREADABLE + 'sets '  # the command sets this variable other than by a NAME=value word
 # How $NAME is read during one scan: known maps a name to its value in the step's environment (None: unset there);
 # unresolved collects the expansions whose value is not known, or is None when they are read as empty instead
-# (the second reading of an argument array, which no shell expands).
-_EXPANSION = {'known': {}, 'unresolved': None}
+# (the second reading of an argument array, which no shell expands); commands collects the simple commands read as
+# shell code; removed holds the names the command may set itself, which are not known even when known lists them.
+_EXPANSION = {'known': {}, 'unresolved': None, 'commands': None, 'removed': frozenset()}
 SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'su', 'runuser', 'flock'})
 # Client programs whose own short option names the server: mysql -h db, mysql -hdb, sqlcmd -S db.
 SHORT_HOST_OPTION = {
@@ -496,6 +514,8 @@ def _unresolved(token):
 
 def _parameter(name):
     """(known, value) of a shell parameter in the step's environment; value None when it is unset there."""
+    if name in _EXPANSION['removed']:
+        return False, None
     if name in SHELL_KNOWN:
         return True, SHELL_KNOWN[name]
     known = _EXPANSION['known']
@@ -1112,6 +1132,10 @@ def _scan_words(words, found, depth):
                     if script is not None:
                         _scan_script(script, found, depth + 1)
                     break
+        if program in ('trap', 'alias'):  # trap 'CMD' EXIT, alias x='CMD': the command runs later in this shell
+            for other in later:
+                if not other.startswith('-'):
+                    _scan_script(other.partition('=')[2] if program == 'alias' else other, found, depth + 1)
         if program == 'eval' and later:
             _scan_script(' '.join(later), found, depth + 1)
         if program == 'env':
@@ -1131,6 +1155,8 @@ def _scan_script(text, found, depth=0):
         found.append((UNREADABLE + 'nested', True))
         return
     commands, nested, data = _shell_read(text, [], [])
+    if _EXPANSION['commands'] is not None:
+        _EXPANSION['commands'].extend(commands)
     for words in commands:
         _scan_words(words, found, depth)
     for script in nested:
@@ -1154,25 +1180,130 @@ def _expand_variables(word):
     return ''.join(out)
 
 
-def step_variables(run, env):
-    """The values a data step's environment gives variables: ct-env's own CT_ names, and the child environment
-    (the base names and the run.env names); a base or run.env name that is not set there is unset (None)."""
+def step_variables(run, env, label=None):
+    """The values a data step's environment gives variables: the CT_ names ct-env gives the command with this label,
+    and the child environment (the base names and the run.env names); a base or run.env name that is not set there
+    is unset (None)."""
     names = [n for n in (run.get('env') if isinstance(run.get('env'), list) else []) if isinstance(n, str)]
-    return {**STEP_KNOWN, **dict.fromkeys(BASE_ENV + tuple(names)), **(env or {})}
+    return {**STEP_KNOWN.get(label, {}), **dict.fromkeys(BASE_ENV + tuple(names)), **(env or {})}
+
+
+def _brace_words(word, limit=64):
+    """The words bash's brace expansion makes of word (PG{HOST,} -> PGHOST, PG), or None past limit words."""
+    out, todo = [], [word]
+    while todo:
+        text = todo.pop()
+        for match in re.finditer(r'\{([^{}]*)\}', text):
+            body = match.group(1)
+            seq = re.fullmatch(r'(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.-?\d+)?', body)
+            if ',' in body:
+                parts = body.split(',')
+            elif seq and seq.group(1).lstrip('-').isdigit() == seq.group(2).lstrip('-').isdigit():
+                a, b = seq.group(1), seq.group(2)
+                if a.lstrip('-').isdigit():
+                    a, b = int(a), int(b)
+                    if abs(b - a) > limit:
+                        return None
+                    parts = [str(x) for x in range(min(a, b), max(a, b) + 1)]
+                else:
+                    parts = [chr(x) for x in range(min(ord(a), ord(b)), max(ord(a), ord(b)) + 1)]
+            else:
+                continue
+            todo += [text[:match.start()] + part + text[match.end():] for part in parts]
+            break
+        else:
+            out.append(text)
+        if len(out) + len(todo) > limit:
+            return None
+    return out
+
+
+def _names_set(commands, names):
+    """What the shell commands may set: (the names among names that any word mentions, outside an expansion of
+    them; the names a command sets other than by NAME=value, among names and DESTINATION_NAME; whether a command
+    runs a file in its own shell or names a variable by a glob, so that it may set any name). Words are read after
+    quote removal and brace expansion, so read -r D\\B, printf -v 'PG''HOST' and printf -v PG{HOST,} name DB and
+    PGHOST."""
+    mentioned, other, sourced = set(), set(), False
+    mention = {n: re.compile(r'(?<![\w$])(?<!\$\{)(?:-[A-Za-z]*)?' + re.escape(n) + r'(?!\w)') for n in names}
+    for words in commands:
+        programs = {os.path.basename(w) for w in words}
+        nameref = bool(programs & {'declare', 'typeset', 'local'}) and any(
+            re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', w) for w in words)
+        exports = bool(words) and words[0] in ('export', 'readonly')
+        # A builtin that sets the variable an operand names, or arithmetic: (( PGHOST = 167772165 ))
+        setter = bool(programs & SETTERS) or any(re.fullmatch(r'[-+*/%&|^<>]*=.*', w, re.S) for w in words)
+        for k, word in enumerate(words):
+            prev = words[k - 1] if k else None
+            if word == 'source' or word == '.' and (prev is None or prev in COMMAND_PREFIX or re.fullmatch(
+                    r'[A-Za-z_][A-Za-z0-9_]*\+?=.*', prev, re.S)):
+                sourced = True
+            variants = _brace_words(word)
+            if variants is None:
+                mentioned |= set(names)
+                sourced = True
+                continue
+            for text in variants:
+                plain = re.match(r'([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=', text)
+                if plain:  # NAME=value: its value is read as an inline assignment, unless it is a nameref or an element
+                    if plain.group(1) in names:
+                        mentioned.add(plain.group(1))
+                    if nameref or plain.group(2):
+                        other.add(plain.group(1))
+                    text = text[plain.end():]
+                if not (exports and not plain and text in names):  # export PGHOST keeps the value it has
+                    mentioned |= {n for n, pattern in mention.items() if pattern.search(text)}
+                fd = re.fullmatch(r'\{([A-Za-z_][A-Za-z0-9_]*)\}', text)
+                if fd:  # exec {NAME}>file sets NAME
+                    other.add(fd.group(1))
+                if not (setter or nameref):
+                    continue
+                # read NAME, printf -vNAME, read -aNAME, mapfile -t NAME[0], declare -n R=NAME
+                starts = [0] + [j for j in range(2, len(text)) if re.fullmatch(r'-[A-Za-z]+', text[:j])]
+                for j in starts:  # the longest name that is one: -vPGHOST is PGHOST, not HOST
+                    match = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)(?:\[.*\])?', text[j:], re.S)
+                    if match and (match.group(1) in names or DESTINATION_NAME.fullmatch(match.group(1))):
+                        if not (exports and j == 0 and not plain):
+                            other.add(match.group(1))
+                        break
+                if re.fullmatch(r'(?:-[A-Za-z]*)?[A-Za-z0-9_*?\[\]!]*[*?\[][A-Za-z0-9_*?\[\]!]*', text):
+                    sourced = True  # read PG*: a glob that may name any variable
+    return mentioned, other, sourced
 
 
 def command_hosts(value, known=None):
     """[(host, loopback_only)] a run: command names. loopback_only marks where ssh and its family connect.
     known: variable values as in step_variables. A string runs through bash, so every expansion in it whose value
-    is not known (a variable not in known, $1, $@, $(...), `...`, $((...))) is an entry UNRESOLVED + the expansion,
-    never local. An argument array is not expanded by anything: it is read as written, and again with known
-    variables expanded and unknown ones empty; a script in it handed to a shell (sh -c '...') is read as a string."""
-    found, unresolved, saved = [], [], dict(_EXPANSION)
-    text = value if isinstance(value, str) else ' '.join(x for x in value if isinstance(x, str)) if isinstance(value, list) else ''
-    # A known name that the command itself may set (H=..., read H, for H in, export H+=...) is not known: any word
-    # naming it, other than an expansion of it, makes its value unknown.
-    known = {k: v for k, v in (known or {}).items() if not re.search(r'(?<![$\w{])' + re.escape(k) + r'(?!\w)', text)}
-    _EXPANSION.update(known=known, unresolved=unresolved)
+    is not known (a variable not in known, $0, $1, $@, $(...), `...`, $((...))) is an entry UNRESOLVED + the
+    expansion, never local. A known name that the command may set (H=..., read H, printf -v 'H', for H in, a file
+    it sources) is not known. A variable the command sets other than by NAME=value, which a client may read from
+    the environment (a run.env name or a destination name such as PGHOST or DATABASE_URL), is an entry SETS + the
+    name, and a file run in the command's own shell (source, .) is SOURCED: neither is ever local. An argument
+    array is not expanded by anything: it is read as written, and again with known variables expanded and unknown
+    ones empty; a script in it handed to a shell (sh -c '...') is read as a string."""
+    known = dict(known or {})
+    settable = set(known) | {n for n in SHELL_KNOWN if VAR.fullmatch(n)}
+    exported = {n for n in known if n not in BASE_ENV}
+    removed = set()
+    while True:  # until no further name is found set: a removed name's expansion may hide fewer words
+        found, unresolved, commands = _command_hosts(value, known, removed)
+        mentioned, other, sourced = _names_set(commands, settable)
+        unknown = settable if sourced else mentioned
+        if unknown <= removed:
+            break
+        removed |= unknown
+    found += [(SETS + name, False) for name in sorted(other) if name in exported or DESTINATION_NAME.fullmatch(name)]
+    found += [(SOURCED, False)] if sourced else []
+    found += [(UNRESOLVED + token, False) for token in dict.fromkeys(unresolved)]
+    return [(re.sub(r':\d*$', '', h) if not h.startswith('[') and h.count(':') == 1 else h, strict) for h, strict in found]
+
+
+def _command_hosts(value, known, removed):
+    """(hosts, unresolved expansions, the simple commands read as shell code) of one scan with these known values,
+    where the names in removed are not known."""
+    found, unresolved, commands, saved = [], [], [], dict(_EXPANSION)
+    _EXPANSION.update(known={k: v for k, v in known.items() if k not in removed}, unresolved=unresolved,
+                      commands=commands, removed=removed)
     try:
         if isinstance(value, str):
             _scan_script(value, found)
@@ -1180,12 +1311,11 @@ def command_hosts(value, known=None):
             words = [x for x in value if isinstance(x, str)]
             _scan_words(words, found, 0)
             if any('$' in x for x in words):
-                _EXPANSION['unresolved'] = None
+                _EXPANSION.update(unresolved=None, commands=None)
                 _scan_words([_expand_variables(x) if '$' in x else x for x in words], found, 0)
     finally:
         _EXPANSION.update(saved)
-    found += [(UNRESOLVED + token, False) for token in dict.fromkeys(unresolved)]
-    return [(re.sub(r':\d*$', '', h) if not h.startswith('[') and h.count(':') == 1 else h, strict) for h, strict in found]
+    return found, unresolved, commands
 
 
 def unresolved_expansions(value, known=None):
@@ -1193,9 +1323,12 @@ def unresolved_expansions(value, known=None):
     return [h[len(UNRESOLVED):] for h, _ in command_hosts(value, known) if h.startswith(UNRESOLVED)]
 
 
+def _all_local(hosts):
+    return all(UNREADABLE not in h and (loopback_host(h) if strict else local_host(h)) for h, strict in hosts)
+
+
 def command_is_local(value, known=None):
-    return all(UNREADABLE not in h and (loopback_host(h) if strict else local_host(h))
-               for h, strict in command_hosts(value, known))
+    return _all_local(command_hosts(value, known))
 
 
 def env_value_hosts(name, value):
@@ -1236,22 +1369,36 @@ def check_data_step(entry, name, run, args, env=None, passed=()):
     if entry.get('read_only') not in (None, False):
         raise EnvError(f'refusing {what}: target {name} is marked read_only, and {what} changes data')
     commands = [(label, value) for label, value in commands if value not in (None, '', [])]
-    known = step_variables(run, env)
-    production = [label for label, value in commands if any(h == PRODUCTION_SETTING for h, _ in command_hosts(value, known))]
+    scans = {label: command_hosts(value, step_variables(run, env, label)) for label, value in commands}
+    production = [label for label, _ in commands if any(h == PRODUCTION_SETTING for h, _ in scans[label])]
     if production:
         raise EnvError(f'refusing {what}: {", ".join(production)} selects an environment whose name reads as production '
                        'or staging (such as RAILS_ENV=production, --env=production or --context prod-cluster). '
                        'Run data steps with the local test settings')
-    for label, value in commands:
-        tokens = list(dict.fromkeys(unresolved_expansions(value, known)))
+    sourced = [label for label, _ in commands if any(h == SOURCED for h, _ in scans[label])]
+    if sourced:
+        raise EnvError(
+            f'refusing {what}: {", ".join(sourced)} runs a file in its own shell (source FILE or . FILE), or names a '
+            'variable by a glob, so it may set any variable, and the check cannot prove that every host the command '
+            'reaches is this machine or a local container. Run the file as a command of its own (bash FILE), or write '
+            'the values into the command or list their names under run.env')
+    for label, _ in commands:
+        tokens = list(dict.fromkeys(h[len(UNRESOLVED):] for h, _ in scans[label] if h.startswith(UNRESOLVED)))
         if tokens:
             raise EnvError(
                 f'refusing {what}: {label} names a host or a value this check cannot read: it expands '
                 f'{", ".join(tokens)}, whose value is not known before the command runs, so the check cannot prove that '
                 'every host the command reaches is this machine or a local container. Write the value into the '
                 'command, or, for a variable, list its name under run.env: ct-env then passes it to the step and checks the value it has (a host off this machine is still refused). '
-                'A variable set inside the command, $1, $@, $(...), `...` and $((...)) are never resolved')
-    remote = [label for label, value in commands if not command_is_local(value, known)]
+                'A variable set inside the command, $0, $1, $@, $PWD, $(...), `...` and $((...)) are never resolved')
+        names = [h[len(SETS):] for h, _ in scans[label] if h.startswith(SETS)]
+        if names:
+            raise EnvError(
+                f'refusing {what}: {label} sets {", ".join(names)} other than by NAME=value (read, printf -v, for, '
+                'mapfile, getopts, declare -n, unset, an array element or arithmetic), so the value a program reads from '
+                'it is not known before the command runs. Write NAME=value with the value in the command, or set it '
+                'in the environment and list its name under run.env: ct-env then checks the value it has')
+    remote = [label for label, _ in commands if not _all_local(scans[label])]
     if remote:
         raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container, '
                        'or a connection this check cannot read. ct-env changes data only through local services, and no target field (confirmed_by, '

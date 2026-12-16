@@ -31,8 +31,11 @@ save it, and reuse it. Commit only when the user authorized it.
   `--context prod-cluster`); neither `confirmed_by` nor
   `remote_dependencies` overrides that. The check fails closed: a data
   command that expands a variable ct-env cannot resolve, `$1`, `$(...)` or
-  `$((...))` is refused with the expansion named. Write the value into the
-  command, or list the variable under `run.env` so its value is checked. It never adopts or stops a process it did not start.
+  `$((...))` is refused with the expansion named, and so is one that sets a
+  `run.env` or host variable other than by `NAME=value` (`read PGHOST`,
+  `printf -v`, `for`) or sources a file (`source FILE`, `. FILE`). Write the
+  value into the command, or list the variable under `run.env` so its value is
+  checked. It never adopts or stops a process it did not start.
   A sandbox service (step 2) can be a dependency of the local stack for `up`
   through `remote_dependencies`, never one whose host reads as staging or
   production, and no data step runs while it is in use; ct-env never starts or

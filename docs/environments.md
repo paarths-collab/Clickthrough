@@ -249,19 +249,37 @@ reads it: quotes and backslashes are removed (`https://api"".example.com` is
 `https://api.example.com`), `$'...'` escapes are decoded, comments are skipped,
 and a variable is replaced by the value it has when the step runs, when ct-env
 knows that value: a name listed in `run.env` (its value in your shell, or unset),
-`CT_BASE_URL`, `CT_SNAPSHOT_DIR` and `CT_CLOCK_TO`, the base names ct-env passes
-(`HOME`, `PATH`, `USER`, ...), and bash's own `$?`, `$$`, `$#`, `$PWD` and
-counters. `${NAME:-default}` and `${NAME:+alternate}` are worked out from that
+`CT_BASE_URL`, `CT_SNAPSHOT_DIR` in `run.snapshot.restore` and `CT_CLOCK_TO` in
+`run.clock.set` (the only data commands ct-env gives them to; other `CT_` names
+are unset in a data command and refused), the base names ct-env passes (`HOME`,
+`PATH`, `USER`, ...), and bash's own `$?`, `$$`, `$#` and counters. `$0` is
+refused, as it is the first argument after the script in `bash -c SCRIPT ARG`,
+and so are `$PWD` and `$OLDPWD`, which `cd` changes. `${NAME:-default}` and `${NAME:+alternate}` are worked out from that
 value, and an unquoted value is split into words as bash splits it, so an empty
 one is no word at all (`mysql -h $H db.example.com` with an empty `H` is
 `mysql -h db.example.com`). Any other expansion is refused wherever it is in the
 command, with an error that names it: a variable not listed in `run.env`, one the
-command sets itself (`S=https; curl $S://...`, `read H < file`; a listed name
-counts as set when any word of the command names it outside an expansion),
+command sets itself (`S=https; curl $S://...`, `read H < file`; a listed name,
+or one of bash's own such as `SHLVL`, counts as set when any word of the command
+names it outside an expansion, read after quotes and backslashes are removed and
+braces are expanded, so `printf -v H''X ...`, `read -r H\X`, `printf -v H{X,}`
+and `eval 'H''X=...'` set `HX`),
 `$1`, `$@`, `$(...)`, `` `...` ``, `$((...))` and forms such as `${#NAME}` or
 `${NAME/x/y}`. To allow it, write the value into the command, or list the
 variable under `run.env` so ct-env passes it to the step and checks its value
-(it must point at a local service, as above). A here-document read by a program
+(it must point at a local service, as above). Two more forms are refused, as a
+program reads the value from its environment without the command expanding it:
+a command that sets a `run.env` name, or a variable whose name says it holds a
+destination (`PGHOST`, `DB_SERVER`, `DATABASE_URL`, `REDIS_URI`, `PGSERVICE`,
+...), other than by a `NAME=value` word whose value is read as above (`read
+PGHOST < file`, `printf -v PGHOST ...`, `for PGHOST in ...`, `mapfile`,
+`getopts`, `unset`, `declare -n`, an array element, arithmetic such as
+`(( PGHOST = 167772165 ))`, `exec {PGHOST}>file`); and a command that runs a
+file in its own shell (`source FILE`, `. FILE`) or names a variable by a glob
+(`read PG*`), as that may set any variable. For these, write `NAME=value` into
+the command, set the value in your shell and list the name under `run.env`, or
+run the file as a command of its own (`bash FILE`). `export NAME` alone keeps
+the value the variable has and is not refused. A here-document read by a program
 other than a shell is data (see below), and its expansions are not refused.
 A redirection's file is not an operand, except bash's `/dev/tcp/HOST/PORT` and
 `/dev/udp/HOST/PORT`, whose host is read (`> /dev/tcp/10.0.0.5/6379`,
@@ -374,8 +392,8 @@ refused too; fetch them in `run.install` or commit them. Limits: a host the
 command reaches through a script in another language (`python3 -c`, an SQL
 statement, `mongosh --eval`), a file it reads, a config file, or a shell
 variable is not seen. A `run.env` value is checked as above and stands for the
-variable when the command expands it, but a script that sets it from a file
-(`source .env`, `. ./vars.sh`) is not seen; other variables are not passed to
+variable when the command expands it; a command that sets it from a file
+(`source .env`, `. ./vars.sh`) is refused, and other variables are not passed to
 the step, and expanding one is refused.
 `run.install` and `run.boot` are not scanned. The scan is a heuristic over the
 command text. In a positional operand or in the value of an option that does

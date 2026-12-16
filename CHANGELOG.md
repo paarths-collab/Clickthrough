@@ -165,7 +165,13 @@ strings (`host='db.example.com'`), a URL with a missing scheme
 read. A `run.env` host variable (`PGHOST`, `REDIS_HOST`, `*_SERVER`) is read like
 the same inline assignment, so an integer or short dotted address
 (`PGHOST=167772165`, `PGHOST=10.1`) is refused in both. A seed or reset written
-as a shell one-liner with its own variables may now be refused.
+as a shell one-liner with its own variables may now be refused. `$0`, `$PWD`
+and `$OLDPWD` are never resolved, `CT_SNAPSHOT_DIR` and `CT_CLOCK_TO` only in
+the command ct-env gives them to, and a name the command sets is found after
+quote removal and brace expansion (`printf -v H''X`, `read -r D\B`). A command
+that sets a `run.env` or host variable other than by `NAME=value` (`read PGHOST
+< file`, `printf -v PGHOST`, `for PGHOST in`) or runs a file in its own shell
+(`source FILE`, `. FILE`) is refused, naming the variable or the form.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
