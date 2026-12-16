@@ -279,7 +279,11 @@ file in its own shell (`source FILE`, `. FILE`) or names a variable by a glob
 (`read PG*`), as that may set any variable. For these, write `NAME=value` into
 the command, set the value in your shell and list the name under `run.env`, or
 run the file as a command of its own (`bash FILE`). `export NAME` alone keeps
-the value the variable has and is not refused. A here-document read by a program
+the value the variable has and is not refused. A command that changes `IFS` in
+any way (`IFS=Q`, `declare IFS=Q`, `read IFS`) makes bash split a variable's
+unquoted value at characters the check does not know, so there every unquoted
+expansion of a variable is refused as unresolved, a `run.env` name included;
+quote it (`"$NAME"`) or leave `IFS` alone. A here-document read by a program
 other than a shell is data (see below), and its expansions are not refused.
 A redirection's file is not an operand, except bash's `/dev/tcp/HOST/PORT` and
 `/dev/udp/HOST/PORT`, whose host is read (`> /dev/tcp/10.0.0.5/6379`,
@@ -365,11 +369,16 @@ simple command these hosts are read:
   read as commands. These must be loopback (`localhost`, `127.0.0.1`, `::1`):
   a single-label name may be an alias in ssh's config, and `-F` is refused;
 - the script given to `bash -c` (and `sh`, `su -c`, `flock -c`), `eval`,
-  `env -S`, ssh's remote command, a here-document read by a shell, and a
+  `env -S`, ssh's remote command, a here-document or here-string read by a
+  shell, the operands of `echo` and `printf` piped into a shell, and a
   quoted command handed to another program as one word (`watch 'curl ...'`).
-  A here-document counts as read by a shell when a shell is any word of its
-  command (`bash <<EOF`, `sudo -u app bash <<EOF`, `timeout 60 bash <<EOF`) or
-  of a command its output is piped into (`cat <<EOF | bash`).
+  A here-document or here-string counts as read by a shell when a shell is any
+  word of its command (`bash <<EOF`, `bash <<< '...'`, `sudo -u app bash <<EOF`,
+  `timeout 60 bash <<EOF`) or of a command its output is piped into
+  (`cat <<EOF | bash`, `echo '...' | sh`); `cat` and `tee` between them pass
+  the text on. `cat FILE | bash` runs a file, like `bash FILE`; any other
+  program piped into a shell (`./gen | bash`) is refused, as the script it
+  writes is not known before the command runs.
   A here-document read by any other program (`psql <<SQL`) is data: only
   connection strings in it are read, and psql's `\c dbname user host`
   (also in `psql -c`).
@@ -390,8 +399,8 @@ and nothing on the target overrides it: not `confirmed_by`, not
 `remote_dependencies`. A seed that downloads fixtures from a web address is
 refused too; fetch them in `run.install` or commit them. Limits: a host the
 command reaches through a script in another language (`python3 -c`, an SQL
-statement, `mongosh --eval`), a file it reads, a config file, or a shell
-variable is not seen. A `run.env` value is checked as above and stands for the
+statement, `mongosh --eval`), a file it reads or runs, or a config file is not
+seen. A `run.env` value is checked as above and stands for the
 variable when the command expands it; a command that sets it from a file
 (`source .env`, `. ./vars.sh`) is refused, and other variables are not passed to
 the step, and expanding one is refused.
@@ -400,9 +409,9 @@ command text. In a positional operand or in the value of an option that does
 not say it is a destination, a dotted name without a port
 (`./seed db.example.com`, `./seed --pg db.example.com`,
 `kcat -b db.example.com`) and an all-digit address (`./seed 167772165`) are not
-read. A network client the scan cannot see by name is not read as one: a
-program name from a command substitution (`$(printf curl) api.example.com/x`),
-a shell function, `xargs` fed from a pipe (`echo api.example.com/x | xargs
+read. A network client the scan cannot see by name is not read as one (a
+program name from a command substitution, `$(printf curl) api.example.com/x`,
+is refused as unresolved): a shell function, `xargs` fed from a pipe (`echo api.example.com/x | xargs
 curl`), or a script written to a file and then run. Server-side and client
 shell escapes (redis `MIGRATE`, psql `\!`, mysql `system`),
 `openssl s_client -connect host` without a port, and YAML or JS objects

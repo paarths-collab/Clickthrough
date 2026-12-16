@@ -854,6 +854,52 @@ class ProdGuardTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('ran-seed', self.ran())
 
+    def test_round7_a_command_that_changes_ifs_has_its_unquoted_variables_refused(self):
+        # IFS=Q makes bash split X='appQ-hQ167772165' into app -h 167772165 (10.0.0.5); the scan splits at whitespace.
+        for prefix in ('IFS=Q;', 'declare IFS=Q;', 'export IFS=Q;', 'read IFS <<< Q;', 'printf -v IFS Q;',
+                       'for IFS in Q; do :; done;', "IFS=$'Q';"):
+            with self.subTest(prefix=prefix):
+                result = self.seed_with(f'{prefix} {PY} mark.py seed $X', ['X'], {'X': 'appQ-hQ167772165'})
+                self.refused(result, 'expands $X (the command changes IFS)', 'quote it')
+                self.assert_hidden(result)
+        env = load_env()
+        known = {'X': 'appQ-hQ167772165'}
+        self.assertFalse(env.command_is_local('IFS=Q; ./psql ${X} -f seed.sql', known))
+        self.assertFalse(env.command_is_local("bash -c 'IFS=Q; ./psql $X -f seed.sql'", known))
+        self.assertTrue(env.command_is_local('IFS=Q; ./psql "$X" -f seed.sql', known))  # quoted: not split
+        self.assertTrue(env.command_is_local('./psql $X -f seed.sql', known))  # IFS unchanged: one word
+
+    def test_round7_a_script_a_shell_reads_from_a_here_string_or_a_pipe_is_read(self):
+        for command in (f"bash <<< 'true; {PY} mark.py seed -h db.example.com -c \"truncate t\"'",
+                        f"echo 'true; {PY} mark.py seed -h db.example.com -c truncate' | bash",
+                        f"printf '%s\\n' 'true; {PY} mark.py seed -h db.example.com' | sh",
+                        f"sh -s <<< 'true; {PY} mark.py seed -X POST https://api.example.com/reset'",
+                        f"cat <<< 'true; {PY} mark.py seed -h db.example.com' | bash"):
+            with self.subTest(command=command):
+                result = self.seed_with(command)
+                self.refused(result, 'run.seed names a host')
+                self.assert_hidden(result)
+        result = self.seed_with(f"bash <<< 'true; {PY} mark.py seed -h \"$H\"'")
+        self.refused(result, 'expands $H')
+        result = self.seed_with(f"echo 'true; {PY} mark.py seed' > gen.sh; cat gen.sh | sed s/x/x/ | bash")
+        self.refused(result, 'pipes the output of a program into a shell')
+        env = load_env()
+        for command in ("printf '%s\\n' 'true; psql -h db.example.com' | sh",
+                        "sh -s <<< 'true; curl -X POST https://api.example.com/reset'", './gen | bash',
+                        './gen | tee x.log | bash'):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, {}))
+
+    def test_round7_honest_here_strings_and_pipes_still_run(self):
+        (self.root / 'seed.sh').write_text(f'{PY} mark.py seed\n')
+        for command in (f"bash <<< 'true; {PY} mark.py seed -h localhost'", f"echo '{PY} mark.py seed' | bash",
+                        "cat seed.sh | bash", f"{PY} mark.py seed -h localhost <<< 'select 1'",
+                        f"echo 'select 1' | {PY} mark.py seed -h 127.0.0.1", f'{PY} mark.py seed "$X"'):
+            with self.subTest(command=command):
+                result = self.seed_with(command, ['X'], {'X': 'appQ-hQ167772165'})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ran-seed', self.ran())
+
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')
         repeat = importlib.util.module_from_spec(spec)

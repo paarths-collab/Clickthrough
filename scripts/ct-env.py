@@ -380,7 +380,13 @@ SETS = UNREADABLE + 'sets '  # the command sets this variable other than by a NA
 # unresolved collects the expansions whose value is not known, or is None when they are read as empty instead
 # (the second reading of an argument array, which no shell expands); commands collects the simple commands read as
 # shell code; removed holds the names the command may set itself, which are not known even when known lists them.
-_EXPANSION = {'known': {}, 'unresolved': None, 'commands': None, 'removed': frozenset()}
+# ifs is set when the command may change IFS (IFS=Q, declare IFS=Q, read IFS): bash then splits the unquoted
+# value of a known variable at characters this check does not know, so that expansion is unresolved too.
+_EXPANSION = {'known': {}, 'unresolved': None, 'commands': None, 'removed': frozenset(), 'ifs': False}
+# A shell reads its script from stdin that a program other than echo, printf or cat writes (gen | bash): never local.
+# The operands of echo and printf piped into a shell are read as the script; cat prints its files (like bash FILE,
+# which runs a file as a command of its own) or its here-document or here-string, which is read.
+STDIN_SCRIPT = UNREADABLE + 'stdin-script'
 SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'su', 'runuser', 'flock'})
 # Client programs whose own short option names the server: mysql -h db, mysql -hdb, sqlcmd -S db.
 SHORT_HOST_OPTION = {
@@ -596,11 +602,15 @@ def _shell_read(text, nested, data):
     commands, words, word, in_word, literal = [], [], [], False, False
     heredocs, drop_next, i, n = [], False, 0, len(text)
     piped = set()  # indexes of commands whose output a | sends to the next command
+    herestrings, herestring_next = [], False  # (index of the command, the here-string word): bash <<< 'SCRIPT'
 
     def end_word():
-        nonlocal word, in_word, drop_next, literal
+        nonlocal word, in_word, drop_next, literal, herestring_next
         if in_word:
             text_word = ''.join(word)
+            if herestring_next:
+                herestrings.append((len(commands), text_word.replace(SPLIT, ' ')))
+                herestring_next = False
             # An unquoted expansion is split into words at whitespace, and one that leaves nothing, unquoted,
             # is no word at all: mysql -h $EMPTY db.example.com is mysql -h db.example.com.
             pieces = [p for p in text_word.split(SPLIT) if p] if SPLIT in text_word else [text_word]
@@ -647,7 +657,11 @@ def _shell_read(text, nested, data):
             in_word = literal = True
         elif c == '$':
             quoted = text[i + 1:i + 2] in ('"', "'")
+            start = i
             i, part = _dollar(text, i, nested)
+            if _EXPANSION['ifs'] and not quoted and part not in ('', '$') and UNREADABLE not in part:
+                # IFS=Q; psql $X: bash splits X at Q, so its words are not known
+                part = _unresolved(re.sub(r'[{}]', '', text[start:i]).split(':')[0] + ' (the command changes IFS)')
             word.append(part if quoted or part == '$' else re.sub(r'[ \t\n]+', SPLIT, part))
             in_word = True
             literal = literal or quoted or part == '$'
@@ -689,7 +703,8 @@ def _shell_read(text, nested, data):
                 word, in_word = [], False
             end_word()
             if text.startswith('<<<', i):
-                i += 3  # a here-string is a word of the command
+                i += 3  # a here-string is a word of the command, and the script when a shell reads it
+                herestring_next = True
             elif text.startswith('<<', i):
                 strip = text.startswith('<<-', i)
                 i += 3 if strip else 2
@@ -717,6 +732,26 @@ def _shell_read(text, nested, data):
             in_word = literal = True
             i += 1
     end_command()
+    for index, body in herestrings:  # bash <<< 'SCRIPT', cat <<< 'SCRIPT' | sh: read like a here-document
+        if shell_reads(index):
+            nested.append(body)
+    def program_of(words):
+        start = next((k for k, w in enumerate(words) if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*\+?=.*', w, re.S)),
+                     len(words))
+        return (os.path.basename(words[start]), words[start + 1:]) if start < len(words) else ('', [])
+
+    for index in sorted(piped):  # echo 'SCRIPT' | bash, printf '%s' 'SCRIPT' | sh, gen | bash
+        if index + 1 >= len(commands) or not any(os.path.basename(w) in SHELLS for w in commands[index + 1]):
+            continue
+        while True:  # back through cat and tee, which pass the text on: cat <<EOF | tee x.log | bash
+            program, operands = program_of(commands[index])
+            if program in ('echo', 'printf'):
+                nested.extend(w for w in operands if not re.fullmatch(r'-[A-Za-z]+', w))
+            elif program not in ('cat', 'tee'):
+                nested.append(STDIN_SCRIPT)
+            if program not in ('cat', 'tee') or index - 1 not in piped:
+                break
+            index -= 1
     return commands, nested, data
 
 
@@ -1160,6 +1195,9 @@ def _scan_script(text, found, depth=0):
     for words in commands:
         _scan_words(words, found, depth)
     for script in nested:
+        if script == STDIN_SCRIPT:
+            found.append((STDIN_SCRIPT, False))
+            continue
         _scan_script(script, found, depth + 1)
     for body in data:  # a here-document a client reads (psql <<SQL): only connection strings and \c in it count
         found += [(h, False) for value in _dsn_values(body) for h in option_hosts(value)]
@@ -1282,7 +1320,7 @@ def command_hosts(value, known=None):
     array is not expanded by anything: it is read as written, and again with known variables expanded and unknown
     ones empty; a script in it handed to a shell (sh -c '...') is read as a string."""
     known = dict(known or {})
-    settable = set(known) | {n for n in SHELL_KNOWN if VAR.fullmatch(n)}
+    settable = set(known) | {n for n in SHELL_KNOWN if VAR.fullmatch(n)} | {'IFS'}
     exported = {n for n in known if n not in BASE_ENV}
     removed = set()
     while True:  # until no further name is found set: a removed name's expansion may hide fewer words
@@ -1303,7 +1341,7 @@ def _command_hosts(value, known, removed):
     where the names in removed are not known."""
     found, unresolved, commands, saved = [], [], [], dict(_EXPANSION)
     _EXPANSION.update(known={k: v for k, v in known.items() if k not in removed}, unresolved=unresolved,
-                      commands=commands, removed=removed)
+                      commands=commands, removed=removed, ifs='IFS' in removed)
     try:
         if isinstance(value, str):
             _scan_script(value, found)
@@ -1382,6 +1420,13 @@ def check_data_step(entry, name, run, args, env=None, passed=()):
             'variable by a glob, so it may set any variable, and the check cannot prove that every host the command '
             'reaches is this machine or a local container. Run the file as a command of its own (bash FILE), or write '
             'the values into the command or list their names under run.env')
+    piped = [label for label, _ in commands if any(h == STDIN_SCRIPT for h, _ in scans[label])]
+    if piped:
+        raise EnvError(
+            f'refusing {what}: {", ".join(piped)} pipes the output of a program into a shell (such as gen | bash), so the '
+            'script the shell runs is not known before the command runs, and the check cannot prove that every host it '
+            'reaches is this machine or a local container. Write the script into a file and run it as a command of its '
+            'own (bash FILE), or write the commands into the step')
     for label, _ in commands:
         tokens = list(dict.fromkeys(h[len(UNRESOLVED):] for h, _ in scans[label] if h.startswith(UNRESOLVED)))
         if tokens:
@@ -1390,7 +1435,8 @@ def check_data_step(entry, name, run, args, env=None, passed=()):
                 f'{", ".join(tokens)}, whose value is not known before the command runs, so the check cannot prove that '
                 'every host the command reaches is this machine or a local container. Write the value into the '
                 'command, or, for a variable, list its name under run.env: ct-env then passes it to the step and checks the value it has (a host off this machine is still refused). '
-                'A variable set inside the command, $0, $1, $@, $PWD, $(...), `...` and $((...)) are never resolved')
+                'A variable set inside the command, $0, $1, $@, $PWD, $(...), `...` and $((...)) are never resolved, '
+                'and neither is an unquoted variable when the command changes IFS (quote it: "$NAME")')
         names = [h[len(SETS):] for h, _ in scans[label] if h.startswith(SETS)]
         if names:
             raise EnvError(

@@ -153,7 +153,9 @@ unless it can positively classify a repository as having no interface, and
 
 `ct-env.py`'s check of data commands (seed, reset, prove, job, clock moves,
 snapshot restore) now fails closed. A command runs only when every host it could
-reach is proven local. A string command that expands a variable ct-env cannot
+reach is proven local, within the limits listed in `docs/environments.md`
+(a script in another language, a file the command reads or runs, `xargs` fed
+from a pipe). A string command that expands a variable ct-env cannot
 resolve (one not listed in `run.env`, or one the command sets itself), `$1`,
 `$@`, `$(...)`, `` `...` `` or `$((...))` is refused, and the error names the
 expansion. To allow it, write the value into the command, or list the variable
@@ -171,7 +173,11 @@ the command ct-env gives them to, and a name the command sets is found after
 quote removal and brace expansion (`printf -v H''X`, `read -r D\B`). A command
 that sets a `run.env` or host variable other than by `NAME=value` (`read PGHOST
 < file`, `printf -v PGHOST`, `for PGHOST in`) or runs a file in its own shell
-(`source FILE`, `. FILE`) is refused, naming the variable or the form.
+(`source FILE`, `. FILE`) is refused, naming the variable or the form. A command
+that changes `IFS` has its unquoted variables refused as unresolved (quote them),
+a script a shell reads from a here-string or from `echo`/`printf` through a pipe
+is read like a here-document, and another program piped into a shell
+(`./gen | bash`) is refused.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
