@@ -208,6 +208,29 @@ class ReportModeTest(ProjectCase):
                 self.assertEqual(victim.read_text(), 'keep me\n')
                 self.assertEqual(out.stdout, '')
 
+    def test_watch_folder_swapped_for_a_symlink_later_is_never_written_through(self):
+        # sweep N36: the folder was checked only at the start (and before a batch); status.json was then written
+        # by atomic_json through a runs/watch swapped for a symlink, in report and run mode.
+        for run in (False, True):
+            with self.subTest(run=run):
+                outside = tempfile.TemporaryDirectory()
+                self.addCleanup(outside.cleanup)
+                folder = self.root / '.clickthrough/runs/watch'
+                for old in self.root.glob('.clickthrough/runs/watch.old*'):
+                    shutil.rmtree(old)
+                if folder.is_symlink():
+                    folder.unlink()
+                watch = Watch(self, self.root, run=run)
+                folder.rename(self.root / f'.clickthrough/runs/watch.old{int(run)}')
+                folder.symlink_to(outside.name)
+                edit(self.root / 'src/a.js', f'edited {run}\n')
+                watch.process.wait(timeout=scaled(90))
+                self.assertEqual(watch.process.returncode, 2, watch.stderr())
+                self.assertIn('status.json not written', watch.stderr())
+                self.assertNotIn('Traceback', watch.stderr())
+                self.assertEqual(os.listdir(outside.name), [])
+                self.assertEqual(self.runs(), [])
+
     def test_second_watcher_is_refused_naming_the_first(self):
         watch = Watch(self, self.root, run=False)
         out = tool(self.root, 'ct-watch.py', '--project', str(self.root))
@@ -364,6 +387,24 @@ class RunModeTest(ProjectCase):
                 self.assertIn('symlink', record['error'])
                 self.assertEqual(victim.read_text(), 'keep me\n')
                 self.assertEqual(self.runs(), [])
+
+    def test_hard_linked_batch_output_is_refused_and_never_truncated(self):
+        # sweep N36: O_NOFOLLOW does not see a hard link; batch.err linked to a file elsewhere was truncated.
+        outside = tempfile.TemporaryDirectory(dir=self.root.parent)
+        self.addCleanup(outside.cleanup)
+        folder = self.root / '.clickthrough/runs/watch'
+        folder.mkdir(parents=True)
+        victim = Path(outside.name) / 'victim.txt'
+        victim.write_text('keep me\n')
+        os.link(victim, folder / 'batch.err')
+        out = tool(self.root, 'ct-watch.py', '--project', str(self.root), '--now', '--once', '--update',
+                   '--environment', 'fixture', '--', *command())
+        self.assertEqual(out.returncode, 2, out.stderr)
+        record = json.loads(out.stdout)
+        self.assertEqual(record['outcome'], 'error')
+        self.assertIn('hard link', record['error'])
+        self.assertEqual(victim.read_text(), 'keep me\n')
+        self.assertEqual(self.runs(), [])
 
     def test_invalid_yaml_with_select_all_is_an_error_cycle(self):
         # sweep N46: yaml.YAMLError from read_registry escaped run_cycle and killed the watcher with exit 1.

@@ -57,7 +57,11 @@ One JSON object per cycle on standard output (JSON Lines), and the last one in
 The watcher writes only in that folder (`status.json`, `watch.lock`,
 `batch.out`, `batch.err`). It refuses to start, and a cycle to start a batch,
 when the folder, `.clickthrough/runs` or `.clickthrough` is a symlink, or
-`watch.lock`, `batch.out` or `batch.err` is one: it never writes through a link.
+`watch.lock`, `batch.out` or `batch.err` is one or has another hard link: it
+never writes through a link. Each write opens the folder again one level at a
+time without following links, so a folder swapped for a link while the watcher
+runs is not written through either: `status.json` is then not written, the
+cycle's line is still printed, and the watcher stops with exit 2.
 
 ```json
 {"version": 1, "cycle": 3, "started_at": "...", "ended_at": "...",

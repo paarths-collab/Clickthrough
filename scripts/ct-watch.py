@@ -51,11 +51,13 @@ Needs PyYAML.
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import errno
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -63,7 +65,7 @@ import time
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import atomic_json, read_registry  # noqa: E402
+from ct_core import read_registry  # noqa: E402
 import ct_changes  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -113,30 +115,80 @@ def last_line(text, default):
 WATCH_FOLDER = '.clickthrough/runs/watch'
 
 
-def watch_folder(root):
-    """.clickthrough/runs/watch, made if missing. Refused (Usage) when it or a folder above it in the project
-    is a symlink, or it is not a folder inside the project: the watcher writes its lock and the batch output
-    there, and must never write through a link into a file elsewhere."""
-    folder = root / WATCH_FOLDER
-    for path in (root / '.clickthrough', root / '.clickthrough/runs', folder):
-        if path.is_symlink():
-            raise Usage(f'{path.relative_to(root)} is a symlink; ct-watch will not write through it')
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if folder.is_symlink() or not folder.is_dir() or folder.resolve() != root.resolve() / WATCH_FOLDER:
-        raise Usage(f'{WATCH_FOLDER} is not a folder inside the project; ct-watch will not write there')
-    return folder
+def open_watch_folder(root):
+    """A descriptor of .clickthrough/runs/watch, made if missing, opened one folder at a time from the project
+    with O_NOFOLLOW: refused (Usage) when it or a folder above it in the project is a symlink or not a folder.
+    The watcher writes its lock, status.json and the batch output relative to this descriptor, so a folder
+    swapped for a link at any time (also between a check and a write) is never written through."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    done = []
+    try:
+        for name in WATCH_FOLDER.split('/'):
+            done.append(name)
+            try:
+                os.mkdir(name, 0o700 if name == 'watch' else 0o777, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTDIR, errno.ELOOP):
+                    raise
+                link = stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+                raise Usage(f"{'/'.join(done)} is " + ('a symlink; ct-watch will not write through it' if link
+                            else 'not a folder; ct-watch will not write there')) from None
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
-def private_file(path, flags):
-    """os.open of a file the watcher owns, never through a symlink (O_NOFOLLOW), created 0600."""
-    if path.is_symlink():
-        raise Usage(f'{path.name} is a symlink; ct-watch will not write through it')
-    return os.open(path, flags | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+def private_file(folder_fd, name, flags):
+    """os.open of a file the watcher owns in its folder, never through a symlink (O_NOFOLLOW) nor into a file
+    with another hard link (it would truncate that file elsewhere), created 0600."""
+    try:
+        fd = os.open(name, (flags & ~os.O_TRUNC) | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=folder_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Usage(f'{name} is a symlink; ct-watch will not write through it') from None
+        raise
+    if os.fstat(fd).st_nlink > 1:
+        os.close(fd)
+        raise Usage(f'{name} has another hard link; ct-watch will not write into it')
+    if flags & os.O_TRUNC:   # only once it is known to be the watcher's own file
+        os.ftruncate(fd, 0)
+    return fd
+
+
+def write_status(root, record):
+    """status.json in the watch folder, replaced atomically, written relative to its descriptor."""
+    folder = open_watch_folder(root)
+    tmp = f'.status-{os.getpid()}.tmp'
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(record, stream, indent=2)
+                stream.write('\n')
+            os.replace(tmp, 'status.json', src_dir_fd=folder, dst_dir_fd=folder)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=folder)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(folder)
 
 
 def acquire_lock(root):
     """An exclusive lock for this watcher; a second one on the same project is refused, naming the first."""
-    handle = os.fdopen(private_file(watch_folder(root) / 'watch.lock', os.O_RDWR), 'r+')
+    folder = open_watch_folder(root)
+    try:
+        handle = os.fdopen(private_file(folder, 'watch.lock', os.O_RDWR), 'r+')
+    finally:
+        os.close(folder)
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -212,11 +264,24 @@ class Watcher:
         self.previous_during = set()
         self.process = None
         self.stopped_batch = False
+        self.refused = None
 
     # -- output ---------------------------------------------------------
+    def write_status(self, record):
+        """status.json, unless the watch folder became a link or not a folder since the start: then it is not
+        written, the refusal is said, self.refused holds it and the loop stops (exit 2). True when written."""
+        try:
+            write_status(self.root, record)
+            return True
+        except (Usage, OSError) as exc:
+            self.refused = f'status.json not written: {exc}'
+            say(self.refused)
+            return False
+
     def emit(self, record):
-        atomic_json(self.status_path, record)
+        written = self.write_status(record)
         print(json.dumps(record, ensure_ascii=True), flush=True)
+        return written
 
     def record(self, started, trigger, outcome, **extra):
         self.cycle += 1
@@ -284,13 +349,17 @@ class Watcher:
             say('no flow linked to this change')
             return self.record(started, trigger, 'no_flows', affected=affected), 0
         try:
-            folder = watch_folder(self.root)
-            out_fd = private_file(folder / 'batch.out', os.O_WRONLY | os.O_TRUNC)
+            folder_fd = open_watch_folder(self.root)
             try:
-                err_fd = private_file(folder / 'batch.err', os.O_WRONLY | os.O_TRUNC)
-            except BaseException:
-                os.close(out_fd)
-                raise
+                out_fd = private_file(folder_fd, 'batch.out', os.O_WRONLY | os.O_TRUNC)
+                try:
+                    err_fd = private_file(folder_fd, 'batch.err', os.O_WRONLY | os.O_TRUNC)
+                except BaseException:
+                    os.close(out_fd)
+                    raise
+            finally:
+                os.close(folder_fd)
+            folder = self.root / WATCH_FOLDER
         except (Usage, OSError) as exc:
             say(str(exc))
             return self.record(started, trigger, 'error', error=str(exc)), 2
@@ -318,10 +387,13 @@ class Watcher:
                                         stdout=out, stderr=err, text=True, start_new_session=True)
         out.close()
         err.close()
-        atomic_json(self.status_path, {'version': 1, 'cycle': self.cycle + 1, 'started_at': started,
-                                       'trigger': trigger, 'mode': self.mode, 'outcome': 'running',
-                                       'batch': {'pid': self.process.pid, 'run_id': run_id, 'flows': flows,
-                                                 'started_at': now()}, 'note': NOTE})
+        if not self.write_status({'version': 1, 'cycle': self.cycle + 1, 'started_at': started,
+                                  'trigger': trigger, 'mode': self.mode, 'outcome': 'running',
+                                  'batch': {'pid': self.process.pid, 'run_id': run_id, 'flows': flows,
+                                            'started_at': now()}, 'note': NOTE}):
+            self.stop_batch()
+            self.process = None
+            return self.record(started, trigger, 'error', run_id=run_id, error=self.refused), 2
         if stdin:
             self.process.stdin.write(stdin)
             self.process.stdin.close()
@@ -430,7 +502,8 @@ class Watcher:
                 except OSError as exc:   # the tree kept moving under exact_state: this cycle tested nothing
                     error = f'cannot read the project: {exc}'
                     say(error)
-                    self.emit(self.record(now(), None, 'error', error=error))
+                    if not self.emit(self.record(now(), None, 'error', error=error)):
+                        return 2
                     code = 2
                     continue
                 # Compared with the last state tested, so a change saved again after changed_by_batch says so.
@@ -447,7 +520,8 @@ class Watcher:
                                          gate=self.gate())
                     self.batch_written = set()
                     untested = (tested, set(paths))
-                    self.emit(record)
+                    if not self.emit(record):
+                        return 2
                     code = 2
                     continue
                 say('change seen: ' + (', '.join(paths[:10]) + (' ...' if len(paths) > 10 else '')
@@ -463,13 +537,15 @@ class Watcher:
                     retry = (record['outcome'], trigger, scan, paths)
                     if repeated:   # still busy: retried quietly, printed once; status.json stays current
                         self.cycle -= 1
-                        atomic_json(self.status_path, dict(record, cycle=self.cycle))
+                        if not self.write_status(dict(record, cycle=self.cycle)):
+                            return 2
                         continue
                 self.after_batch(record, scan)
                 # What the batch left behind is compared with the state that started it, so a test that
                 # writes into the project is seen as a change (and named) rather than absorbed.
                 last_scan = scan
-            self.emit(record)
+            if not self.emit(record):
+                return 2
         return code
 
 
