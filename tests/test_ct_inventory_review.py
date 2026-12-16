@@ -195,5 +195,53 @@ class InventoryReviewGateTest(unittest.TestCase):
         self.assertNotIn("inventory needs an independent reconciliation", out)
 
 
+class NewlyFoundRoutesGateTest(unittest.TestCase):
+    """A route the scan finds for the first time (here one that JSX text used to hide: owner report on the
+    JavaScript lexer) changes the inventory, so a review recorded before it is stale and READY is refused
+    until the regenerated inventory is reconciled and recorded again."""
+    APP = ("import { Hono } from 'hono'\nconst app = new Hono()\n"
+           "app.get('/home', (c) => c.html(<p>Match every path with /*</p>))\n")
+    ADDED = "app.get('/admin/export', (c) => c.text('csv'))\napp.get('/docs', (c) => c.html(<p>end */</p>))\n"
+
+    def scan(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "index.tsx").write_text(text)
+            data = json.loads(subprocess.run([sys.executable, str(INVENTORY), tmp, "--json"],
+                                             capture_output=True, text=True, check=True).stdout)
+        return data["items"], data["diagnostics"], data["items_sha256"], data["items_count"]
+
+    def gate(self, items, reviewed):
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_ct_check
+
+        def mutate(root):
+            path = root / ".clickthrough" / "flows.yaml"
+            data = yaml.safe_load(path.read_text())
+            data["inventory_review"] = {"reviewer": "r", "notes": "reconciled", "items_sha256": reviewed[0],
+                                        "items_count": reviewed[1], "product_sha256": "0" * 64}
+            path.write_text(yaml.safe_dump(data))
+        registry = json.loads(json.dumps(test_ct_check.BASE))
+        registry["surfaces"][0]["covers"] = ["GET /home", "GET /admin/*", "GET /docs"]
+        case = test_ct_check.CheckTest()
+        code, out = case.run_check(registry, inventory=items, mutate=mutate)
+        return code, out, case.verdict(out)
+
+    def test_a_newly_found_route_makes_the_review_stale_until_it_is_recorded_again(self):
+        before = self.scan(self.APP)
+        after = self.scan(self.APP + self.ADDED)
+        self.assertEqual(sorted(i["what"] for i in after[0] if i["kind"] == "route"),
+                         ["GET /admin/export", "GET /docs", "GET /home"])
+        self.assertEqual(after[1], [])
+        self.assertNotEqual(before[2], after[2])
+        code, out, verdict = self.gate(after[0], before[2:])
+        self.assertIn(f"inventory review is stale: entry points changed since the review ({after[3]} now, "
+                      f"{before[3]} reviewed)", out)
+        self.assertNotEqual(verdict, "READY", out)
+        self.assertNotEqual(code, 0, out)
+        code, out, verdict = self.gate(after[0], after[2:])  # reconciled and recorded again
+        self.assertNotIn("inventory review is stale", out)
+        self.assertEqual((code, verdict), (0, "READY"), out)
+
 if __name__ == "__main__":
     unittest.main()

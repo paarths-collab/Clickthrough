@@ -28,6 +28,13 @@ inventory review now sees one more entry point or scan limit of the same name in
 a file. A recorded inventory review can read as stale once for that reason:
 review the new list and record it again.
 
+JavaScript and TypeScript comments are found by a lexer, so a regular expression,
+a template literal, JSX text such as `<code>/*</code>` or a TypeScript type
+assertion no longer hides the routes after it, and a commented-out route stays out
+even when its comment shows a "/*" example. What the lexer cannot read is reported
+as could not determine and the rest of the file is still read. Routes found this
+way make a recorded inventory review stale: reconcile them and record it again.
+
 Service doubles support required fields, route overrides, response sequences,
 delays, disconnections and recursive credential redaction. CI includes Linux and
 macOS lifecycle/regression coverage. Optional behavioral evaluations use separate

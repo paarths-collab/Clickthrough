@@ -196,7 +196,7 @@ class TestRegexLiterals(unittest.TestCase):
     def test_a_regex_that_looks_like_a_comment_hides_no_later_route(self):
         for line in (r"const trim = s => s.replace(/\/*$/, '')", r"url = path.replace(/^\/*/, '/')",
                      r"if (!/[/*]/.test(p)) { }", r"const t = s => /`/.test(s)", "function f(s) { return /\\/*x/.test(s) }",
-                     "const never = 'closed' /* unterminated"):
+                     "const never = 'closed' /* unterminated", "if (ok) /\\/*$/.test(s)"):
             with self.subTest(line=line):
                 text = inventory.blank_comments(line + "\n" + self.ROUTES + "/* last */\n", regex=True)
                 self.assertEqual([what for what, _ in inventory.js_items("const app = express()\n" + text)[0]],
@@ -220,7 +220,7 @@ class TestRegexLiterals(unittest.TestCase):
     def test_an_undecided_comment_is_a_scan_limit_and_hides_no_later_route(self):
         # Audit items 4, 55: when it cannot tell where a "/*" comment ends, the scan says so and reads on.
         for first in ("const never = 'closed' /* unterminated\n", "const never = 'closed' /* never closed at all\n",
-                      "if (ok) /\\/*$/.test(s)\n"):
+                      "f(ok) /\\/*$/.test(s)\n"):
             last = "" if "at all" in first else "/* last */\n"
             with self.subTest(first=first):
                 items, notes = scan_project({"server.js": "const app = express()\n" + first + self.ROUTES + last})
@@ -236,6 +236,120 @@ class TestRegexLiterals(unittest.TestCase):
         self.assertEqual(notes, [])
         self.assertEqual([what for what, _ in inventory.js_items(masked)[0]], ["GET /hello", "DELETE /users/:id"])
         self.assertEqual(masked.count("\n"), text.count("\n"))
+
+
+def scan_routes(files):
+    """([(route, file:line)], [(file:line, reason)]) of a small fixture project, diagnostics of every kind."""
+    with tempfile.TemporaryDirectory() as tmp:
+        build(tmp, files)
+        out = subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True, check=True)
+        data = json.loads(out.stdout)
+    routes = sorted((i["what"], i["where"]) for i in data["items"] if i["kind"] == "route")
+    return routes, [(d["path"], d["reason"]) for d in data["diagnostics"]]
+
+
+class TestJsLexer(unittest.TestCase):
+    """Owner report: JavaScript comments are found by a lexer, not by a pattern that a regular expression,
+    a template literal, JSX text or a TypeScript type assertion can fool."""
+    EXPRESS = "const express = require('express');\nconst app = express();\n"
+    HONO = "import { Hono } from 'hono'\nconst app = new Hono()\n"
+
+    def test_the_reported_express_app_lists_both_routes(self):
+        routes, notes = scan_routes({"server.js": self.EXPRESS + "app.get(/^\\/a\\/\\d+$/, h);\nconst re = /\\/\\*/;\n"
+                                     "app.get('/users', list);\napp.post('/orders', create);\n"})
+        self.assertEqual(routes, [("GET /users", "server.js:5"), ("POST /orders", "server.js:6")])
+        self.assertEqual(notes, [("server.js:3", "could not determine: route path is computed")])
+
+    def test_jsx_text_opens_no_comment(self):
+        # A Hono app that renders JSX: "/*" and "//" in element text are text.
+        routes, notes = scan_routes({"src/index.tsx": self.HONO +
+                                     "app.get('/', (c) => c.html(<p>Match all with /*</p>))\n"
+                                     "app.get('/health', (c) => c.text('ok'))\n"
+                                     "app.get('/docs', (c) => c.html(<a href=\"/d\">https://example.com/docs</a>)); app.get('/v', h)\n"
+                                     "app.get('/end', (c) => c.html(<p>*/ and {/* app.get('/dead', h) */}</p>))\n"})
+        self.assertEqual(routes, [("GET /", "src/index.tsx:3"), ("GET /docs", "src/index.tsx:5"),
+                                  ("GET /end", "src/index.tsx:6"), ("GET /health", "src/index.tsx:4"),
+                                  ("GET /v", "src/index.tsx:5")])
+        self.assertEqual(notes, [])
+
+    def test_template_literals_with_nested_code_and_regex_after_a_condition(self):
+        routes, notes = scan_routes({"server.js": self.EXPRESS +
+                                     "const s = `x ${ '}' + `/*` } ${a ? `${b}` : '`'} y`;\n"
+                                     "app.get('/a', h);\n"
+                                     "if (ok) /\\/*$/.test(s);\n"
+                                     "while (m) /[/*]/g.exec(s); const half = total / 2; /* note */\n"
+                                     "app.get('/b', h);\n"})
+        self.assertEqual(routes, [("GET /a", "server.js:4"), ("GET /b", "server.js:7")])
+        self.assertEqual(notes, [])
+
+    def test_typescript_assertions_generics_and_decorators(self):
+        routes, notes = scan_routes({
+            "server.ts": "import express from 'express';\nconst app = express();\n"
+                         "const r = <RegExp>/\\/*/;\nconst m = new Map<string, RegExp>([['k', /\\/*/]]);\n"
+                         "@Validate(/\\/*/)\nclass A { f = (x: number) => x! / 2 /* half */ }\n"
+                         "app.get('/a', h);\nconst v = f<number>(a) / g<number>(b) /* r */;\napp.get('/b', h);\n",
+            "client.tsx": "import express from 'express';\nconst app = express();\n"
+                          "const id = <T,>(x: T) => /\\/*/.test(String(x));\napp.get('/c', h);\n"})
+        self.assertEqual(routes, [("GET /a", "server.ts:7"), ("GET /b", "server.ts:9"), ("GET /c", "client.tsx:4")])
+        self.assertEqual(notes, [])
+
+    def test_commented_out_routes_stay_out(self):
+        routes, notes = scan_routes({"server.js": self.EXPRESS +
+                                     "// app.get('/dead1', h);\n/* app.get('/dead2', h); */\n"
+                                     "/**\n * Example:\n *   /* a nested opener\n *   app.get('/dead3', h)\n */\n"
+                                     "/*\n Serves /static/*\n app.get('/dead4', h)\n */\n"
+                                     "app.get('/live', h); // app.get('/dead5', h)\n"})
+        self.assertEqual(routes, [("GET /live", "server.js:14")])
+        self.assertEqual(notes, [])
+
+    def test_what_cannot_be_read_is_reported_and_the_rest_is_read(self):
+        cases = {
+            "server.js": ("app.get('/a', h);\nconst s = `never closed;\napp.get('/b', h);\n",
+                          "server.js:4", 'where the template literal that this "`" opens ends'),
+            "view.jsx": ("app.get('/a', h);\nconst el = <div>\napp.get('/b', h);\n",
+                         "view.jsx:4", 'whether this "<" starts a JSX element: it never ends'),
+            "x.js": ("app.get('/a', h);\nx = f(ok) /\\/*$/.test(s)\napp.get('/b', h);\n",
+                     "x.js:4", 'whether this "/" starts a regular expression or a comment'),
+            "y.js": ("app.get('/a', h);\n/* never closed\napp.get('/b', h);\n",
+                     "y.js:4", 'where the comment that this "/*" opens ends: it is never closed'),
+        }
+        for name, (body, where, why) in cases.items():
+            with self.subTest(file=name):
+                routes, notes = scan_routes({name: self.EXPRESS + body})
+                self.assertEqual(routes, [("GET /a", f"{name}:3"), ("GET /b", f"{name}:5")])
+                self.assertEqual([path for path, _ in notes], [where], notes)
+                self.assertIn(why, notes[0][1])
+                self.assertTrue(notes[0][1].startswith("could not determine: "))
+
+    def test_offsets_and_lines_are_kept(self):
+        text = ("const a = /\\/*'(/g; // c\nconst t = `${`x /* y`}` /* z\n */\n"
+                "const el = <p>Don't /* </p>; s = 'q' /* w */\n#x\n")
+        masked = inventory.blank_js_comments(text, [], "js")
+        self.assertEqual(len(masked), len(text))
+        self.assertEqual(masked.count("\n"), text.count("\n"))
+        self.assertNotIn("// c", masked)
+        self.assertNotIn("/* z", masked)
+        self.assertNotIn("/* w", masked)
+        self.assertIn("`${`x /* y`}`", masked)  # template text is kept
+        self.assertIn("<p>Don_t /* </p>", masked)  # JSX text is kept, its quote masked
+
+    def test_vue_and_svelte_scripts_are_read_and_their_markup_is_left_alone(self):
+        routes, notes = scan_routes({
+            "src/router.vue": "<template>\n  <p>Don't use // here</p>\n</template>\n<script lang=\"ts\">\n"
+                              "import express from 'express';\nconst app = express();\n"
+                              "const r = <RegExp>/\\/*/;\n// app.get('/dead', h)\napp.get('/v', h);\n</script>\n"})
+        self.assertEqual(notes, [])
+        self.assertEqual(blank := inventory.blank_sfc_comments("<p>a // b</p><script>x // c\n</script>"),
+                         "<p>a // b</p><script>x     \n</script>", blank)
+
+    def test_go_and_csharp_comments_are_read_as_before(self):
+        routes, notes = scan_routes({
+            "main.go": "package main\nimport \"net/http\"\nfunc main() {\n  s := `/*`\n  r := '/'\n"
+                       "  // http.HandleFunc(\"/dead\", h)\n  http.HandleFunc(\"/a\", h)\n  /* c */ http.HandleFunc(\"/b\", h)\n}\n",
+            "Api/Paths.cs": "[ApiController]\npublic class PathsController : ControllerBase {\n  string d = @\"C:\\data\\\";\n"
+                            "  // [HttpGet(\"/dead\")]\n  [HttpGet(\"/c\")]\n  public IActionResult C() => Ok();\n}\n"})
+        self.assertEqual([r for r, _ in routes], ["ANY /a", "ANY /b", "GET /c"])
+        self.assertEqual(notes, [])
 
 
 class TestClientRouters(unittest.TestCase):
