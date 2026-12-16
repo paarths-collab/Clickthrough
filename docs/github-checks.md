@@ -93,6 +93,7 @@ before a status can be attached to it. A hook is local and can be skipped with
 | --- | --- | --- | --- |
 | Endpoint | `POST /repos/{owner}/{repo}/statuses/{sha}` | `POST /repos/{owner}/{repo}/check-runs` | `POST /repos/{owner}/{repo}/issues/{n}/comments`, `PATCH /repos/{owner}/{repo}/issues/comments/{id}` |
 | Token | `GH_TOKEN`/`GITHUB_TOKEN`, or `gh auth token` | `CT_GITHUB_APP_TOKEN`: a GitHub App installation token (`ghs_`) | same as status |
+| In a GitHub Actions job (`GITHUB_TOKEN: ${{ github.token }}`) | `permissions: statuses: write` | `permissions: checks: write`, with the job's token in `CT_GITHUB_APP_TOKEN` | `permissions: pull-requests: write` |
 | Fine-grained PAT | Commit statuses: write | not possible | Pull requests (or Issues): write; read to find the old comment |
 | Classic PAT / OAuth (`gh`) | `repo:status` (private), `public_repo` (public), or `repo` | not possible | `repo` or `public_repo` |
 | GitHub App | Commit statuses: write | Checks: write | Pull requests or Issues: write |
@@ -112,6 +113,13 @@ posting with it is described in "Your own GitHub App" below.
 request's head is the commit the verdict is for, then looks for a comment by the
 same account that starts with `<!-- clickthrough:verdict -->` and edits it; if
 there is none it adds one. A marked comment by anyone else is never edited.
+The account is found with `GET /user` for a personal or OAuth token. An
+installation token (`ghs_`) cannot call `GET /user` (GitHub answers 403
+"Resource not accessible by integration"), so it is not asked: in a GitHub
+Actions job (`GITHUB_ACTIONS=true`) the token's comments are
+`github-actions[bot]`'s, and only a marked comment by that bot is edited. Any
+other installation token belongs to an App whose name the script cannot tell,
+so it edits nothing and adds a new comment each time.
 
 ## Your own GitHub App
 
@@ -168,8 +176,9 @@ not say whether the pin is set.
 
 Not done by this tool: creating the App, installing it, changing branch
 protection (account settings you change yourself), posting pull-request
-comments as the App (`comment` needs a user account), webhooks, or posting by
-itself on push.
+comments as the App (`post` runs only `status` and `check`; `comment` with
+another App's token adds a new comment each time, see "Which one to use"),
+webhooks, or posting by itself on push.
 
 Not run on GitHub: `ct-github-app.py` was tested against a local stand-in for
 the API. Nobody has yet created an App with it, posted with it, and checked
@@ -317,6 +326,60 @@ Not run on GitHub: these recipes follow GitHub's documentation, cited below.
 Nobody has yet configured a required `clickthrough-ci` check, an expected
 source or a ruleset against this template in a real repository.
 
+### Posting from a GitHub Actions job
+
+The template does not post: its `flows` job is itself the check, and it runs
+with `permissions: contents: read`. To also post the verdict from that job
+with `ct-github.py`, add steps after "Gate and summarize", and give the job
+these permissions and this checkout:
+
+```yaml
+    permissions:
+      contents: read
+      statuses: write        # ct-github.py status
+      checks: write          # ct-github.py check
+      pull-requests: write   # ct-github.py comment
+    steps:
+      - uses: actions/checkout@...   # pinned as in the template
+        with:
+          persist-credentials: false
+          fetch-depth: 2   # the merge commit and its parents: the pull request's head must be in the clone
+      # ... the template's steps ...
+      - name: Post the verdict
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CT_REPO: ${{ github.repository }}
+          CT_SHA: ${{ github.event.pull_request.head.sha }}
+          CT_PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 .clickthrough/bin/ct-github.py status --send --repo "$CT_REPO" --sha "$CT_SHA"
+          python3 .clickthrough/bin/ct-github.py comment --send --repo "$CT_REPO" --sha "$CT_SHA" --pr "$CT_PR"
+```
+
+- **Permissions.** Each write needs its own entry; with the template's
+  `contents: read` alone every post is refused with 403. The job's
+  `GITHUB_TOKEN` is an installation token (`ghs_`), so it can also create
+  check runs (`checks: write`, token in `CT_GITHUB_APP_TOKEN`). `comment` does
+  not call `GET /user` with it; it edits only `github-actions[bot]`'s marked
+  comment (see "Which one to use").
+- **`fetch-depth`.** A `pull_request` run checks out the merge commit, and
+  `--sha` names the pull request's head, whose tree must equal the tested
+  one. With the default `fetch-depth: 1` the head commit is not in the clone,
+  so its tree cannot be read and the post is refused ("not in this clone").
+  `fetch-depth: 2` brings the merge commit's parents, the head among them;
+  `0` (full history) works too.
+- **Up to date.** The head's tree equals the merge commit's only when the
+  branch already contains its base. Otherwise `status` and `comment` refuse
+  (the verdict is for the merge, not the head) and post nothing.
+- **Forks.** A pull request from a fork gets a read-only token, so every post
+  is refused with 403; the `clickthrough-ci` check still reports.
+
+Not run end to end with this release: the permissions and `fetch-depth` above
+come from a trial in a private repository, where `status` and `check` posted
+with the job's token and `comment` was refused by `GET /user`, the call this
+release no longer makes for that token.
+
 ## The verdict must belong to the commit
 
 A verdict describes one tree. It is posted only when it is about the commit it is
@@ -324,13 +387,17 @@ posted on. The script refuses (exit 1, nothing sent) when:
 
 - product files differ from HEAD: staged, unstaged, or untracked and not ignored,
   or a tracked file marked `--skip-worktree` or `--assume-unchanged`
-  (`git update-index`) whose content differs from HEAD's.
+  (`git update-index`) whose content differs from HEAD's. Git is asked with
+  `core.fsmonitor` off, so a file system monitor that reports nothing changed
+  cannot hide an edit, and file names are compared by their bytes, also when
+  they are not UTF-8.
   Clickthrough's own directories (`.clickthrough/` and the others the product
   fingerprint leaves out) do not count, except for the files the verdict rests on;
 - the audit's own policy differs from HEAD, whether Git shows the change, ignores
   the file or has it marked as above:
-  - `.clickthrough/approvals.yaml`, `.clickthrough/bugs.yaml` and the case
-    cards in `.clickthrough/cases/`;
+  - `.clickthrough/approvals.yaml`, `.clickthrough/bugs.yaml`, the case
+    cards in `.clickthrough/cases/` (ignored ones too) and each case card a
+    surface or goal names in `cases:`, wherever it is kept;
   - `.clickthrough/flows.yaml` in anything but the result fields a run writes
     (`status`, `last_run`, `finding`). Editing a flow's `status` by hand is
     therefore not refused here; the checker judges that status against its
@@ -345,7 +412,16 @@ posted on. The script refuses (exit 1, nothing sent) when:
     `playwright-report/`), an ignored folder of generated files (`node_modules/`,
     `build/`, `dist/`, `coverage/`, `venv/`, `.venv/`) and the local test values
     in `stack/env.test`, which stay out of Git. An untracked file in a folder
-    named like generated output still counts unless Git ignores it.
+    named like generated output still counts unless Git ignores it;
+  - what a committed link among these files leads to. Git records only the
+    link, while the checker and the tests read its target: a link (or a
+    linked folder) in the tests folders or `.clickthrough/cases/`, a linked
+    policy file or test file, and a test file under a linked folder count
+    when the file or any file in the folder they lead to differs from HEAD
+    (generated folders and caches in a linked folder are skipped). A link
+    that leads out of the project, or into ignored run output such as
+    `.clickthrough/runs/`, always counts: what it leads to is not in the
+    commit. A linked `flows.yaml` always counts.
 
   Commit these with the code they judge. Run output (`.clickthrough/runs/` and
   other files under `.clickthrough/`) still does not count, nor do

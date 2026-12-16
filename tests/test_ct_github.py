@@ -876,6 +876,134 @@ class TreeBindingTests(Fixture):
             git(self.project, "update-index", "--skip-worktree", ".clickthrough/approvals.yaml")
             self.assertEqual(self.run_main("status")[0], 0)
 
+    def link(self, rel, target):
+        path = os.path.join(self.project, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.lexists(path):
+            os.remove(path)
+        os.symlink(target, path)
+
+    def commit_all(self):
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "commit")
+
+    def test_committed_links_are_followed_for_policy_files_and_tests(self):
+        # N6 round 2, bypasses 1 and 2: Git sees only a committed link, while the checker and the tests read what
+        # it leads to. What it leads to is compared with HEAD; a link out of the project always counts.
+        self.commit_audit_files()
+        self.write(".gitignore", ".clickthrough/runs/\n")
+        self.write(".clickthrough/notes/a.yaml", "approvals: []\n")
+        self.link(".clickthrough/approvals.yaml", "notes/a.yaml")
+        self.write(".clickthrough/lib/helper.js", "// h\n")
+        self.link("clickthrough-tests/helper.js", "../.clickthrough/lib/helper.js")
+        self.write(".clickthrough/shared/data.js", "// d\n")
+        self.link("clickthrough-tests/shared", "../.clickthrough/shared")
+        self.commit_all()
+        self.assertEqual(self.run_main("status")[0], 0)   # links whose targets are committed and unchanged
+        for edited, refused in ((".clickthrough/notes/a.yaml", ".clickthrough/approvals.yaml"),
+                                (".clickthrough/lib/helper.js", "clickthrough-tests/helper.js"),
+                                (".clickthrough/shared/data.js", "clickthrough-tests/shared")):
+            with self.subTest(edited=edited):
+                self.write(edited, "// weakened\n")
+                self.assertEqual(git(self.project, "status", "--porcelain", "--", refused), "")
+                self.assert_policy_refusal(refused)
+                git(self.project, "checkout", "-q", "--", edited)
+        with self.subTest("a new file in a linked folder"):
+            self.write(".clickthrough/shared/extra.js", "// new\n")
+            self.assert_policy_refusal("clickthrough-tests/shared")
+            os.remove(os.path.join(self.project, ".clickthrough/shared/extra.js"))
+        with self.subTest("a link into ignored run output"):
+            self.write(".clickthrough/runs/bugs.yaml", "bugs: []\n")
+            self.link(".clickthrough/bugs.yaml", "runs/bugs.yaml")
+            self.commit_all()
+            self.assert_policy_refusal(".clickthrough/bugs.yaml")
+        outside = os.path.join(self.tmp.name, "shared-bugs.yaml")
+        with open(outside, "w") as handle:
+            handle.write("bugs: []\n")
+        with self.subTest("a link out of the project"):
+            self.link(".clickthrough/bugs.yaml", outside)
+            self.commit_all()
+            self.assert_policy_refusal(".clickthrough/bugs.yaml")
+
+    def test_a_tests_folder_kept_behind_a_committed_link_is_compared_through_it(self):
+        # The reverse of the above: a test file named under a linked tests folder is not a change while what the
+        # link leads to matches HEAD.
+        self.write(".clickthrough/flows.yaml",
+                   "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n  status: pass\n")
+        self.write("e2e/f001.spec.js", "// test\n")
+        self.link("clickthrough-tests", "e2e")
+        self.commit_all()
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+        self.assertEqual(self.run_main("status")[0], 0)
+
+    def test_case_cards_wherever_the_registry_keeps_them(self):
+        # N6 round 2, gap: ct-check reads the card a surface or goal names, at any path.
+        for card in (".clickthrough/cards/S01.yaml", ".claude/cases/S01.yaml"):
+            with self.subTest(card):
+                self.write(".clickthrough/flows.yaml", "flows: []\nsurfaces:\n- id: S01\n  cases: %s\n" % card)
+                self.write(card, "cases:\n- id: C1\n- id: C2\n")
+                self.commit_all()
+                self.assertEqual(self.run_main("status")[0], 0)
+                self.write(card, "cases:\n- id: C1\n")
+                self.assert_policy_refusal(card)
+                self.reset()
+        with self.subTest("ignored card in .clickthrough/cases/"):
+            self.write(".gitignore", ".clickthrough/cases/\n")
+            self.commit_all()
+            self.write(".clickthrough/cases/S02.yaml", "cases: []\n")
+            self.assert_policy_refusal(".clickthrough/cases/S02.yaml")
+
+    def test_file_names_that_are_not_utf8_are_compared_by_their_bytes(self):
+        # N6 round 2, bypass 3: a name decoded with replacement characters names no file, so it never differed.
+        self.commit_audit_files()
+        self.write(".gitignore", "clickthrough-tests/local/\n")
+        name = os.fsencode(os.path.join(self.project, "clickthrough-tests")) + b"/h\xe9.js"
+        try:
+            with open(name, "w") as handle:
+                handle.write("// helper\n")
+        except OSError:
+            self.skipTest("this file system does not take file names that are not UTF-8")
+        self.commit_all()
+        self.assertEqual(self.run_main("status")[0], 0)
+        with self.subTest("ignored"):
+            os.makedirs(os.path.join(self.project, "clickthrough-tests", "local"))
+            ignored = os.fsencode(os.path.join(self.project, "clickthrough-tests", "local")) + b"/h\xe9.js"
+            with open(ignored, "w") as handle:
+                handle.write("// read by the test\n")
+            self.assertTrue(GH.uncommitted_product_changes(self.project))
+            self.assertEqual(self.run_main("status")[0], 1)
+            os.remove(ignored)
+        with self.subTest("skip-worktree"):
+            subprocess.run([b"git", b"-C", os.fsencode(self.project), b"update-index", b"--skip-worktree",
+                            b"clickthrough-tests/h\xe9.js"], check=True)
+            with open(name, "w") as handle:
+                handle.write("// weakened\n")
+            self.assertEqual(git(self.project, "status", "--porcelain"), "")
+            code, out, err = self.run_main("status")
+            self.assertEqual(code, 1, err)
+            self.assertIn("uncommitted changes", err)
+            self.assertNotIn('"state": "success"', out)
+
+    def test_a_file_system_monitor_cannot_hide_a_change(self):
+        # N6 round 2, bypass 4: a core.fsmonitor hook that reports nothing changed hides an edit from git status.
+        self.commit_audit_files()
+        self.write("clickthrough-tests/helper.js", "// shared\n")   # tracked, named nowhere
+        self.write("src/app.js", "// product\n")
+        self.commit_all()
+        hook = os.path.join(self.tmp.name, "fsmonitor.sh")
+        with open(hook, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "token\\0"\n')
+        os.chmod(hook, 0o755)
+        git(self.project, "config", "core.fsmonitor", hook)
+        git(self.project, "status")
+        git(self.project, "status")
+        self.write("clickthrough-tests/helper.js", "// weakened, but the monitor says nothing changed\n")
+        self.write("src/app.js", "// changed, but the monitor says nothing changed\n")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertEqual(sorted(GH.uncommitted_product_changes(self.project)), ["clickthrough-tests/helper.js",
+                                                                              "src/app.js"])
+        self.assert_policy_refusal("clickthrough-tests/helper.js")
+
     def test_allow_mismatch_posts_a_non_pass_that_says_so(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:
             handle.write("changed\n")
@@ -1057,6 +1185,42 @@ class CommentTests(Fixture):
         self.routes(self.sha, [{"id": 41, "body": GH.MARKER + "\nforged", "user": {"login": "someone"}}])
         self.assertEqual(self.run_main("comment", "--pr", "7", "--send")[0], 0)
         self.assertEqual(self.writes(), [("POST", "/repos/example-org/example-app/issues/7/comments")])
+
+    def test_actions_token_finds_its_own_comment_without_asking_who_it_is(self):
+        # GITHUB_TOKEN in a GitHub Actions job is an installation token: GET /user answers 403 for it, which
+        # stopped the PR-comment step. Its comments are github-actions[bot]'s.
+        self.routes(self.sha, [{"id": 40, "body": GH.MARKER + "\nforged", "user": {"login": "someone", "type": "User"}},
+                               {"id": 41, "body": GH.MARKER + "\nold",
+                                "user": {"login": "github-actions[bot]", "type": "Bot"}}])
+        self.api.routes[("GET", "/user")] = (403, {"message": "Resource not accessible by integration"}, {})
+        del os.environ["GH_TOKEN"]
+        os.environ.update(GITHUB_TOKEN=APP_TOKEN, GITHUB_ACTIONS="true")
+        code, out, err = self.run_main("comment", "--pr", "7", "--send")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(("GET", "/user"), [(r["method"], r["path"]) for r in self.api.requests])
+        self.assertEqual(self.writes(), [("PATCH", "/repos/example-org/example-app/issues/comments/41")])
+        self.assertNotIn(APP_TOKEN, out + err)
+
+    def test_actions_token_adds_a_comment_when_it_has_none(self):
+        self.routes(self.sha, [{"id": 41, "body": GH.MARKER + "\nforged",
+                                "user": {"login": "someone", "type": "User"}}])
+        self.api.routes[("GET", "/user")] = (403, {"message": "Resource not accessible by integration"}, {})
+        del os.environ["GH_TOKEN"]
+        os.environ.update(GITHUB_TOKEN=APP_TOKEN, GITHUB_ACTIONS="true")
+        self.assertEqual(self.run_main("comment", "--pr", "7", "--send")[0], 0)
+        self.assertEqual(self.writes(), [("POST", "/repos/example-org/example-app/issues/7/comments")])
+
+    def test_another_installation_token_never_edits_a_comment(self):
+        # Outside Actions an installation token belongs to some App whose name is unknown: nothing is edited.
+        self.routes(self.sha, [{"id": 41, "body": GH.MARKER + "\nold",
+                                "user": {"login": "github-actions[bot]", "type": "Bot"}}])
+        self.api.routes[("GET", "/user")] = (403, {"message": "Resource not accessible by integration"}, {})
+        del os.environ["GH_TOKEN"]
+        os.environ.pop("GITHUB_ACTIONS", None)
+        os.environ["GITHUB_TOKEN"] = APP_TOKEN
+        self.assertEqual(self.run_main("comment", "--pr", "7", "--send")[0], 0)
+        self.assertEqual(self.writes(), [("POST", "/repos/example-org/example-app/issues/7/comments")])
+        self.assertNotIn(("GET", "/user"), [(r["method"], r["path"]) for r in self.api.requests])
 
     def test_pull_request_at_another_commit_is_refused(self):
         self.routes("f" * 40, [])

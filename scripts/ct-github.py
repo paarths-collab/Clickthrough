@@ -47,6 +47,7 @@ MAX_OUTPUT = 65535      # check run output.summary, documented
 MAX_COMMENT = 65000     # not documented; kept below the check-run figure
 MAX_COMMENT_PAGES = 30  # 3000 comments at 100 per page
 APP_TOKEN_ENV = "CT_GITHUB_APP_TOKEN"
+ACTIONS_BOT = "github-actions[bot]"   # the author of what a GitHub Actions job's GITHUB_TOKEN posts
 
 STATUS_STATE = {CS.READY: "success", CS.NOT_READY: "failure", CS.CANNOT_TELL: "failure", CS.ERROR: "error"}
 # Check runs have no "error" conclusion. `neutral` and `skipped` are never used: branch
@@ -85,9 +86,12 @@ def valid_repo(value):
 
 
 def git(project, *args):
-    done = subprocess.run(["git", "-C", project] + list(args), stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return done.returncode, done.stdout.decode("utf-8", "replace")
+    """(exit status, standard output). Output is decoded as file names are (surrogateescape), so a name that is
+    not UTF-8 keeps its bytes and can be handed back to git or the file system. core.fsmonitor is off: a monitor
+    that reports nothing changed would hide an edit from `git status`."""
+    done = subprocess.run(["git", "-C", project, "-c", "core.fsmonitor=false"] + list(args),
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return done.returncode, done.stdout.decode("utf-8", "surrogateescape")
 
 
 def repo_from_remote(project, host):
@@ -187,10 +191,10 @@ def project_path(name):
 
 
 def named_policy_files(project):
-    """The files the registry names a verdict on: each flow's `test_file`, in HEAD's registry and in the one
-    checked out (wherever it is kept), and each file in the audit's own folders that a receipt says the flow's
-    test reached (`test_imports`: a helper kept in .clickthrough/ or .claude/, an ignored one in the tests
-    folders)."""
+    """The files the registry names a verdict on: each flow's `test_file` and each surface's or goal's case card
+    (`cases`), in HEAD's registry and in the one checked out (wherever it is kept), and each file in the audit's
+    own folders that a receipt says the flow's test reached (`test_imports`: a helper kept in .clickthrough/ or
+    .claude/, an ignored one in the tests folders)."""
     try:
         import yaml
     except ImportError:
@@ -210,6 +214,11 @@ def named_policy_files(project):
             data = yaml.safe_load(text)
         except Exception:  # an unreadable registry is the checker's to report
             continue
+        for key in ("surfaces", "goals"):   # the case cards ct-check reads, whatever their path
+            entities = data.get(key) if isinstance(data, dict) else None
+            for entity in entities if isinstance(entities, list) else ():
+                if isinstance(entity, dict):
+                    found.add(project_path(entity.get("cases")))
         flows = data.get("flows") if isinstance(data, dict) else None
         for flow in flows if isinstance(flows, list) else ():
             if not isinstance(flow, dict):
@@ -229,10 +238,57 @@ def named_policy_files(project):
     return found - {None}
 
 
+OUTSIDE = object()
+
+
+def link_in_path(project, name):
+    """Whether a project-relative path is, or lies under, a symbolic link."""
+    parts = name.split("/")
+    return any(os.path.islink(os.path.join(project, *parts[:i])) for i in range(1, len(parts) + 1))
+
+
+def resolved_files(project, name):
+    """The project-relative files a path that goes through a link stands for, as the checker and the tests read
+    them (the link followed: one file, or every file under a linked folder except generated output and caches),
+    or OUTSIDE when it, or a link under it, leads out of the project, or a file link goes round in a loop."""
+    root = os.path.realpath(project)
+
+    def rel(real):
+        inside = os.path.relpath(real, root).replace(os.sep, "/")
+        return None if inside == ".." or inside.startswith("../") or os.path.isabs(inside) else inside
+
+    real = os.path.realpath(os.path.join(project, name))
+    if rel(real) is None or os.path.islink(real):
+        return OUTSIDE
+    if not os.path.isdir(real):
+        return [rel(real)] if rel(real) != "." else OUTSIDE
+    found, seen = [], set()
+    for directory, dirs, files in os.walk(real, followlinks=True):
+        here = os.path.realpath(directory)
+        if rel(here) is None:
+            return OUTSIDE
+        if here in seen:   # reached again through another link (or a loop): already listed
+            dirs[:] = []
+            continue
+        seen.add(here)
+        under = os.path.relpath(directory, real).replace(os.sep, "/").split("/")
+        dirs[:] = [d for d in dirs if not support_skipped(under + [d])]
+        for f in files:
+            if support_skipped(under + [f]):
+                continue
+            target = os.path.realpath(os.path.join(directory, f))
+            if rel(target) is None or os.path.islink(target):
+                return OUTSIDE
+            found.append(rel(target))
+    return found
+
+
 def differs_from_head(project, names):
     """Which of `names` (project-relative files) differ from HEAD, read from the disk: whatever Git's status
     shows or hides (an ignored file, one marked skip-worktree or assume-unchanged). A file on one side only
-    differs; a link is compared by its target; a file is hashed with Git's own filters (line endings)."""
+    differs; a link is compared by its target; a file is hashed with Git's own filters (line endings).
+    A path that is, or lies under, a link also differs when what the link leads to differs from HEAD (the file,
+    or any file in the folder, read through the link), or when it leads outside the project."""
     names = sorted(set(names))
     if not names:
         return []
@@ -248,9 +304,11 @@ def differs_from_head(project, names):
         if name:
             mode, _, rest = info.partition(" ")
             head[name] = (mode, rest.partition(" ")[2])
-    changed, plain = [], []
+    changed, plain, linked = [], [], []
     for name in names:
         path = os.path.join(project, name)
+        if link_in_path(project, name):
+            linked.append(name)
         if os.path.islink(path):
             if name not in head or head[name][0] != "120000":
                 changed.append(name)
@@ -258,6 +316,8 @@ def differs_from_head(project, names):
                 code, target = git(project, "cat-file", "blob", head[name][1])
                 if code != 0 or target != os.readlink(path):
                     changed.append(name)
+        elif name in linked:
+            continue   # under a linked folder: Git records only the link; what it leads to is compared below
         elif os.path.isfile(path):
             if name not in head or head[name][0] not in ("100644", "100755"):
                 changed.append(name)
@@ -271,6 +331,12 @@ def differs_from_head(project, names):
         if code != 0 or len(hashes) != len(plain):
             raise Refusal("`git hash-object` failed, so it is unknown whether the tree matches HEAD.")
         changed += [name for name, blob in zip(plain, hashes) if blob != head[name][1]]
+    for name in linked:
+        if name in changed:
+            continue
+        targets = resolved_files(project, name)
+        if targets is OUTSIDE or differs_from_head(project, targets):
+            changed.append(name)
     return sorted(changed)
 
 
@@ -287,7 +353,7 @@ def audit_policy(project):
 
     def policy(rel):
         parts = rel.split("/")
-        if rel in POLICY_FILES or rel in named or rel.startswith(POLICY_FOLDERS):
+        if rel in POLICY_FILES or rel in named or (rel + "/").startswith(POLICY_FOLDERS):
             return True
         if rel == REGISTRY:
             if not flows:
@@ -302,17 +368,25 @@ def audit_policy(project):
 
 
 def hidden_changes(project):
-    """Changes `git status` does not show, project-relative: the policy files, the files the registry names, and
-    files in the tests folders that Git ignores (but not ignored run output, generated folders or the local test
-    values) when they differ from HEAD; flows.yaml when its policy changed; and any tracked file marked
+    """Changes `git status` does not show, project-relative: the policy files, the files the registry names,
+    files in the tests folders and .clickthrough/cases/ that Git ignores (but not ignored run output, generated
+    folders or the local test values) and committed links there (what they lead to: differs_from_head) when
+    they differ from HEAD; flows.yaml when its policy changed; and any tracked file marked
     skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD (a sparse checkout's
     files that are not on disk are not)."""
     check = set(POLICY_FILES) | named_policy_files(project)
-    code, ignored = git(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *SUPPORT_DIRS)
+    folders = list(SUPPORT_DIRS) + [f.rstrip("/") for f in POLICY_FOLDERS]
+    code, ignored = git(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *folders)
     if code != 0:
         raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
     check |= {name for name in ignored.split("\0") if name and not support_skipped(name.split("/"))
               and tuple(name.split("/")[1:]) not in LOCAL_ONLY}
+    # Committed links in the tests folders and among the case cards: Git sees only the link, the tests read
+    # what it leads to.
+    code, links = git(project, "ls-files", "-z", "--stage", "--", *folders)
+    if code != 0:
+        raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
+    check |= {entry.partition("\t")[2] for entry in links.split("\0") if entry.startswith("120000 ")}
     code, flagged = git(project, "ls-files", "-z", "-v", "--cached")
     if code != 0:
         raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
@@ -626,6 +700,20 @@ def app_token():
 
 # ---- the pull-request comment ------------------------------------------------------------------------
 
+def comment_author(base, token):
+    """The account whose marked comment is ours to edit, or None when it cannot be known (a new one is added).
+    An installation token (ghs_: the GITHUB_TOKEN of a GitHub Actions job, or a GitHub App's) cannot call
+    GET /user (GitHub answers 403), so it is not asked: in an Actions job (GITHUB_ACTIONS=true) its comments are
+    github-actions[bot]'s; any other App's name is not known."""
+    if token.startswith("ghs_"):
+        return ACTIONS_BOT if os.environ.get("GITHUB_ACTIONS") == "true" else None
+    _, me = send(request("GET", "/user"), base, token)
+    login = (me or {}).get("login") if isinstance(me, dict) else None
+    if not isinstance(login, str):
+        raise Refusal("Cannot tell which account the token belongs to, so an earlier comment cannot be found safely.")
+    return login
+
+
 def comment_requests(repo, pr, body, base, token, sha, project):
     """Look up the pull request and our earlier comment; return the one write to make."""
     _, pull = send(request("GET", "/repos/%s/pulls/%d" % (repo, pr)), base, token)
@@ -633,18 +721,18 @@ def comment_requests(repo, pr, body, base, token, sha, project):
     if not isinstance(pr_head, str) or (pr_head != sha and tree_of(project, pr_head) != tree_of(project, sha)):
         raise Refusal("Pull request #%d is at %s, not at the commit this verdict is for (%s); fetch it and "
                       "run the check on that commit." % (pr, CS.clean(pr_head, 64)[:12], sha[:12]))
-    _, me = send(request("GET", "/user"), base, token)
-    login = (me or {}).get("login") if isinstance(me, dict) else None
-    if not isinstance(login, str):
-        raise Refusal("Cannot tell which account the token belongs to, so an earlier comment cannot be found safely.")
-    for page in range(1, MAX_COMMENT_PAGES + 1):
+    login = comment_author(base, token)
+    for page in range(1, MAX_COMMENT_PAGES + 1 if login else 1):
         _, comments = send(request("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, pr, page)),
                            base, token)
         if not isinstance(comments, list):
             break
         for c in comments:
-            if (isinstance(c, dict) and isinstance(c.get("body"), str) and c["body"].startswith(MARKER)
-                    and ((c.get("user") or {}).get("login") == login) and isinstance(c.get("id"), int)):
+            if not isinstance(c, dict):
+                continue
+            user = c.get("user") if isinstance(c.get("user"), dict) else {}
+            if (isinstance(c.get("body"), str) and c["body"].startswith(MARKER) and user.get("login") == login
+                    and (login != ACTIONS_BOT or user.get("type") == "Bot") and isinstance(c.get("id"), int)):
                 return request("PATCH", "/repos/%s/issues/comments/%d" % (repo, c["id"]), {"body": body})
         if len(comments) < 100:
             break
