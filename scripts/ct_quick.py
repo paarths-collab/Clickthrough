@@ -1529,10 +1529,24 @@ def axe_line(entry):
 STOP_SECONDS = 3
 
 
+def poll_held(process):
+    """process.poll() with SIGINT, SIGTERM and SIGHUP held. CPython's Popen.poll takes its waitpid lock just before
+    the try/finally that releases it, so a stop raised at that instant leaves the lock held: the app would never be
+    reaped and the final process.wait() in stop() would never return. Held here, the stop is raised after the poll."""
+    held = [getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name)]
+    if not hasattr(signal, 'pthread_sigmask'):
+        return process.poll()
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        return process.poll()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def group_alive(process):
     """Whether any process is left in the app's process group (the start command leads its own session). The
     leader is reaped first, so an exited leader does not count as a member."""
-    process.poll()
+    poll_held(process)
     try:
         os.killpg(process.pid, 0)
     except ProcessLookupError:
@@ -2133,7 +2147,7 @@ def start_app(config, root, out, log_name='server.log', data_dir=None):
         process = subprocess.Popen(config['start'], cwd=root, env=env, stdout=log, stderr=log, start_new_session=True)
         deadline = time.monotonic() + HEALTH_SECONDS
         while True:
-            if process.poll() is not None:
+            if poll_held(process) is not None:
                 raise ValueError(f'the application exited with status {process.returncode} before its health check '
                                  f'answered; its output is in {out / log_name}')
             try:

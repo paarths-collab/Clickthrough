@@ -149,7 +149,11 @@ def private_folder(root, relative):
         folder.mkdir(mode=0o700, exist_ok=True)
     ignore = folder / '.gitignore'
     if not ignore.exists() and not ignore.is_symlink():
-        fd = os.open(ignore, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            fd = os.open(ignore, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        except FileExistsError:
+            # Another server on the project (Claude Code and Codex each start one) created it after the check.
+            return folder
         with os.fdopen(fd, 'w') as stream:
             stream.write('# Written by the Clickthrough MCP server: private, never committed.\n*\n')
     return folder
