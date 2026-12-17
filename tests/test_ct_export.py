@@ -432,6 +432,17 @@ CORPUS = {
     'password said': 'the password is correcthorsesynthetic',
     'env url': 'posted to https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl ok',
     'short env': 'database refused shrt9x login',
+    # Pair shapes written as text: HTML form markup, name/value words, a tuple, a Ruby or PHP hash, a => or :=
+    # pair and a JSON pair logged as a line.
+    'html password': '<input name="password" value="htmlpw-synth1">',
+    'html type': '<input type="password" value="htmltype-synth2">',
+    'text pair': 'key: password, value: textpair-synth3 sent',
+    'repr tuple': "headers ['X-Session-Key', 'reprtuple-synth4']",
+    'ruby hash': 'Parameters: {"user"=>{"email"=>"a@b.example.test", "password"=>"rubyhash-synth5"}}',
+    'arrow pair': 'X-Api-Key => arrowkey-synth6',
+    'php print_r': '[password] => phpprint-synth7',
+    'colon equals': 'password := colonequals-synth8',
+    'json pair line': '{"key":"Cookie","value":"jsonline-synth9"}',
 }
 SECRET_ENV_EXTRA = {'CT_SYNTHETIC_WEBHOOK_URL': 'https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl',
                     'CT_SYNTHETIC_PGPASSWORD': 'shrt9x'}
@@ -441,7 +452,9 @@ MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthe
            TYPED, CHOSEN, 'urltok-', 'urlmail', 'urlcode-', 'urluser', 'urlpass-', 'urlfrag-', 'urlstate-',
            'private.person', 'iVBORw0KGgo', '9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc',
            'winout', 'Winrel', 'Winacme', 'Merger', 'rptok9Xq2Lm', 'rpverify7Lm3', 'passfield-hunter',
-           'c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk', 'correcthorsesynthetic', 'T0SYNTH1', 'B0SYNTH2', 'whsecretpath', 'shrt9x')
+           'c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk', 'correcthorsesynthetic', 'T0SYNTH1', 'B0SYNTH2', 'whsecretpath', 'shrt9x',
+           'htmlpw-', 'htmltype-', 'textpair-', 'reprtuple-', 'rubyhash-', 'arrowkey-', 'phpprint-', 'colonequals-',
+           'jsonline-')
 
 # The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
 JSON_CORPUS = {
@@ -458,10 +471,17 @@ JSON_CORPUS = {
                            {'key': 'X-Auth', 'value': 'Basic jsonpmbasic-3'}],
                 'fields': [{'field': 'password', 'value': 'jsonfieldpw-4'}]},
     'billing': {'number': 6011111111111117},
+    # A form control described by its type, id, selector or label, a pair stored as a two-item list, and other
+    # pair names.
+    'controls': [{'type': 'password', 'value': 'jsonftype-1'}, {'id': 'password', 'value': 'jsonfid-2'},
+                 {'selector': '#password', 'value': 'jsonfsel-3'}, {'label': 'API key', 'value': 'jsonlabkey-4'}],
+    'pairs': [['X-Session-Key', 'jsontuple-5']],
+    'params': [{'param': 'password', 'value': 'jsonfparam-6'}, {'name': 'pass', 'value': 'jsonpairpass-7'}],
 }
 JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
                 'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-', 'jsonpmcookie-', 'jsonpmsess-', 'jsonpmbasic-',
-                'jsonfieldpw-', '6011111111111117')
+                'jsonfieldpw-', '6011111111111117', 'jsonftype-', 'jsonfid-', 'jsonfsel-', 'jsonlabkey-', 'jsontuple-',
+                'jsonfparam-', 'jsonpairpass-')
 
 
 def corpus_summary(root):
@@ -549,11 +569,16 @@ class ShareableExportPolicyTest(unittest.TestCase):
         # project's quick-check journeys.
         (Path(tmp) / 'clickthrough.json').write_text(json.dumps({'flows': data['flows'][:1]}))
         (Path(tmp) / 'run.log').write_text('\n'.join(CORPUS.values()) + '\n')
-        (Path(tmp) / 'run.json').write_text(json.dumps({'lines': list(CORPUS.values()),
-                                                        'headers': {'X-Note': CORPUS['basic auth']},
-                                                        **JSON_CORPUS}))
+        record = {'lines': list(CORPUS.values()), 'headers': {'X-Note': CORPUS['basic auth']}, **JSON_CORPUS}
+        (Path(tmp) / 'run.json').write_text(json.dumps(record))
+        # The same JSON with an extension in capitals, logged as a line of text, and as a string inside JSON (a
+        # HAR's response text).
+        (Path(tmp) / 'upper.JSON').write_text(json.dumps(record))
+        (Path(tmp) / 'upper.Jsonl').write_text(json.dumps(record) + '\n' + json.dumps(JSON_CORPUS) + '\n')
+        (Path(tmp) / 'json.log').write_text('response ' + json.dumps(record) + '\n' + json.dumps(JSON_CORPUS) + '\n')
+        (Path(tmp) / 'har.json').write_text(json.dumps({'response': {'content': {'text': json.dumps(record)}}}))
         outputs = {'report': text}
-        for name in ('run.log', 'run.json'):
+        for name in ('run.log', 'run.json', 'upper.JSON', 'upper.Jsonl', 'json.log', 'har.json'):
             done = self.run_export(tmp, name, '--out', f'shared-{name}', home=home, extra_env=env)
             self.assertEqual(done.returncode, 0, done.stderr)
             outputs[name] = (Path(tmp) / f'shared-{name}').read_text()
@@ -566,7 +591,9 @@ class ShareableExportPolicyTest(unittest.TestCase):
                          'https://hooks.example.test/<redacted>'):
                 self.assertIn(kept, made, where)
         for kept in ('GET /reset/<redacted> 200', 'POST /api/verify-email/<redacted> 404', 'pass=<redacted>',
-                     'Basic <redacted>', 'password is <redacted>', 'Error: wrote <local path>', 'see <local path>'):
+                     'Basic <redacted>', 'password is <redacted>', 'Error: wrote <local path>', 'see <local path>',
+                     '<input name="password" value="<redacted>">', "['X-Session-Key', '<redacted>']",
+                     'X-Api-Key => <redacted>', '[password] => <redacted>', '{"key":"Cookie","value":"<redacted>"}'):
             self.assertIn(kept, outputs['run.log'])
         self.assertIn('Open /login', text)
         self.assertIn('<entered text>', text)
@@ -1000,6 +1027,80 @@ class ShareableExportLastRoundTest(unittest.TestCase):
                 self.assertIn(kept, made)
             entered = next(item for item in printed['removed'] if item.startswith('text typed'))
             self.assertTrue(entered.endswith(': 2 found'), entered)
+
+
+
+class ShareableExportLastRound2Test(unittest.TestCase):
+    """The last round's second review of the shareable export (sweep N102, export-privacy last round 2)."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+    HOMES = ShareableExportLastRoundTest.HOMES
+
+    def test_a_json_file_with_its_extension_in_capitals_is_cleaned_as_json(self):
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                for name, content in (('x.JSON', json.dumps(JSON_CORPUS)), ('x.Jsonl', json.dumps(JSON_CORPUS) + '\n'),
+                                      ('y.JsOn', json.dumps(JSON_CORPUS))):
+                    made, _ = self.file_export(tmp, name, content, home=home)
+                    for marker in JSON_MARKERS:
+                        self.assertNotIn(marker, made, name)
+                    self.assertIn('"Cookie"', made, name)
+
+    def test_pair_shaped_credentials_written_as_json_text_are_masked(self):
+        lines = ['{"key":"Cookie","value":"a=b1c2d3"}', '{"field":"password","value":"hunter2x"}',
+                 'got {"key": "X-Session-Key", "value": "s9k2l3m4n5"} back', '{"key":"Accept","value":"text/html"}',
+                 '{"m":"say \\"hi\\""}', '[INFO] ok {"a": 1}']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'j.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made, '{"key":"Cookie","value":"<redacted>"}\n{"field":"password","value":"<redacted>"}\n'
+                                       'got {"key": "X-Session-Key", "value": "<redacted>"} back\n'
+                                       '{"key":"Accept","value":"text/html"}\n{"m":"say \\"hi\\""}\n[INFO] ok {"a": 1}\n')
+                har = {'log': {'entries': [{'response': {'content': {'text': json.dumps({'variables': [
+                    {'key': 'X-Session-Key', 'value': 'QQQs9k2l3m4n5'}, {'field': 'password', 'value': 'QQQhunter'},
+                    {'key': 'card', 'value': '4111 1111 1111 1111'}]})}}}]}}
+                made, _ = self.file_export(tmp, 'h.json', json.dumps(har), home=home)
+                for secret in ('QQQ', '4111'):
+                    self.assertNotIn(secret, made)
+                self.assertIn('X-Session-Key', made)
+                text = self.browser_export(tmp, 'request {"key":"Cookie","value":"a=b1c2d3"} failed; open /dashboard',
+                                           home=home)
+                self.assertNotIn('b1c2d3', text)
+                self.assertIn('open /dashboard', text)
+
+    def test_a_fat_arrow_or_colon_equals_pair_keeps_no_credential(self):
+        lines = ['Parameters: {"user"=>{"email"=>"a@b.example.test", "password"=>"hunter2x"}}', 'password => hunter2x',
+                 '{:password=>"hunter2x"}', "array('password' => 'correcthorse')", '"api_key" => "k9Xq2Lm7Pz"',
+                 'X-Api-Key => k9Xq2Lm7Pz', 'password := hunter2x', '[password] => hunter2x', 'pass => hunter2x',
+                 '"theme" => "dark"']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'a.log', '\n'.join(lines) + '\n')
+            for secret in ('hunter2x', 'correcthorse', 'k9Xq2Lm7Pz'):
+                self.assertNotIn(secret, made)
+            self.assertEqual(made.splitlines(), [
+                'Parameters: {"user"=>{"email"=>"<email>", "password"=><redacted>}}', 'password => <redacted>',
+                '{:password=><redacted>}', "array('password' => <redacted>)", '"api_key" => <redacted>',
+                'X-Api-Key => <redacted>', 'password := <redacted>', '[password] => <redacted>', 'pass => <redacted>',
+                '"theme" => "dark"'])
+
+    def test_credentials_in_html_form_markup_and_other_text_pairs_are_masked(self):
+        lines = ['<input name="password" value="correcthorse">', '<input type="password" value="correcthorse">',
+                 '<input value="correcthorse" type="hidden" name="csrf_token">', 'name=password value=correcthorse',
+                 'key: password, value: correcthorse', "['X-Session-Key', 'k9Xq2Lm7Pz']", "('api_key', 'k9Xq2Lm7Pz')",
+                 '<input name="email" value="kept"> name=theme value=dark', "['a', 'b']"]
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, printed = self.file_export(tmp, 'f.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made.splitlines(), [
+                    '<input name="password" value="<redacted>">', '<input type="password" value="<redacted>">',
+                    '<input value="<redacted>" type="hidden" name="csrf_token">', 'name=password value=<redacted>',
+                    'key: password, value: <redacted>', "['X-Session-Key', '<redacted>']", "('api_key', '<redacted>')",
+                    '<input name="email" value="kept"> name=theme value=dark', "['a', 'b']"])
+                credential = next(item for item in printed['removed'] if item.startswith('Authorization headers'))
+                self.assertTrue(credential.endswith(': 7 found'), credential)
 
 
 if __name__ == '__main__':

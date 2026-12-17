@@ -897,7 +897,18 @@ environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env` or
 name, in any pair shape: `{"name": "Cookie", "value": ...}` (how a HAR stores
 headers), `{"key": "X-Session-Key", "value": ...}` (Postman) or
 `{"field": "password", "value": ...}`; when that name only mentions one
-(`"Reset password"`), its `value` is masked.
+(`"Reset password"`), or a form control's `type`, `id`, `selector` or `label`
+names one (`{"type": "password", "value": ...}`, `"#password"`, `"API key"`),
+its `value` is masked, and so is the second item of a two-item list whose
+first names one (`["X-Session-Key", ...]`). The same pair shapes written as
+text are masked too: JSON inside a line of text or inside a JSON string (a
+logged `{"key": "Cookie", "value": ...}`, a HAR's response text) is cleaned as
+JSON; a `value=...` beside a `name`, `key`, `field` or `type` that names a
+credential in the same tag or line (`<input name="password" value="...">`,
+`name=password value=...`, `key: password, value: ...`); a two-item tuple
+(`['X-Session-Key', '...']`); and a credential written with `=>` or `:=`
+(`"password"=>"..."`, `[password] => ...`, `password := ...`). The file's
+extension is read in any letter case (`run.JSON` is cleaned as JSON).
 Every value of a submitted form (under `form`, `formData`, `postData`,
 `submitted` and similar keys) is masked, at any depth, except its fields'
 names and its media type; a form body in text (`email=...&card=...`, also

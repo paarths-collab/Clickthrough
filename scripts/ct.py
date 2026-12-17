@@ -487,9 +487,9 @@ def main():
             if share is None:
                 return redact(value, keys, args.redact_pattern) if keys or args.redact_pattern else value
             return share.value(value)
-        if source.suffix == '.json':
+        if source.suffix.lower() == '.json':
             output = json.dumps(shared(json.loads(original)), indent=2)
-        elif source.suffix == '.jsonl':
+        elif source.suffix.lower() == '.jsonl':
             output = '\n'.join(json.dumps(shared(json.loads(line))) for line in original.splitlines() if line.strip())
         elif share is None:
             output = redact(original, keys, args.redact_pattern) if keys or args.redact_pattern else original
@@ -880,7 +880,7 @@ _SECRET_NAME = (r'''(?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|secret|toke
                 r'''auth|session(?:[-_]?id)?|sid|csrf|xsrf|jwt|credentials?|private[-_]?key|cvv|cvc|card[-_]?number|'''
                 r'''cc[-_]?number|otp|pin|ssn)(?:[-_][\w-]*)?''')
 _SECRET_FIELD = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})'''
-                           r'''(["'`]?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
+                           r'''(["'`\]]?\s*(?:=>|:=|[:=])\s*)(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
 # A JSON key (or the name of a name/value pair, as a HAR or network log stores headers and form fields) whose value is
 # a credential or a submitted secret: masked whole in a shareable export.
 _SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|(?:set-)?cookie|.*api[-_]?key.*|pass|bearer|card')
@@ -891,7 +891,7 @@ _SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME}|pass)|-u|--
 _SECRET_SPACED = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:(?:is|was|of|for)\s+)?)'''
                             r'''(?=[^\s,;\x00-\x02]*\d)[^\s,;'"`)\]}\x00-\x02]{4,}''')
 # "pass=VALUE" and a quoted "pass": VALUE (pass alone is too common a word to take "pass: 3" for a password).
-_PASS_FIELD = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?pass)(\s*=\s*|["'`]\s*:\s*)'''
+_PASS_FIELD = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?pass)(\s*(?:=>|=)\s*|["'`\]]\s*(?:=>|:)\s*)'''
                          r'''(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
 # A password said in words with "is" or "was" (password is correcthorsebattery), whatever its letters, unless the
 # word after it describes the field (password is required, invalid, too short).
@@ -971,6 +971,17 @@ _ENV_URL = re.compile(r'(?i)([a-z][a-z0-9+.-]*://)(?:([^/?#\s@]*)@)?([^/?#\s]*)(
 # {"key": "X-Session-Key", "value": ...} (Postman), {"field": "password", "value": ...}.
 _PAIR_NAMES = {'name', 'key', 'field', 'fieldname', 'field_name', 'header', 'header_name', 'headername', 'param',
                'parameter', 'variable', 'var', 'label', 'k'}
+# Keys that only describe a "value" next to them: a form control's type, id, selector or property ({"type":
+# "password", "value": ...}, {"selector": "#password", "value": ...}). Naming a credential, they mask that value.
+_PAIR_MENTIONS = {'type', 'id', 'selector', 'property', 'prop', 'for', 'input', 'title', 'placeholder', 'aria-label',
+                  'data-testid', 'testid'}
+# The same pair shapes written as text (HTML form markup, a DOM dump, a log of a struct): a value=... with a
+# name=..., key: ..., type="..." beside it in the same tag, object or line (<input name="password" value="x">,
+# name=password value=x, key: password, value: x), and a two-item tuple or list (['X-Session-Key', 'x']).
+_TEXT_PAIR_NAMER = re.compile(r'''(?i)(?<![\w-])["']?(?:%s)["']?\s*(?:=>|[:=])\s*(["']?)([^\s"'<>,;=)\]}]+)\1''' % '|'.join(
+    re.escape(n) for n in sorted(_PAIR_NAMES | _PAIR_MENTIONS, key=len, reverse=True)))
+_TEXT_PAIR_VALUE = re.compile(r'''(?i)(?<![\w-])(["']?value["']?\s*(?:=>|[:=])\s*)("[^"]*"|'[^']*'|[^\s,;&'"`<>)\]}]+)''')
+_TEXT_PAIR_TUPLE = re.compile(r'''([(\[]\s*(["'])([^"'\n]{1,64})\2\s*,\s*)("[^"]*"|'[^']*')(?=\s*[)\]])''')
 SHAREABLE_CLASSES = (
     ('path', 'local paths: home, project and other folders and file names, with spaces, brackets, quotes or any letters'),
     ('name', 'the local user name, machine name and project folder name'),
@@ -1295,12 +1306,15 @@ class Shareable:
 
     def _line(self, text, paths, keep):
         held = []
+        text = self._json_in_text(text, held)
         for kind, pattern, shown in self.known:
             text = self._sub(pattern, held, kind, shown, text)
         text = self._sub(_DATA_URL, held, 'capture', '<inline file>', text)
         text = self._sub(_TYPED_CALL, held, 'entered', lambda m: f'{m.group(1)}{m.group(3)}<entered text>{m.group(3)}', text)
         text = self._sub(_HEADER, held, 'credential', lambda m: (m.group(1) or m.group(3)) + (m.group(2) or m.group(4))
                          + '<redacted>', text)
+        text = _TEXT_PAIR_VALUE.sub(lambda m: self._text_pair(m, held), text)
+        text = _TEXT_PAIR_TUPLE.sub(lambda m: self._text_pair(m, held, m.group(3)), text)
         text = _FORM_BODY.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = _SPACED_FORM.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = self._sub(_SECRET_FIELD, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
@@ -1332,6 +1346,53 @@ class Shareable:
             text = re.sub(r'([\x00-\x02])(\d+)\1', lambda m: held[int(m.group(2))], text)
         return re.sub(r'[\x00-\x02]', '', text)
 
+    def _json_in_text(self, text, held):
+        """Each JSON object or array written inside text (a log line, a string in a .json file such as a HAR's
+        response text) cleaned as JSON (value), so a credential under any key or in any pair shape goes as it would
+        in a .json file. One that value leaves unchanged is shown as written."""
+        decoder = json.JSONDecoder(strict=False)
+        out, last, tries = [], 0, 0
+        for m in re.finditer(r'[{\[](?=\s*["{\[\]}\d-])', text):
+            if m.start() < last or tries >= 200:  # at most 200 failed tries a line, however long it is
+                continue
+            try:
+                found, end = decoder.raw_decode(text, m.start())
+            except ValueError:
+                tries += 1
+                continue
+            if not isinstance(found, (dict, list)) or not found:
+                continue
+            cleaned, span = self.value(found), text[m.start():end]
+            if cleaned != found:
+                separators = (', ' if re.search(r',\s', span) else ',', ': ' if re.search(r':\s', span) else ':')
+                span = json.dumps(cleaned, ensure_ascii=False, separators=separators)
+            out += [text[last:m.start()], self._hold(held, span)]
+            last = end
+        return ''.join(out) + text[last:]
+
+    def _names_secret(self, name):
+        """Whether a pair's name, label or selector names a credential, written any way: #password, API key,
+        input[name="password"], X-Session-Key."""
+        plain = re.sub(r'[^A-Za-z0-9]+', '_', name).strip('_')
+        return bool(plain) and (self._secret_key(plain) or self._secret_key(name.strip()))
+
+    def _text_pair(self, m, held, name=None):
+        """A value written as text in a pair shape whose name is a credential's: the value goes. Without a name (a
+        value=...), the names beside it in the same tag, object or line are looked at."""
+        if name is None:
+            line, start, end = m.string, m.start(), m.end()
+            low = max(line.rfind(c, 0, start) for c in '<{\n') + 1
+            high = min([i for i in (line.find(c, end) for c in '>}\n') if i >= 0] or [len(line)])
+            near = line[max(low, start - 200):start] + ' ' + line[end:min(high, end + 200)]
+            if not any(self._names_secret(n.group(2)) for n in _TEXT_PAIR_NAMER.finditer(near)):
+                return m.group(0)
+        elif not self._names_secret(name):
+            return m.group(0)
+        self._count('credential')
+        value = m.group(m.lastindex)
+        quote = value[0] if value[:1] in ('"', "'") else ''
+        return m.group(1) + quote + self._hold(held, '<redacted>') + quote
+
     def _basic(self, m, held):
         """A Basic credential (Basic dXNlcjpodW50ZXIy) masked when its base64 holds user:password."""
         token = m.group(2)
@@ -1362,6 +1423,10 @@ class Shareable:
             name = next((value[k] for k in value if k in namers), None)
             pair = lowered.get('value') if isinstance(name, str) else None
             secret_names = [value[k] for k in namers if self._secret_key(value[k])]
+            # A form control's type, id or selector naming a credential ({"type": "password", "value": ...}).
+            described = lowered.get('value') if any(
+                str(k).lower() in _PAIR_NAMES | _PAIR_MENTIONS and isinstance(v, str) and self._names_secret(v)
+                for k, v in value.items()) else None
             secret_pair = any(not re.search(r'\s', n.strip()) for n in secret_names)
             # A URL parameter given as a name/value pair: its value goes unless it pages or sorts.
             query_pair = pair if query and pair is not None and not (
@@ -1371,7 +1436,8 @@ class Shareable:
                 key = k if isinstance(k, str) else str(k)
                 leaf = not isinstance(v, (dict, list, bool, type(None)))
                 if ((secret_pair and k not in namers and not isinstance(v, (bool, type(None))))
-                        or (secret_names and k == pair) or self._secret_key(key)):
+                        or (secret_names and k == pair) or (described is not None and k == described)
+                        or self._secret_key(key)):
                     self._count('credential')
                     shown = '<redacted>'
                 elif form and leaf and key.lower() not in _FORM_KEPT:
@@ -1394,6 +1460,11 @@ class Shareable:
                 out[name_shown] = shown
             return out
         if isinstance(value, list):
+            # A two-item pair stored as a list (["X-Session-Key", "..."], a tuple): the second item of a credential.
+            if (len(value) == 2 and all(isinstance(v, str) for v in value) and not re.search(r'\s', value[0].strip())
+                    and self._names_secret(value[0])):
+                self._count('credential')
+                return [self.text(value[0], collapse=False), '<redacted>']
             return [self.value(v, env, form, query) for v in value]
         if env and scalar:
             self._count('env')

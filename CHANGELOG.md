@@ -43,6 +43,11 @@ environment values that are URLs (only scheme and host stay) or short values
 of credential-named variables, one-time tokens in request paths outside full
 URLs (`GET /reset/<redacted>`), `pass=`, unlabeled `Basic` credentials,
 `password is ...` without a digit, and card numbers stored as JSON numbers.
+Credential pairs written as text are masked as well: JSON inside a log line
+or a JSON string, HTML form markup (`<input name="password" value=...>`),
+`name=password value=...`, tuples (`['X-Session-Key', ...]`) and `=>` or `:=`
+pairs (`"password"=>...`, `[password] => ...`); a `.JSON` or `.Jsonl` file is
+cleaned as JSON.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 
