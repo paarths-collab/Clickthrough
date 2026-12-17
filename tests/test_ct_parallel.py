@@ -23,6 +23,11 @@ PARALLEL = str(ROOT / 'scripts/ct-parallel.py')
 # test can prove that two flows of one group never overlapped.
 # CT_FIXTURE_SLEEP is only how long a flow stays busy, so that flows overlap; no
 # test waits for another process by sleeping (see tests/_support.py).
+# A flow named in CT_FIXTURE_BARRIER marks that it started (after taking its start
+# time) and does not finish until every flow listed there has marked the same, so
+# flows that really run side by side overlap however late a loaded machine starts
+# one of them, and flows that were serialized wait out CT_FIXTURE_BARRIER_WAIT and
+# record that the barrier was not met.
 FIXTURE_TEST = r'''
 import json, os, sys, time
 from pathlib import Path
@@ -41,6 +46,14 @@ if group:
     except FileExistsError:
         (state / ('overlap-' + flow)).write_text(group)
 start = time.time()
+barrier = [f for f in os.environ.get('CT_FIXTURE_BARRIER', '').split(',') if f]
+met = None
+if flow in barrier:
+    (state / ('started-' + flow)).write_text(str(start))
+    limit = float(os.environ.get('CT_FIXTURE_BARRIER_WAIT', '60'))
+    while not all((state / ('started-' + f)).exists() for f in barrier) and time.time() - start < limit:
+        time.sleep(0.02)
+    met = all((state / ('started-' + f)).exists() for f in barrier)
 if flow.startswith('CRASH'):
     sys.exit(3)
 gate = os.environ.get('CT_FIXTURE_GATE')
@@ -51,7 +64,7 @@ if gate:
 time.sleep(float(os.environ.get('CT_FIXTURE_SLEEP', '0.3')) if not flow.startswith('HANG') else 60)
 end = time.time()
 with open(state / 'times.jsonl', 'a') as stream:
-    stream.write(json.dumps({'flow': flow, 'group': group, 'start': start, 'end': end}) + '\n')
+    stream.write(json.dumps({'flow': flow, 'group': group, 'start': start, 'end': end, 'barrier_met': met}) + '\n')
 if lock is not None:
     os.close(lock)
     os.unlink(str(state / ('lock-' + group)))
@@ -244,6 +257,12 @@ class ParallelTest(unittest.TestCase):
             flows = [('A%d' % i, {'serial_group': 'accounts'}) for i in range(4)] + \
                     [('B%d' % i, {'serial_group': 'billing'}) for i in range(3)] + [('C%d' % i, {}) for i in range(3)]
             env = {'CT_FIXTURE_GROUP_' + f: extra['serial_group'] for f, extra in flows if extra}
+            # The ungrouped flows wait for each other to start. Real start times race on a
+            # loaded machine (a late process start can exceed a flow's whole run), so the
+            # overlap is made certain by the barrier, and only a scheduler that kept them
+            # apart can break it.
+            ungrouped = [f for f, extra in flows if not extra]
+            env.update(CT_FIXTURE_BARRIER=','.join(ungrouped), CT_FIXTURE_BARRIER_WAIT=str(scaled(30)))
             run_id = make_project(tmp, flows)
             out = self.parallel(tmp, run_id, '--all', '--jobs', '6', '--update', env=env)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -256,9 +275,11 @@ class ParallelTest(unittest.TestCase):
                 for before, after in zip(spans, spans[1:]):
                     self.assertLessEqual(before[1], after[0], group)
             # Ungrouped flows did run alongside others: the limit is the job count, not one.
-            starts = sorted(t['start'] for t in times)
-            ends = sorted(t['end'] for t in times)
-            self.assertLess(starts[1], ends[0])
+            # Every one of them was started before any of them ended.
+            free = [t for t in times if t['flow'] in ungrouped]
+            self.assertEqual(sorted(t['flow'] for t in free), ungrouped)
+            self.assertEqual([t['barrier_met'] for t in free], [True] * len(ungrouped), free)
+            self.assertLess(max(t['start'] for t in free), min(t['end'] for t in free))
 
     def test_crashing_flow_does_not_stop_others_and_sets_worst_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
