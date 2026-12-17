@@ -205,7 +205,25 @@ file in which a secret shape is still found in a string, across its strings,
 or as a private key whose lines are dict keys. A key whose `BEGIN` line has no `END` line after it takes the rest of
 the file. In a JSON list, the item after a header name (`["Cookie",
 "..."]`, as Node's `rawHeaders` and `[[name, value]]` lists print them) is
-replaced.
+replaced. These rules, which read a string as a name (the `name` of a `{name,
+value}` pair, a header name in a list), read the document as it came, after
+all the joined readings, so a joined match that takes the name itself (the
+string before it ends in `Bearer` or in `password:`, and the match runs over
+the line end) cannot leave the value. Each string's own shapes are also read
+on that string alone as it came, and what they find is masked together with
+what the joined readings find, so a joined match that starts in the string
+before cannot leave the rest of the string's own secret. Such a name can
+itself come out as `<redacted>`.
+
+Known limits of reading a document's structure (the first version did not hide
+these either): a header value in a list is found only when it is the item
+right after an `Authorization`, `Proxy-Authorization`, `Cookie` or
+`Set-Cookie` item of the same list (`["X-Api-Key", "..."]`, `[["Cookie"],
+["..."]]` or a name and value in two different lists pass, unless the value
+has a secret shape of its own); a pair is read only as `name` and `value`
+(`{"key": "Cookie", "value": "..."}` or `{"name": "Cookie", "values":
+[...]}` pass the same way); and `ct.py export` does not refuse a file in which
+such a value is left, because its check looks for secret shapes, not names.
 
 The secret shapes:
 

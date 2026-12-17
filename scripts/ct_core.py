@@ -685,11 +685,16 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     # apart. Both readings are of the strings as they were, and so is what the caller's own keys and patterns
     # take of each string as v1 read it (a part masked first could hold the key's name); every part any of
     # them finds goes.
+    # What each string's own rules (redact_text's patterns, v1's, the caller's) take of it read alone, as it
+    # was, is masked together with the joined readings, so a joined match that starts in the string before
+    # and takes the start of this string's own secret (a header name after a string that ends in Bearer or
+    # in password:) cannot leave that secret's rest.
+    original = value
     leaves = list(text_leaves(value))
     found = {}
     rules = _caller_rules(extra_keys, patterns)
-    for i, text in enumerate(leaves) if rules else ():
-        found[i] = _v1_spans(text, strict, rules)
+    for i, text in enumerate(leaves):
+        found[i] = _v1_spans(text, strict, rules) + _own_spans(plain_text(text), personal, strict, patterns)
     for group in leaf_streams(value):
         texts = [leaves[i] for i in group]
         for spans in (_stream_spans(texts, personal, strict, patterns),
@@ -708,7 +713,27 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     for group in leaf_streams(value):
         for i, text in zip(group, redact_across([leaves[i] for i in group], '', False, strict, patterns)):
             leaves[i] = text
-    return _put_leaves(value, iter(leaves))
+    # Last, the rules that read a string as a name (a {name, value} pair, a header name followed by its value
+    # in a list) are read on the document as it was: a joined match may have masked the name itself.
+    return _keyed_hidden(original, _put_leaves(value, iter(leaves)))
+
+
+def _keyed_hidden(original, value):
+    """`value` (redact() of `original` after masking) with '<redacted>' wherever redact() hides a value
+    because of a name read on `original`: the value of a {name, value} pair whose name names a secret, and
+    the item after a header name in a list. `value` has `original`'s shape, item for item."""
+    if isinstance(original, dict) and isinstance(value, dict) and len(original) == len(value):
+        pair = isinstance(original.get('name'), str) and SECRET_KEY.search(original['name'])
+        return {k: '<redacted>' if pair and ok == 'value' else _keyed_hidden(ov, v)
+                for (ok, ov), (k, v) in zip(original.items(), value.items())}
+    if isinstance(original, list) and isinstance(value, list) and len(original) == len(value):
+        out = [_keyed_hidden(o, v) for o, v in zip(original, value)]
+        for i in range(len(original) - 1):
+            if isinstance(original[i], str) and _HEADER_NAME.fullmatch(original[i].strip()) \
+                    and isinstance(original[i + 1], str):
+                out[i + 1] = '<redacted>'
+        return out
+    return value
 
 
 def document_unredacted(value, personal=False):

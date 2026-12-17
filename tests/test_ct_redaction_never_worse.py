@@ -8,7 +8,9 @@ hold what a review of the fourth version got past: a token cut where the piece b
 digit, a value holding '#', '%', an apostrophe or '}', a value that looks like a header, and a private key
 written in lower case; and what a review of the sixth version got past: the caller's own keys and patterns
 (ct.py export --redact-key / --redact-pattern) read on rewritten text, and a header split across JSON Lines
-records that have another field.
+records that have another field; and what a review of the seventh version got past: a {name, value} pair or a
+header name in a list after a string ending in Bearer or in a secret key and a colon, whose name a joined
+reading took.
 """
 import importlib.util
 import json
@@ -478,6 +480,90 @@ class Round7Test(unittest.TestCase):
             made = (Path(tmp) / 'o.jsonl').read_text()
             for _, leak in SPLIT_RECORDS:
                 self.assertNotIn(leak, made)
+
+
+# A {name, value} pair or a header name in a list whose string before it, in document order, ends in Bearer or
+# in a secret key and a colon: read as lines, the bearer or assignment match runs over the line end and takes
+# the name itself.
+PAIR_AFTER_PREFIX = [
+    ({'note': 'enter password:', 'params': [{'name': 'password', 'value': 'LEAKv9 rest'}]}, '.json'),
+    ({'login': {'body': {'expires_in': 3600, 'token_type': 'Bearer'}},
+      'next_request': {'headers': [{'name': 'Cookie', 'value': 'sid=LEAKone99'}]}}, '.json'),
+    ({'response': {'headers': [{'name': 'WWW-Authenticate', 'value': 'Bearer'}]},
+      'retry': {'headers': [{'name': 'X-Api-Key', 'value': 'LEAKtwo99'}]}}, '.har'),
+]
+PREFIXES = ('enter password:', 'Password:', 'token:', 'secret:', 'Cookie:', 'Authorization:', 'api_key:', 'passwd :',
+            'Bearer', 'bearer', 'token_type Bearer', 'WWW-Authenticate: Bearer', 'auth Bearer', 'Set-Cookie:',
+            'x-api-key=', 'password=', 'token =', 'Authorization: Bearer', 'Proxy-Authorization:', 'client_secret:', 'ok')
+PAIR_NAMES = ('password', 'Cookie', 'X-Api-Key', 'Authorization', 'Set-Cookie', 'token', 'api_key',
+              'Proxy-Authorization', 'secret', 'passwd')
+
+
+def prefix_corpus():
+    """[(document, sentinel)]: every prefix before every secret name, as a pair, a header list, a line and a key."""
+    cases, n = [], 0
+    for prefix in PREFIXES:
+        for name in PAIR_NAMES:
+            n += 1
+            s = f'LK{n:04d}Z'
+            cases += [({'note': prefix, 'params': [{'name': name, 'value': f'{s} rest'}]}, s),
+                      ({'a': {'b': prefix}, 'h': [{'name': name, 'value': f'x={s}'}]}, s),
+                      ([{'msg': prefix}, {'name': name, 'value': s}], s),
+                      ({'log': [prefix, f'{name}: {s}']}, s), ({'log': [prefix, f'{name}={s}']}, s),
+                      ([{'text': prefix}, {'text': f'{name}: {s}'}], s),
+                      ({'rawHeaders': ['X', prefix, name, s]}, s), ({'note': prefix, 'headers': {name: s}}, s)]
+    return cases
+
+
+class LastRoundTest(unittest.TestCase):
+    """What a review of the seventh version got past: a joined reading that takes a name a per-string rule reads."""
+
+    def test_pair_after_bearer_or_a_secret_key_and_colon(self):
+        for doc, suffix in PAIR_AFTER_PREFIX:
+            with self.subTest(doc):
+                self.assertNotIn('LEAK', json.dumps(v1_scrub(doc)))  # the first version's packet hid it
+                self.assertNotIn('LEAK', CR.scrub_text(json.dumps(doc), suffix))
+                self.assertNotIn('LEAK', json.dumps(redact_document(doc)))
+        records = [{'msg': 'token_type Bearer'}, {'name': 'Cookie', 'value': 'sid=LEAKfour99'}]
+        self.assertNotIn('LEAK', CR.scrub_text(''.join(json.dumps(r) + '\n' for r in records), '.jsonl'))
+
+    def test_raw_headers_after_bearer(self):
+        doc = {'statusCode': 401, 'rawHeaders': ['WWW-Authenticate', 'Bearer', 'Set-Cookie', 'sid=LEAKsess123; Path=/']}
+        self.assertNotIn('LEAK', json.dumps(redact(doc)))
+        self.assertNotIn('LEAK', json.dumps(redact_document(doc)))
+        self.assertNotIn('LEAK', CR.scrub_text(json.dumps(doc), '.json'))
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'h.json').write_text(json.dumps(doc))
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'h.json', '--out', 'o.json'],
+                                 cwd=tmp, text=True, capture_output=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('LEAK', (Path(tmp) / 'o.json').read_text())
+
+    def test_a_joined_match_never_leaves_what_a_string_read_alone_hides(self):
+        for prefix in ('Bearer', 'password:', 'Cookie:', 'token='):
+            for text in ('Authorization: Basic dXNlcjpodW50ZXIyLEAK3', 'https://u:pwLEAK6@h.example.com',
+                         'X-Api-Key: Qx7abcdLEAK1', 'client_secret=Qx7LEAK2'):
+                for doc in ({'a': prefix, 'b': text}, [{'text': prefix}, {'text': text}], {'l': [prefix, text]}):
+                    with self.subTest(doc=doc):
+                        self.assertNotIn('LEAK', json.dumps(redact(doc)))
+                        self.assertNotIn('LEAK', json.dumps(redact_document(doc)))
+                        self.assertNotIn('LEAK', CR.scrub_text(json.dumps(doc), '.json'))
+
+    def test_prefix_corpus_never_worse_than_v1(self):
+        leaks, hid = [], 0
+        for doc, sentinel in prefix_corpus():
+            records = doc if isinstance(doc, list) else [doc]
+            for where, before, after in (
+                    ('packet .json', json.dumps(v1_scrub(doc)), CR.scrub_text(json.dumps(doc), '.json')),
+                    ('packet .jsonl', json.dumps(v1_scrub(doc)),
+                     CR.scrub_text(''.join(json.dumps(r) + '\n' for r in records), '.jsonl')),
+                    ('export document', json.dumps(v1_redact(doc)), json.dumps(redact_document(doc)))):
+                if sentinel not in before:
+                    hid += 1
+                    if sentinel in after:
+                        leaks.append((where, doc, after))
+        self.assertGreater(hid, 3000)
+        self.assertEqual(leaks[:20], [], f'{len(leaks)} secrets V1 hid come through')
 
 
 if __name__ == '__main__':
