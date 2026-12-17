@@ -876,11 +876,21 @@ _HEADER = re.compile(r'(?i)(?<![\w-])((?:proxy-)?authorization)(["\'`]?\s*[:=]\s
                      r'(?:(?!;\s|\s\|\s).)+|'
                      r'(?<![\w-])((?:set-)?cookie)(["\'`]?\s*[:=]\s*)[^;\s|]+'
                      r'(?:;\s*(?:[^;\s=|]+=[^;\s|]*|(?i:httponly|secure|partitioned)(?![^;\s])))*')
-_SECRET_NAME = (r'''(?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|apikey|access[-_]?key|'''
-                r'''auth|session(?:[-_]?id)?|sid|csrf|xsrf|jwt|credentials?|private[-_]?key|cvv|cvc|card[-_]?number|'''
-                r'''cc[-_]?number|otp|pin|ssn)(?:[-_][\w-]*)?''')
+# A credential's name; the parts of a compound name may be joined by -, _, a space or nothing (api_key, api key,
+# apikey), and the password family takes every spelling (db_pass, smtp-pass, passcode, pw, mysql_pw; "pass" alone
+# only after - or _, since "pass: 3" is no password).
+_SECRET_WORDS = (r'''(?:password|passwd|pwd|passphrase|passcode|(?<=[-_])pass|pw|secret|token|api[-_ ]?key|apikey|'''
+                 r'''access[-_ ]?key|auth|session(?:[-_ ]?id)?|sid|csrf|xsrf|jwt|credentials?|private[-_ ]?key|cvv|'''
+                 r'''cvc|card[-_ ]?number|cc[-_ ]?number|otp|pin|ssn)''')
+_SECRET_NAME = rf'''(?:[\w-]*[-_])?{_SECRET_WORDS}(?:[-_][\w-]*)?'''
+# A human-readable label that is a credential's name (API Key, Session ID, Card number, Private Key, Session Token),
+# its words joined by _ (see _name_words): it ends with the credential's name, so "Reset password link" is not one.
+_SECRET_LABEL = re.compile(rf'''(?i)(?:[\w-]*[-_])?{_SECRET_WORDS}''')
+# A credential field in text (X-Session-Key: s9k2, api_key=abc, "token": "abc"); a scheme word in front of the
+# value (X-Auth: Basic dXNl..., token = Bearer abc) goes with it.
 _SECRET_FIELD = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})'''
-                           r'''(["'`]?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
+                           r'''(["'`]?\s*[:=]\s*)(?:(?:basic|bearer|digest|token|negotiate|ntlm)\s+(?=[^\s,;&'"`)\]}]))?'''
+                           r'''(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
 # A JSON key (or the name of a name/value pair, as a HAR or network log stores headers and form fields) whose value is
 # a credential or a submitted secret: masked whole in a shareable export.
 _SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|(?:set-)?cookie|.*api[-_]?key.*|pass|bearer|card')
@@ -893,26 +903,37 @@ _SECRET_SPACED = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:(?:is|was|
 # "pass=VALUE" and a quoted "pass": VALUE (pass alone is too common a word to take "pass: 3" for a password).
 _PASS_FIELD = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?pass)(\s*=\s*|["'`]\s*:\s*)'''
                          r'''(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
-# A password said in words with "is" or "was" (password is correcthorsebattery), whatever its letters, unless the
-# word after it describes the field (password is required, invalid, too short).
-_SECRET_SAID = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pass|secret|'''
-                          r'''pin|otp))(\s+(?:is|was)\s+)(?!(?:required|incorrect|invalid|wrong|missing|empty|blank|'''
+# A password said in words (password is correcthorsebattery, the password is: "correct horse", pin is now 4821,
+# password was 'tr0ub4dor', password set to X, password changed to X), whatever its letters and quoted or not, unless
+# the word after it describes the field (password is required, invalid, too short, not set).
+_SECRET_SAID = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pass|pw|'''
+                          r'''secret|pin|otp))(\s+(?:is|was|(?:(?:is|was|been|got|has\s+been)\s+)?'''
+                          r'''(?:set|changed|reset|updated)\s+to)(?:\s+now)?\s*:?\s*)'''
+                          r'''(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|'''
+                          r'''(?<=\s)(?!(?:required|incorrect|invalid|wrong|missing|empty|blank|'''
                           r'''expired|correct|needed|mandatory|optional|hidden|visible|shown|valid|weak|strong|being|'''
-                          r'''too|not|now|still|already|changed|reset|updated|saved|set|the|a|an|no)(?![\w-]))'''
-                          r'''[^\s,;'"`)\]}\x00-\x02]{4,}''')
+                          r'''too|not|now|still|already|changed|reset|updated|saved|set|the|a|an|no|null|none|'''
+                          r'''undefined|unset|ok|okay|accepted|rejected|used|reused|stored|masked|redacted|'''
+                          r'''encrypted|hashed|case|at|in|on|of|for|to|by|from|with|and|or|but|if|when|after|'''
+                          r'''before|only|also|longer|shorter|less|more|same|different|unchanged|same)(?![\w-]))'''
+                          r'''[^\s,;'"`)\]}\x00-\x02]{4,})''')
 # A Basic credential with or without an Authorization label: the base64 of user:password.
 _BASIC = re.compile(r'(?i)(?<![\w-])(basic\s+)([A-Za-z0-9+/]{4,}={0,2})(?![\w+/=-])')
 _JOINED_PASSWORD = re.compile(r'(?<![\w-])-p(?=[^\s]*[A-Za-z])(?=[^\s]*\d)[^\s\x00-\x02]{4,}')
-# A payment card number (13 to 19 digits, spaces or dashes allowed between them) that passes the Luhn check.
-_CARD = re.compile(r'(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])')
+# A payment card number (13 to 19 digits, spaces or dashes allowed between them, or dots between groups of four)
+# that passes the Luhn check.
+_CARD = re.compile(r'(?<![\w-])(?:\d{4}\.\d{4}\.\d{4}\.\d{1,7}|\d(?:[ -]?\d){12,18})(?![\w-])')
 # A submitted form body whose first value has spaces: name=Jane Doe&card=4111.
 _SPACED_FORM = re.compile(r'(?<![\w%])[\w.%\[\]+-]+=[^\s&=]*(?: [^\s&=]+){1,3}(?:&[\w.%\[\]+-]+=[^\s&]*)+(?!\S)')
-# A path segment after a reset, verify or invite step, in a URL or any other path (GET /reset/k9Xq2Lm7Pz,
-# POST /api/verify-email/k9Xq2Lm7Pz3): a one-time token, however short. The step's name may be joined to other
-# words (verify-email, reset_password, magic-link).
-_TOKEN_SEGMENT = re.compile(r'''(?i)(/(?:[\w-]*[-_])?(?:reset|verify|verification|confirm|confirmation|invite|'''
-                            r'''invitation|activate|activation|magic|token|tokens|unsubscribe|share)(?:[-_][\w-]*)?/|'''
-                            r'''/[st]/)([^/?#;\s'"`<>)\]}\\]*\d[^/?#;\s'"`<>)\]}\\]*)''')
+# A one-time token in a URL or any other path (GET /reset/k9Xq2Lm7Pz, POST /api/verify-email/k9Xq2Lm7Pz3,
+# /resetPassword/kXqLmPzQwErT, /invite/accept/k9Xq2Lm7Pz, /reset/MQ/5xy-1a2b3c): every segment after a reset, verify,
+# confirm, invite, activate, magic-link, token, unsubscribe or share step (the step's name may be joined to other
+# words in any way: verify-email, resetPassword, passwordreset) that holds a digit, however short, or mixes upper and
+# lower case letters over 8 or more characters. /verify-email/success and /invite/accept stay as they are.
+_TOKEN_STEP = re.compile(r'''(?i)(?<!p)(?:reset|verify|verification|confirm|confirmation|invite|invitation|activate|'''
+                         r'''activation|magic|token|tokens|unsubscribe|share)|^[st]$''')
+_TOKEN_LIKE = re.compile(r'(?=[^/]*\d)[^/]+|(?=[^/]*[a-z])(?=[^/]*[A-Z])[A-Za-z0-9_-]{8,}')
+_PATH_RUN = re.compile(r'''[^/\s?#;'"`<>()\[\]{}\\\x00-\x02]*(?:/[^/\s?#;'"`<>()\[\]{}\\\x00-\x02]*)+''')
 # The start of a URL path or fragment that is a machine's folder, not a page: a home (/home/bob/..., /Users/bob/...),
 # /root, a temporary or mounted folder or a drive.
 _MACHINE_PATH = re.compile(r'^/*(?:home/[^/]+/.|Users/[^/]+/.|root/.|tmp/.|private/(?:var|tmp)/|var/folders/|'
@@ -963,14 +984,25 @@ _COMMON_ACCOUNTS = {'root', 'user', 'users', 'runner', 'admin', 'ubuntu', 'node'
                     'build', 'builder', 'docker', 'vagrant', 'localhost', 'local'}
 _ENV_KEPT = {'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'SHELL', 'SHLVL', 'TZ', '_', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION'}
 # An environment variable named like a credential (PGPASSWORD, DB_PASS, STRIPE_SECRET_KEY, PIN): its value is
-# removed however short it is.
-_ENV_SECRET_NAME = re.compile(r'(?i)pass|pwd|secret|token|api_?key|auth|credential|private|(?:^|_)(?:key|pin|otp|cvv|sid)(?:_|$)')
+# removed from 4 characters on, unless it is a flag (true, false).
+_ENV_FLAGS = {'true', 'false', 'none', 'null', 'unset', 'enabled', 'disabled'}
+_ENV_SECRET_NAME = re.compile(r'(?i)pass|pwd|secret|token|api_?key|auth(?!or)|credential|private|(?:^|_)(?:key|pin|otp|cvv|sid|pw)(?:_|$)')
 # An environment variable whose value is a URL (a webhook, a database URL): scheme, user, host, path and parameters.
 _ENV_URL = re.compile(r'(?i)([a-z][a-z0-9+.-]*://)(?:([^/?#\s@]*)@)?([^/?#\s]*)(.*)')
+# A part of an environment URL's path or parameters that is a token: 16 or more characters, or 6 or more that mix
+# letters with digits or upper with lower case (T0ABCDEF1, abcdefghijklmnopqrstuvwx).
+_ENV_TOKEN = re.compile(r'[\w.~+-]{16,}|(?=.*\d)(?=.*[A-Za-z])[\w.~+-]{6,}|(?=.*[a-z])(?=.*[A-Z])[\w.~+-]{6,}')
 # The keys that name the other values of their object, in any pair shape: {"name": "Cookie", "value": ...} (HAR),
 # {"key": "X-Session-Key", "value": ...} (Postman), {"field": "password", "value": ...}.
 _PAIR_NAMES = {'name', 'key', 'field', 'fieldname', 'field_name', 'header', 'header_name', 'headername', 'param',
-               'parameter', 'variable', 'var', 'label', 'k'}
+               'parameter', 'variable', 'var', 'label', 'k', 'paramname', 'param_name', 'inputname', 'input_name'}
+# The keys that say which field a record's value belongs to without naming the record ({"type": "password",
+# "value": ...}, {"id": "password", ...}, {"selector": "#password", ...}): when one names a credential, the record's
+# values (_FIELD_VALUES) are masked, its other keys (action, timeout) stay.
+_FIELD_NAMES = {'type', 'id', 'selector', 'locator', 'input', 'fieldid', 'field_id', 'inputtype', 'input_type',
+                'autocomplete', 'for', 'target'}
+_FIELD_VALUES = {'value', 'values', 'text', 'raw', 'current', 'currentvalue', 'current_value', 'initial',
+                 'initialvalue', 'initial_value', 'default', 'defaultvalue', 'default_value', 'content', 'data', 'v'}
 SHAREABLE_CLASSES = (
     ('path', 'local paths: home, project and other folders and file names, with spaces, brackets, quotes or any letters'),
     ('name', 'the local user name, machine name and project folder name'),
@@ -992,6 +1024,12 @@ def _decoded(text):
     return text
 
 
+def _name_words(name):
+    """A name's words joined by _: API Key -> API_Key, smtpPass -> smtp_Pass, Session ID -> Session_ID."""
+    name = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', name.strip())
+    return re.sub(r'[\s.]+', '_', name)
+
+
 def _luhn(digits):
     total = 0
     for n, d in enumerate(reversed(digits)):
@@ -1010,8 +1048,8 @@ class Shareable:
         # word); the values of this environment's variables (not its paths, which go as paths).
         captures = {n for name in captures for n in (name, Path(name).name)}
         typed = {v for v in typed if isinstance(v, str) and len(v.strip()) >= 2}
-        # A value whose variable is named like a credential goes however short (PGPASSWORD=hunt3r), as a whole word
-        # when it is short. A URL value keeps only its scheme and host: its user, path and parameters may be the
+        # A value whose variable is named like a credential goes from 4 characters on (PGPASSWORD=hunt3r), as a
+        # whole word when it is short, unless it is a flag (true, false, none). A URL value keeps only its scheme and host: its user, path and parameters may be the
         # secret (a webhook such as https://hooks.example/services/T0/B0/abc...).
         env, env_urls = set(), {}
         for k, v in os.environ.items():
@@ -1020,21 +1058,27 @@ class Shareable:
             url = _ENV_URL.fullmatch(v.strip())
             if url:
                 if url.group(2) is not None or url.group(4).strip('/'):
-                    env_urls[v.strip()] = f'{url.group(1)}{url.group(3)}/<redacted>'
+                    env_urls[v.strip().lower()] = f'{url.group(1)}{url.group(3)}/<redacted>'
+                    # Its path and parameters seen on their own (POST /services/T0../B0../abc.. in a request log)
+                    # go too, when they hold a token: a long segment, or one mixing letters with digits or cases.
+                    tail = url.group(4)
+                    if any(_ENV_TOKEN.fullmatch(part) for part in re.split(r'[/?&=#;]', tail)):
+                        env_urls[tail.lower()] = '/<redacted>' if tail.startswith('/') else '<redacted>'
                 continue
             if re.match(r'[/~.\\]|[A-Za-z]:[\\/]', v) or ':/' in v:
                 continue
-            if (len(v) >= 8 and re.search(r'[A-Za-z]', v)) or (len(v.strip()) >= 4 and _ENV_SECRET_NAME.search(k)):
+            if (len(v) >= 8 and re.search(r'[A-Za-z]', v)) or (
+                    len(v.strip()) >= 4 and _ENV_SECRET_NAME.search(k) and v.strip().lower() not in _ENV_FLAGS):
                 env.add(v)
 
-        def any_of(values, word=lambda v: False):
+        def any_of(values, word=lambda v: False, flags=0):
             alternatives = [rf'(?<!\w){re.escape(v)}(?!\w)' if word(v) else re.escape(v)
                             for v in sorted(values, key=len, reverse=True)]
-            return re.compile('|'.join(alternatives)) if alternatives else None
+            return re.compile('|'.join(alternatives), flags) if alternatives else None
         self.known = [(kind, pattern, shown) for kind, pattern, shown in (
             ('path', any_of(captures), '<private capture>'),
             ('entered', any_of(typed, lambda v: len(v) < 6), '<entered text>'),
-            ('env', any_of(env_urls), lambda m: env_urls[m.group(0)]),
+            ('env', any_of(env_urls, flags=re.I), lambda m: env_urls[m.group(0).lower()]),
             ('env', any_of(env, lambda v: len(v) < 8), '<redacted>')) if pattern]
         home = Path.home()
         names = {('<user>', n) for n in (home.name, os.environ.get('USER'), os.environ.get('LOGNAME'),
@@ -1129,6 +1173,19 @@ class Shareable:
             shown += '#' + self._page(route, held) + (f'?{self._query(query, held)}' if has_query or query else '')
         return self._hold(held, shown, '\x01') + trail
 
+    def _tokens(self, text):
+        """Text with every one-time token in its paths (see _TOKEN_STEP) shown as <redacted>."""
+        def run(m):
+            parts, step = m.group(0).split('/'), False
+            for n, part in enumerate(parts):
+                if step and part and _TOKEN_LIKE.fullmatch(part):
+                    self._count('credential')
+                    parts[n] = '<redacted>'
+                elif _TOKEN_STEP.search(part) and n + 1 < len(parts):
+                    step = True
+            return '/'.join(parts)
+        return _PATH_RUN.sub(run, text)
+
     def _local_part(self, part):
         """Whether a URL path or fragment is a local folder: the home or project, a machine folder (/home/bob/...,
         /Users/bob/..., C:/...) or a path encoded twice (%252F), in any spelling."""
@@ -1141,7 +1198,7 @@ class Shareable:
         """A page path of a URL (or a fragment route): matrix parameters (;jsessionid=...), one-time tokens after a
         reset or verify step, the user or machine name, secrets and email addresses removed."""
         path = re.sub(r';([^/]*)', lambda p: ';' + self._query(p.group(1), held), path)
-        path = _TOKEN_SEGMENT.sub(lambda t: (self._count('credential'), t.group(1) + '<redacted>')[1], path)
+        path = self._tokens(path)
         for label, pattern in self.url_names:
             path = self._sub(pattern, held, 'name', label, path)
         path = _SECRET_SHAPES.sub(lambda t: (self._count('credential'), '<redacted>')[1], path)
@@ -1186,9 +1243,10 @@ class Shareable:
 
     @staticmethod
     def _slashy(word):
-        """Whether a word may be a path: it holds a / or a \\ (either slash, out\\Final, ..\\Acme), or one encoded.
-        Only a backslash that escapes a quote or a colon (\\", .md\\:flex) is not taken for one."""
-        return ('/' in word or '\x02' in word or bool(re.search(r'\\(?![\s"\'`:]|$)', word))
+        """Whether a word may be a path: it holds a / or a \\ (either slash, out\\Final, ..\\Acme, a folder written
+        Merger\\), or one encoded. Only a backslash that escapes a double quote or a colon (\\", .md\\:flex), which no
+        Windows file name holds, is not taken for one."""
+        return ('/' in word or '\x02' in word or bool(re.search(r'\\(?![":])', word))
                 or bool(re.match(r'''[(\[{<"'`=]*(?:[A-Za-z]:\\|\\\\|~\\)''', word))
                 or bool(re.search(r'(?i)%(?:25)*(?:2f|5c)', word)))
 
@@ -1318,7 +1376,7 @@ class Shareable:
         text = _WEB_URL.sub(lambda m: self._url(m, held), text)
         text = self._sub(_EMAIL, held, 'email', '<email>', text)
         # A one-time token in any other path (GET /reset/k9Xq2Lm7Pz): shown as /reset/<redacted>.
-        text = _TOKEN_SEGMENT.sub(lambda t: (self._count('credential'), t.group(1) + '<redacted>')[1], text)
+        text = self._tokens(text)
         # A journey's own route, standing as a word of its own (not inside a path such as "Projects (2024)/settings
         # backup.json"). It does not end a clause: after a path, it may be the rest of that path's name.
         for route in sorted(keep, key=len, reverse=True):
@@ -1345,7 +1403,24 @@ class Shareable:
         return m.group(1) + self._hold(held, '<redacted>')
 
     def _secret_key(self, name):
-        return bool(SECRET_KEY.search(name) or _SECRET_KEY_NAME.fullmatch(name) or name.lower() in self.keys)
+        return bool(SECRET_KEY.search(name) or _SECRET_KEY_NAME.fullmatch(name)
+                    or _SECRET_KEY_NAME.fullmatch(_name_words(name)) or name.lower() in self.keys)
+
+    def _secret_name(self, name):
+        """Whether the name of a pair is a credential's own name, in any spelling: X-Session-Key, smtpPass, API Key,
+        Session Token (a label of a few words that ends with one), but not "Reset password link"."""
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if not re.search(r'\s', name.strip()):
+            return self._secret_key(name)
+        words = _name_words(name)
+        return len(words.split('_')) <= 4 and bool(
+            _SECRET_LABEL.fullmatch(words) or re.fullmatch(r'(?i)(?:[\w-]*_)?(?:authorization|cookie|bearer)', words))
+
+    def _field_secret(self, name):
+        """Whether a field's type, id or selector (password, #password, input[name=api_key]) names a credential."""
+        return isinstance(name, str) and any(self._secret_name(part)
+                                             for part in re.findall(r'[A-Za-z][\w-]*', name)[:6])
 
     def value(self, value, env=False, form=False, query=False):
         """A JSON value for a shareable export: the value of a credential key (or of a name/value pair naming one, as
@@ -1362,7 +1437,12 @@ class Shareable:
             name = next((value[k] for k in value if k in namers), None)
             pair = lowered.get('value') if isinstance(name, str) else None
             secret_names = [value[k] for k in namers if self._secret_key(value[k])]
-            secret_pair = any(not re.search(r'\s', n.strip()) for n in secret_names)
+            secret_pair = any(self._secret_name(value[k]) for k in namers)
+            # A record whose type, id or selector names a credential field: its value-like entries go.
+            fields = {k for k in value if str(k).lower() in _FIELD_NAMES and isinstance(value[k], str)}
+            field_secret = any(self._field_secret(value[k]) for k in fields)
+            if fields:
+                namers |= fields
             # A URL parameter given as a name/value pair: its value goes unless it pages or sorts.
             query_pair = pair if query and pair is not None and not (
                 name.lower() in _PLAIN_PARAMS and re.fullmatch(r'[\w.,:+-]*', str(value.get(pair)))) else None
@@ -1371,7 +1451,9 @@ class Shareable:
                 key = k if isinstance(k, str) else str(k)
                 leaf = not isinstance(v, (dict, list, bool, type(None)))
                 if ((secret_pair and k not in namers and not isinstance(v, (bool, type(None))))
-                        or (secret_names and k == pair) or self._secret_key(key)):
+                        or ((secret_names or field_secret) and (k == pair or key.lower() in _FIELD_VALUES)
+                            and not isinstance(v, (bool, type(None))))
+                        or self._secret_key(key)):
                     self._count('credential')
                     shown = '<redacted>'
                 elif form and leaf and key.lower() not in _FORM_KEPT:
@@ -1394,6 +1476,18 @@ class Shareable:
                 out[name_shown] = shown
             return out
         if isinstance(value, list):
+            # A pair stored as a list ([["Cookie", "a=b"]]) and a flat list of names and values (Node's rawHeaders,
+            # ["X-Session-Key", "s9k2", "Accept", "*/*"]): the item after a credential's name is masked.
+            if len(value) % 2 == 0 and value and all(isinstance(v, str) for v in value):
+                out = []
+                for n, v in enumerate(value):
+                    if n % 2 and self._secret_name(value[n - 1]) and (
+                            len(value) == 2 or not re.search(r'\s', value[n - 1].strip())):
+                        self._count('credential')
+                        out.append('<redacted>')
+                    else:
+                        out.append(self.value(v, env, form, query))
+                return out
             return [self.value(v, env, form, query) for v in value]
         if env and scalar:
             self._count('env')

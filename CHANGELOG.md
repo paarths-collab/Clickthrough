@@ -43,6 +43,18 @@ environment values that are URLs (only scheme and host stay) or short values
 of credential-named variables, one-time tokens in request paths outside full
 URLs (`GET /reset/<redacted>`), `pass=`, unlabeled `Basic` credentials,
 `password is ...` without a digit, and card numbers stored as JSON numbers.
+Credential names are matched whatever joins their words (`API Key`,
+`Session ID`, `smtpPass`, `db_pass`, `passcode`, `pw`), in pairs stored as
+lists, Node `rawHeaders` and `type`/`id`/`selector` field records; a scheme
+word after a credential header (`X-Auth: Basic ...`) no longer keeps the
+credential; `password is "..."`, `password is: ...`, `password is now ...`
+and `password set to ...` are removed; a one-time token is found after any
+spelling of a reset or verify step (`/resetPassword/`, `/emailverify/`), in
+later segments (`/invite/accept/<redacted>`) and when made only of mixed-case
+letters; an environment URL's path is removed where it appears without its
+host, and its host in any case; `MYSQL_PW`-style values are masked; a folder
+written with a trailing `\` is a path; and card numbers with dots between
+groups are removed.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 

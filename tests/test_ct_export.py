@@ -432,16 +432,41 @@ CORPUS = {
     'password said': 'the password is correcthorsesynthetic',
     'env url': 'posted to https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl ok',
     'short env': 'database refused shrt9x login',
+    # Repair round: credential names with spaces, the pass family, a scheme word after a credential header, a
+    # password said in quotes or after a colon, tokens after joined step names or made only of letters, an env URL's
+    # path seen on its own or its host in another case, a short pw variable, and folders written with a trailing \.
+    'spaced name': 'API Key: spacedkey-zz99abcq',
+    'spaced name said': 'Session ID: spacedsid77qq',
+    'pass family': 'db_pass: dbpassfam-hunter2x',
+    'pw family': 'mysql_pw: mysqlpwfam-hunter2x',
+    'passcode': 'passcode=passcodefam-correct',
+    'scheme header': 'X-Auth: Basic c2NoZW1ldXNlcjpzY2hlbWVwYXNz',
+    'scheme bearer': 'X-Session-Key: Bearer schemebear9k2',
+    'password quoted': 'The password is "quotedpw synthetic"',
+    'password colon': 'the password is: colonpwsynthetic',
+    'password set to': 'your password changed to settopwsynth',
+    'pin said': 'pin is now 4821',
+    'joined step token': 'GET /resetPassword/joinedtok9Xq2 200',
+    'letters token': 'GET /reset/kXqLmLettersOnly 200',
+    'second segment token': 'GET /invite/accept/secondseg7Pz 200',
+    'env url path': 'POST /services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl 404',
+    'env url case': 'posted to https://HOOKS.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl ok',
+    'short pw env': 'mysql said pwshrt7 rejected',
+    'trailing backslash': 'wrote Trailacme Merger\\',
+    'backslash before space': 'created Spaceclient Files\\ ok',
 }
 SECRET_ENV_EXTRA = {'CT_SYNTHETIC_WEBHOOK_URL': 'https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl',
-                    'CT_SYNTHETIC_PGPASSWORD': 'shrt9x'}
+                    'CT_SYNTHETIC_PGPASSWORD': 'shrt9x', 'CT_SYNTHETIC_MYSQL_PW': 'pwshrt7'}
 MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthetic', 'cookie-sid', 'cookie-theme',
            'cookie-csrf', 'setcookie-abc', 'apikeyhdr', 'apikeyfield', 'synthetic0123456789abcdef', 'SyntheticGithubToken',
            'SYNTHETIC0000KEY', 'synthetic-slack-token', 'eyJhbGciOiJIUzI1NiJ9', 'sesstok-', 'pw-synthetic', 'pwjson-synthetic',
            TYPED, CHOSEN, 'urltok-', 'urlmail', 'urlcode-', 'urluser', 'urlpass-', 'urlfrag-', 'urlstate-',
            'private.person', 'iVBORw0KGgo', '9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc',
            'winout', 'Winrel', 'Winacme', 'Merger', 'rptok9Xq2Lm', 'rpverify7Lm3', 'passfield-hunter',
-           'c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk', 'correcthorsesynthetic', 'T0SYNTH1', 'B0SYNTH2', 'whsecretpath', 'shrt9x')
+           'c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk', 'correcthorsesynthetic', 'T0SYNTH1', 'B0SYNTH2', 'whsecretpath', 'shrt9x',
+           'spacedkey-', 'spacedsid77', 'dbpassfam-', 'mysqlpwfam-', 'passcodefam-', 'c2NoZW1ldXNlcjpzY2hlbWVwYXNz',
+           'schemebear9k2', 'quotedpw', 'colonpwsynthetic', 'settopwsynth', '4821', 'joinedtok9Xq2', 'kXqLmLettersOnly',
+           'secondseg7Pz', 'pwshrt7', 'Trailacme', 'Spaceclient')
 
 # The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
 JSON_CORPUS = {
@@ -458,10 +483,25 @@ JSON_CORPUS = {
                            {'key': 'X-Auth', 'value': 'Basic jsonpmbasic-3'}],
                 'fields': [{'field': 'password', 'value': 'jsonfieldpw-4'}]},
     'billing': {'number': 6011111111111117},
+    # Human-readable names, pairs stored as lists, rawHeaders, field records and the pass family as keys and pairs.
+    'labels': [{'label': 'API Key', 'value': 'jsonlabkey-44'}, {'name': 'Session ID', 'value': 'jsonlabsid-45'},
+               {'name': 'Private Key', 'value': 'jsonlabpk-46'}, {'label': 'Card number', 'value': '4111 1111'},
+               {'label': 'Session Token', 'text': 'jsonlabtok-47'}],
+    'tuples': {'headers': [['Cookie', 'jsontuple-15'], ['X-Session-Key', 'jsontuple-16']],
+               'rawHeaders': ['X-Session-Key', 'jsonraw-17', 'Accept', 'text/html']},
+    'fieldrecords': [{'type': 'password', 'value': 'jsonftype-1'}, {'id': 'password', 'value': 'jsonfid-2'},
+                     {'selector': '#password', 'value': 'jsonfsel-3'}, {'paramName': 'token', 'value': 'jsonfparam-4'}],
+    'passfamily': {'db_pass': 'jsondbpass-1', 'smtpPass': 'jsonsmtppass-2', 'passcode': 'jsonpasscode-3',
+                   'PW': 'jsonpwkey-4', 'mysql_pw': 'jsonmysqlpw-5',
+                   'pairs': [{'key': 'db_pass', 'value': 'jsonpairpass-6'}, {'key': 'DB_PW', 'value': 'jsonpairpw-7'}]},
+    'scheme': {'msg': 'X-Auth: Basic c2NoZW1ldXNlcjpqc29ucGFzcw=='},
 }
 JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
                 'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-', 'jsonpmcookie-', 'jsonpmsess-', 'jsonpmbasic-',
-                'jsonfieldpw-', '6011111111111117')
+                'jsonfieldpw-', '6011111111111117', 'jsonlabkey-', 'jsonlabsid-', 'jsonlabpk-', '4111 1111', 'jsonlabtok-',
+                'jsontuple-', 'jsonraw-', 'jsonftype-', 'jsonfid-', 'jsonfsel-', 'jsonfparam-', 'jsondbpass-',
+                'jsonsmtppass-', 'jsonpasscode-', 'jsonpwkey-', 'jsonmysqlpw-', 'jsonpairpass-', 'jsonpairpw-',
+                'c2NoZW1ldXNlcjpqc29ucGFzcw')
 
 
 def corpus_summary(root):
@@ -1001,6 +1041,128 @@ class ShareableExportLastRoundTest(unittest.TestCase):
             entered = next(item for item in printed['removed'] if item.startswith('text typed'))
             self.assertTrue(entered.endswith(': 2 found'), entered)
 
+
+class ShareableExportLastRoundRepairTest(unittest.TestCase):
+    """The review of the last round's fixes (sweep N102, export-last repair 1): the general rules applied to every
+    spelling of a credential's name, pair shape, password said in words, path token and env URL."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+    HOMES = ShareableExportLastRoundTest.HOMES
+
+    def assert_masked(self, made, secrets, kept=()):
+        for secret in secrets:
+            self.assertNotIn(secret, made)
+        for text in kept:
+            self.assertIn(text, made)
+
+    def test_a_credential_name_with_spaces_or_a_pair_stored_as_a_list_is_masked(self):
+        record = {'a': [{'label': 'API Key', 'value': 'lab-44'}, {'label': 'Card number', 'value': '4111 1111'},
+                        {'name': 'Session ID', 'value': 'sidv-1'}, {'name': 'Private Key', 'value': 'pkv-2'},
+                        {'name': 'API Key', 'value': 'apik-77z'}, {'label': 'Session Token', 'text': 'abc123xyz9'},
+                        {'name': 'Reset password link', 'value': 'resetlink-66', 'note': 'kept-note'}],
+                  'b': [['Cookie', 'tuple-15']], 'headers': [['X-Session-Key', 'tuple-s9k2l3m4n5']],
+                  'rawHeaders': ['X-Session-Key', 'raw-s9k2l3m4n5', 'Accept', 'text/html']}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'p.json', json.dumps(record))
+            self.assert_masked(made, ('lab-44', '4111 1111', 'sidv-1', 'pkv-2', 'apik-77z', 'abc123xyz9', 'resetlink-66',
+                                      'tuple-15', 'tuple-s9k2', 'raw-s9k2'),
+                               ('"API Key"', '"Session Token"', '"Cookie"', '"X-Session-Key"', 'kept-note', '"text/html"'))
+            made, _ = self.file_export(tmp, 'p.log', 'API Key: zz99abcq\nSession ID: sid77qq\napi key zz98abcq\n')
+            self.assertEqual(made, 'API Key: <redacted>\nSession ID: <redacted>\napi key <redacted>\n')
+
+    def test_field_records_naming_a_credential_mask_their_value(self):
+        record = [{'type': 'password', 'value': 'ftype-hunter2x'}, {'id': 'password', 'value': 'fid-hunter2x'},
+                  {'selector': '#password', 'value': 'fsel-hunter2x', 'action': 'fill'},
+                  {'paramName': 'token', 'value': 'fparam-abc'}, {'type': 'text', 'value': 'plain-hello'}]
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'f.json', json.dumps(record))
+            self.assert_masked(made, ('ftype-', 'fid-', 'fsel-', 'fparam-'), ('"fill"', 'plain-hello', '"#password"'))
+
+    def test_the_pass_family_is_a_credential_name_in_keys_pairs_and_text(self):
+        record = {'db_pass': 'hunter2x', 'smtpPass': 'hunter3y', 'passcode': 'hunter4z', 'PW': 'hunter5w',
+                  'mysql_pw': 'hunter6v', 'pairs': [{'key': 'db_pass', 'value': 'hunterAr'},
+                                                    {'key': 'passcode', 'value': 'hunterBr'},
+                                                    {'key': 'DB_PW', 'value': 'hunterCr'}],
+                  'compass': 'north', 'bypass': 'kept-bypass'}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'k.json', json.dumps(record))
+            self.assert_masked(made, ('hunter2x', 'hunter3y', 'hunter4z', 'hunter5w', 'hunter6v', 'hunterAr', 'hunterBr',
+                                      'hunterCr'), ('north', 'kept-bypass'))
+            made, _ = self.file_export(tmp, 'k.log', 'db_pass: hunter2x\nsmtp_pass: hunter3y\nmysql_pw: hunter2x\n'
+                                                     'passcode=correcthorse\nF001: pass → fail\n')
+            self.assertEqual(made, 'db_pass: <redacted>\nsmtp_pass: <redacted>\nmysql_pw: <redacted>\n'
+                                   'passcode=<redacted>\nF001: pass → fail\n')
+
+    def test_a_scheme_word_after_a_credential_header_does_not_keep_the_credential(self):
+        lines = ['X-Auth: Basic dXNlcjpodW50ZXIy', 'X-Session-Key: Bearer s9k2l3m4n5', 'api_key: Bearer s9k2l3m4n6',
+                 'token = Bearer s9k2l3m4n7']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'h.log', '\n'.join(lines) + '\n')
+            self.assertEqual(made, 'X-Auth: <redacted>\nX-Session-Key: <redacted>\napi_key: <redacted>\n'
+                                   'token = <redacted>\n')
+            made, _ = self.file_export(tmp, 'h.json', json.dumps({'msg': lines[0]}))
+            self.assertNotIn('dXNlcjpodW50ZXIy', made)
+
+    def test_a_password_said_in_words_quoted_or_after_a_colon_is_removed(self):
+        lines = ['The password is "hunter2"', "password is 'hunter2x'", 'password is `hunter2y`',
+                 'password is "correct horse battery"', 'password is: hunterCC', "password was 'tr0ub4dor'",
+                 'the password is: correcthorsebattery', 'secret is: s3cr3tv4l',
+                 'your new password is now correcthorsebattery', 'pin is now 4821', 'password set to hunterSS',
+                 'password changed to hunterCH']
+        kept = ['Password is required', 'password is not set', 'password is too short', 'F001: pass → fail']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 's.log', '\n'.join(lines + kept) + '\n')
+            self.assert_masked(made, ('hunter2', 'correct horse', 'hunterCC', 'tr0ub4dor', 'correcthorsebattery',
+                                      's3cr3tv4l', '4821', 'hunterSS', 'hunterCH'), kept)
+            self.assertIn('The password is <redacted>', made)
+
+    def test_a_one_time_token_after_any_spelling_of_a_step_or_made_of_letters_is_removed(self):
+        lines = ['GET /resetPassword/k9Xq2Lm7Pz 200', 'POST /verifyEmail/k9Xq2Lm7Pz3 404', 'GET /passwordreset/k9Xq2Lm7Pz',
+                 'GET /emailverify/k9Xq2Lm7Pz', 'GET /reset/kXqLmPzAbCdEfGh 200', 'GET /invite/AbCdEfGhIj 200',
+                 'GET /invite/accept/k9Xq2Lm7Pz', 'GET /reset/MQ/5xy-1a2b3c 200',
+                 'open https://app.example.test/resetPassword/k9Xq2Lm7Pz', 'open https://app.example.test/reset/kXqLmPzAbCdEfGh',
+                 'GET /verify-email/success 200', 'GET /invite/accept 200', 'open /dashboard']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 't.log', '\n'.join(lines) + '\n', home=home)
+                self.assert_masked(made, ('k9Xq2Lm7Pz', 'kXqLmPzAbCdEfGh', 'AbCdEfGhIj', '5xy-1a2b3c'),
+                                   ('GET /resetPassword/<redacted> 200', 'POST /verifyEmail/<redacted> 404',
+                                    'GET /invite/accept/<redacted>', 'GET /reset/MQ/<redacted> 200',
+                                    'https://app.example.test/resetPassword/<redacted>',
+                                    'GET /verify-email/success 200', 'GET /invite/accept 200', 'open /dashboard'))
+
+    def test_a_short_pw_variable_and_an_env_urls_path_on_its_own_are_masked(self):
+        webhook = 'https://hooks.slack.com/services/' + 'T0ABCDEF1/B0ABCDEF2/abcdefghijklmnopqrstuvwx'
+        env = {'SLACK_WEBHOOK_URL': webhook, 'MYSQL_PW': 'hunt3r', 'CT_API_BASE_URL': 'https://api.example.test/v1',
+               'CT_AUTHOR': 'Paul', 'CT_FEATURE_AUTH': 'true'}
+        text = ('mysql said hunt3r rejected\nPOST /services/T0ABCDEF1/B0ABCDEF2/abcdefghijklmnopqrstuvwx 404\n'
+                'posted to https://HOOKS.slack.com/services/T0ABCDEF1/B0ABCDEF2/abcdefghijklmnopqrstuvwx ok\n'
+                'POST /v1/items 200 by Paul with auth true\n')
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'e.log', text, home=home, extra_env=env)
+                self.assertEqual(made, 'mysql said <redacted> rejected\nPOST /<redacted> 404\n'
+                                       'posted to https://hooks.slack.com/<redacted> ok\n'
+                                       'POST /v1/items 200 by Paul with auth true\n')
+
+    def test_a_folder_written_with_a_trailing_backslash_goes_whole(self):
+        lines = ['wrote Acme Merger\\', 'created Client Files\\ ok', 'file Acme Merger\\ Plan.pdf',
+                 "file Acme\\'Q3 Plan'.pdf", 'wrote Acme Merger/']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'b.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made, 'wrote <local path>\ncreated <local path>\nfile <local path>\n'
+                                       'file <local path>\nwrote <local path>\n')
+                made, _ = self.file_export(tmp, 'e.log', 'locator(\'.md\\:flex\') not found\n', home=home)
+                self.assertEqual(made, 'locator(\'.md\\:flex\') not found\n')
+
+    def test_a_card_number_with_dots_between_its_groups_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'c.log', 'card 4111.1111.1111.1111 used\nversion 1.2.3 at 1700000000.123456\n')
+            self.assertEqual(made, 'card <entered text> used\nversion 1.2.3 at 1700000000.123456\n')
 
 if __name__ == '__main__':
     unittest.main()
