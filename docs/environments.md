@@ -312,12 +312,19 @@ form:
   `tcsh`, `rbash`, `yash`, `posh`, `pwsh`, `powershell`, `su`, `runuser`,
   `flock`, `python`, `pypy`, `perl`, `ruby`, `php`, `lua`, `tclsh`, `node`,
   `deno`, `bun`, `Rscript`, `R`, `irb`, `osascript`, `busybox` and similar
-  (with a version suffix too: `python3.12`), `ssh`, `xargs` or `parallel`
+  (with a version suffix too: `python3.12`, `bash5.2`, or `.exe`:
+  `bash.exe`, `powershell.exe`, `cmd.exe`), `ssh`, `xargs` or `parallel`
   (`./gen | bash`, `cat seed.sh | bash`, `./gen | sudo -u app sh`,
   `./gen | python3`, `cat hosts | xargs psql -h`);
 - `echo` or `printf` piped into any command (`echo 'select 1' | psql`,
   `printf ... | tee x.log | bash`), as both can decode escapes (`\x2e`,
-  `\056`) that hide a host;
+  `\056`) that hide a host. This includes `echo` or `printf` anywhere inside
+  a piped brace group, subshell, `if`, `case`, `for`, `while`, `until` or
+  `select` (`{ echo a; echo b; } | psql`, `( printf ...; true ) | psql`,
+  `for ...; do echo ...; done | psql`), run by a wrapper (`sudo -u app echo`,
+  `timeout 5 printf`, `nice`, `env`, `nohup`, `doas`, ...), or in a script
+  whose piped command is one of its own functions (`f() { printf ...; }; f |
+  psql`);
 - `eval`, and `source FILE` or `. FILE` (refused with their own message, see
   above);
 - `sudo -s`, `sudo -i`, `sudo --shell`, `sudo --login` (also in a cluster such
@@ -447,9 +454,17 @@ command reaches through a script in another language given as an argument
 (`python3 -c`, `node -e`, an SQL statement, `mongosh --eval`), a file it reads
 or runs (`bash seed.sh` runs whatever `seed.sh` says), or a config file is not
 seen. A wrapper the check does not know can hide a program's name from the
-`echo`/`printf` rule (`sudo -u app echo ... | psql`), and an interpreter
-under a name not listed above (a copy or a symlink, `./py`) is not seen as
-one when text is piped into it. A deliberately obfuscated form not listed in
+`echo`/`printf` rule, and an interpreter under a name not listed above (a
+copy or a symlink, `./py`) is not seen as one when text is piped into it.
+Programs that run what they read on stdin but are not shells or interpreters
+by name are not refused when text is piped into them: `at`, `batch`,
+`script`, `expect`, `awk '{system($0)}'`, `sed e`, `ed`, `vim -es`, `make -f
+-`, `gdb`, `socat - EXEC:bash`, `crontab -`. Remote shells other than `ssh`
+(and its names `slogin` and `autossh`), such as `rsh`, `dbclient` or `pssh`,
+and any program the check does not know, are not read as connecting to their
+host operand (`rsh db.example.com psql`). `ssh localhost` with no command,
+`sudo bash` and `sudo -u app -- bash` run as local: they would read the step's
+stdin, which ct-env does not connect to anything. A deliberately obfuscated form not listed in
 this section is in the same class: it is not refused unless a rule above
 catches it. A `run.env` value is checked as above and stands for the
 variable when the command expands it; a command that sets it from a file

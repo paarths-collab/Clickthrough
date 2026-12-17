@@ -976,6 +976,45 @@ class ProdGuardTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(env.command_is_local(command, {}))
 
+    # Last round, repair 1: echo or printf inside a compound command, a subshell, a function or a wrapper whose
+    # output is piped is refused like a bare echo or printf piped; a shell named with .exe or a version suffix and
+    # ssh under another name (slogin, autossh) are read too.
+    def test_last_round_echo_or_printf_inside_a_piped_compound_command_is_refused(self):
+        for command in (f"{{ echo 'select 1'; echo 'select 2'; }} | {PY} mark.py seed -h 127.0.0.1",
+                        f"{{ printf '\\\\c postgres postgres nonexistent\\x2einvalid\\n'; }} | {PY} mark.py seed -h 127.0.0.1",
+                        f"if true; then printf 'select 1'; fi | {PY} mark.py seed",
+                        f"for i in 1; do echo 'select 1'; done | {PY} mark.py seed",
+                        f"( printf 'select 1'; true ) 2>&1 | {PY} mark.py seed",
+                        f"f() {{ printf 'select 1'; }}; f | {PY} mark.py seed"):
+            with self.subTest(command=command):
+                self.refused(self.seed_with(command), 'run.seed feeds text to a shell or interpreter',
+                             'echo or printf piped into another command', 'put the script or input in a file')
+                self.assertNotIn('ran-seed', self.ran())
+        env = load_env()
+        for command in (
+                "{ printf '\\\\c postgres postgres nonexistent\\x2einvalid\\n'; } | psql -h 127.0.0.1 -p 55432",
+                "{ echo 'select 1;'; echo '\\! psql -h nonexistent.invalid -c x'; } | psql -h 127.0.0.1",
+                '{\n echo a\n echo b\n} | psql -h localhost', '{ echo x; } | cat', '{ { echo x; }; } | cat',
+                'if true; then echo x; fi | cat', 'if false; then :; else printf x; fi | cat',
+                'case a in a) printf x;; esac | psql -h localhost', 'for i in 1; do echo x; done | cat',
+                'while true; do printf x; done | psql -h localhost', 'until false; do echo x; done | cat',
+                'f() { printf x; }; f | psql -h localhost', 'function f { printf x; }; f | psql -h localhost',
+                '( printf x; true ) | psql -h localhost', '( printf x; true ) 2>&1 | psql -h localhost',
+                '{ echo a; echo b; } 2>&1|psql -h localhost', '! echo x | cat', 'sudo -u app echo x | cat',
+                'timeout 5 printf x | cat', 'nice -n 5 echo x | cat',
+                './gen | bash.exe', './gen | sh.exe', './gen | pwsh.exe', './gen | powershell.exe', './gen | cmd.exe',
+                './gen | bash5.2', 'autossh -M 0 db.example.com psql', 'slogin db.example.com psql'):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, {}))
+                self.assertTrue(any(h.startswith(env.FEEDS) for h, _ in env.command_hosts(command, {})))
+        for command in ('echo seeding; ./seed 2>&1 | tee seed.log', '( ./seed ) | tee seed.log',
+                        '{ ./a; ./b; } | tee seed.log', 'if true; then ./seed; fi | tee seed.log',
+                        'echo start && ( ./seed | tee seed.log )', './seed | grep -v echo',
+                        'pg_dump -h localhost app | gzip > dump.gz'):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command, {}))
+        self.assert_seed_runs(f'echo seeding; {{ {PY} mark.py seed -h localhost; }} 2>&1 | tee seed.log')
+
     def test_last_round_honest_local_commands_still_run(self):
         (self.root / 'seed.sh').write_text(f'{PY} mark.py seed\n')
         (self.root / 'input.sql').write_text('select 1\n')

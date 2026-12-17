@@ -411,6 +411,20 @@ LIBPQ_HOST = re.compile(r'(?i)(?:^|[\s;\'"(,=])(?:host|hostaddr)\s*=\s*(?:\'((?:
 INTERPRETER = re.compile(r'(?:python|pypy|perl|ruby|php|lua|luajit|tclsh|wish|node|nodejs|deno|bun|Rscript|R|irb|'
                          r'jshell|osascript|ts-node|tsx|julia|groovy|guile|racket|elixir|erl|ghci|ksh93|busybox|'
                          r'ssh|xargs|parallel)[0-9.]*(?:\.exe)?')
+# Programs that run the command given as their operands: an echo or printf they run counts as piped.
+WRAPPERS = frozenset({'command', 'builtin', 'exec', 'nohup', 'time', 'env', 'sudo', 'doas', 'nice', 'ionice',
+                      'timeout', 'stdbuf', 'chrt', 'taskset', 'setsid', 'unbuffer', 'runuser', 'su', 'chroot'})
+
+
+def _shell_word(word):
+    """Whether a word names a shell: bash, /bin/sh, also with .exe (bash.exe, powershell.exe, cmd.exe) or a
+    version suffix (bash5.2, pwsh7)."""
+    name = os.path.basename(word).lower()
+    exe = name.endswith('.exe')
+    name = name[:-4] if exe else name
+    return name in SHELLS or re.sub(r'[0-9][0-9.]*$', '', name) in SHELLS or (exe and name == 'cmd')
+
+
 # Client programs whose own short option names the server: mysql -h db, mysql -hdb, sqlcmd -S db.
 SHORT_HOST_OPTION = {
     **dict.fromkeys(('mysql', 'mysqldump', 'mysqladmin', 'mysqlimport', 'mysqlshow', 'mysqlcheck', 'mysqlpump', 'mysqlsh',
@@ -627,6 +641,9 @@ def _shell_read(text, nested, data):
     piped = set()  # indexes of commands whose output a | sends to the next command
     herestrings, herestring_next = [], False  # (index of the command, the here-string word): bash <<< 'SCRIPT'
     stdin_from = set()  # indexes of commands whose stdin a < FILE (or <&N) redirection sets
+    # ( ... ) | cmd: the commands of a subshell whose output is piped, as (first, last) indexes; parens holds the
+    # index of the first command of each open subshell, closed the subshell that just ended (none once a command follows)
+    piped_groups, parens, closed = [], [], None
 
     def end_word():
         nonlocal word, in_word, drop_next, literal, herestring_next
@@ -650,7 +667,7 @@ def _shell_read(text, nested, data):
         """A here-document of commands[index] is a script when a shell is any word of that command (bash <<EOF,
         sudo -u app bash <<EOF, timeout 60 bash <<EOF) or of a command its output is piped into (cat <<EOF | bash)."""
         while index < len(commands):
-            if any(os.path.basename(w) in SHELLS for w in commands[index]):
+            if any(_shell_word(w) for w in commands[index]):
                 return True
             if index not in piped:
                 return False
@@ -658,10 +675,12 @@ def _shell_read(text, nested, data):
         return False
 
     def end_command():
+        nonlocal closed
         end_word()
         if words:
             commands.append(words[:])
             words.clear()
+            closed = None
 
     while i < n:
         c = text[i]
@@ -756,6 +775,15 @@ def _shell_read(text, nested, data):
             end_command()
             if pipe and commands:
                 piped.add(len(commands) - 1)
+                if closed is not None:
+                    piped_groups.append(closed)
+            if c != ')':
+                closed = None
+            if c == '(':
+                parens.append(len(commands))
+            elif c == ')' and parens:
+                first = parens.pop()
+                closed = (first, len(commands) - 1) if first < len(commands) else None
             i += 1
         else:
             word.append(c)
@@ -771,21 +799,45 @@ def _shell_read(text, nested, data):
         return (os.path.basename(words[start]), words[start + 1:]) if start < len(words) else ('', [])
 
     def runs_stdin(words):
-        return any(os.path.basename(w) in SHELLS or INTERPRETER.fullmatch(os.path.basename(w)) for w in words)
+        return any(_shell_word(w) or INTERPRETER.fullmatch(os.path.basename(w)) for w in words)
 
+    def echoes(group):
+        return any(os.path.basename(w) in ('echo', 'printf') for words in group for w in words)
+
+    # Compound commands whose output a | can send on: { ...; }, if ... fi, for/while/until/select ... done,
+    # case ... esac, each as (first, last) command indexes, the last being the closing word's command.
+    compound, opened = {}, []
+    for k, cmd in enumerate(commands):
+        for w in cmd:
+            if w in ('{', 'if', 'for', 'while', 'until', 'select', 'case'):
+                opened.append(k)
+            elif w in ('}', 'fi', 'done', 'esac'):
+                if opened:
+                    compound[k] = opened.pop()
+            elif w not in ('!', 'then', 'do', 'else', 'elif', 'time'):
+                break
+    functions = set(re.findall(r'(?:^|[\s;&|({])(?:function\s+)?([A-Za-z_][A-Za-z0-9_.:-]*)\s*\(\s*\)', text)
+                    + re.findall(r'(?:^|[\s;&|({])function\s+([A-Za-z_][A-Za-z0-9_.:-]*)', text))
+    for first, last in piped_groups:  # ( echo a; ./gen ) | psql
+        if echoes(commands[first:last + 1]):
+            nested.append(FEED_ECHO)
     for index in sorted(piped):  # any text piped into a shell or interpreter; echo or printf piped anywhere
         if index + 1 < len(commands) and runs_stdin(commands[index + 1]):
             nested.append(FEED_PIPE)
-        program, operands = program_of(commands[index])
-        while program in ('command', 'builtin', 'exec', 'nohup', 'time', 'env', 'sudo') and operands:
-            program, operands = program_of([w for w in operands if not w.startswith('-')] or [''])
+        program, operands = program_of([w for w in commands[index] if w not in ('!', 'then', 'do', 'else', '{')])
+        if program in WRAPPERS and echoes([operands]):
+            program = 'echo'  # sudo -u app echo, timeout 5 printf, nice -n 5 echo: a wrapper running echo or printf
+        if index in compound and echoes(commands[compound[index]:index + 1]):
+            program = 'echo'  # { echo a; echo b; } | psql, if ...; then printf ...; fi | psql, for ... done | psql
+        if program in functions and echoes(commands):
+            program = 'echo'  # f() { printf ...; }; f | psql: a function, in a script that runs echo or printf
         if program in ('echo', 'printf'):
             nested.append(FEED_ECHO)
     for index in sorted(stdin_from):  # ssh localhost < script.sh: the remote shell runs the file
         if index < len(commands) and any(os.path.basename(w) == 'ssh' for w in commands[index]):
             nested.append(FEED_SSH_STDIN)
     for index in sorted(piped):  # echo 'SCRIPT' | bash, printf '%s' 'SCRIPT' | sh, gen | bash
-        if index + 1 >= len(commands) or not any(os.path.basename(w) in SHELLS for w in commands[index + 1]):
+        if index + 1 >= len(commands) or not any(_shell_word(w) for w in commands[index + 1]):
             continue
         while True:  # back through cat and tee, which pass the text on: cat <<EOF | tee x.log | bash
             program, operands = program_of(commands[index])
@@ -1169,6 +1221,7 @@ def _scan_words(words, found, depth):
         elif word.startswith('-h') and not word.startswith('--') and _host_like(word[2:]):
             found += [(h, False) for h in option_hosts(word[2:])]
         program = os.path.basename(word)
+        program = {'slogin': 'ssh', 'autossh': 'ssh'}.get(program, program)  # ssh under another name
         later = words[i + 1:]
         if program in SHORT_HOST_OPTION:
             flag = SHORT_HOST_OPTION[program]

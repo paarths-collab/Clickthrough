@@ -180,8 +180,11 @@ refused in every form, honest or not, with the form named: a here-document or
 here-string to any command (`psql <<SQL` included), a process substitution
 (`<(...)`, `>(...)`), a pipe into a shell or interpreter (`| bash`, `| tcsh`,
 `| pwsh`, `| python3`, `| node`, `| ssh`, `| xargs`), `echo` or `printf` piped
-into any command, `eval`, `source`, `sudo -s`/`-i`, and `ssh` with a remote
-command or redirected stdin. Put the script or input in a file and run it as a
+into any command (also from inside a piped `{ ...; }`, subshell, `if`, `case`,
+loop or function, or through a wrapper such as `sudo -u app echo`), `eval`,
+`source`, `sudo -s`/`-i`, and `ssh` (also `slogin`, `autossh`) with a remote
+command or redirected stdin. Shells named with `.exe` or a version suffix
+(`powershell.exe`, `bash5.2`) count as shells. Put the script or input in a file and run it as a
 command of its own (`bash seed.sh`, `psql -h localhost -f seed.sql`). A
 backslash escape in a libpq host value (`psql "host='db\.example.com'"`, `-h`,
 `--host`, `*HOST`) is refused too, as libpq removes it; SQL Server's
