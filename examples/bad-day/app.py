@@ -79,7 +79,9 @@ __NAME_FIELD__ __CLOSE_BUTTON__</dialog>
 <script>
 const user = new URLSearchParams(location.search).get('user') || 'alice';
 const statusEl = document.getElementById('status'), retry = document.getElementById('retry'), items = document.getElementById('items');
-let pending = null;
+let pending = null, leaving = false;
+// A reload or link cancels a refresh still in flight; that is no failure of the app.
+addEventListener('beforeunload', () => { leaving = true; });
 async function load() {
   const data = await (await fetch('/items?user=' + user)).json();
   items.replaceChildren(...data.map(x => { const li = document.createElement('li'); li.textContent = x.text; return li; }));
@@ -92,11 +94,16 @@ async function send() {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     pending = null;
     statusEl.textContent = 'Saved';
-    await load();
   } catch (error) {
     console.error('Save failed: ' + error.message);
     statusEl.textContent = 'Could not confirm the save. Press Retry.';
     retry.hidden = false;
+    return;
+  }
+  try {
+    await load();
+  } catch (error) {
+    if (!leaving) console.error('Refresh failed: ' + error.message);
   }
 }
 document.getElementById('save').onclick = () => {

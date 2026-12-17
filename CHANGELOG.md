@@ -208,6 +208,15 @@ what was applied, by name and hash. The gate is unchanged. Linux, Docker and
 CPU or memory limits for `ct.py run` are not built; see docs/isolation.md.
 `ct.py check --mode docker` now reports an out-of-memory kill as a failure
 naming the 2g limit.
+`ct.py check` no longer fails a flow for a fetch the browser cancelled
+(`net::ERR_ABORTED`) because a `goto`, `reload`, `back` or `forward` step
+replaced the page that sent it: the request was sent before the navigation that
+step began (the first the page began during the step, not one the new page
+then started itself), failed after it, and the navigation loaded a new document. The
+request stays in `events.json`, marked `expected_by` with that step, such as
+`reload step 8`. A navigation during a `click` still fails the flow, since a
+followed link cannot be told apart from a click handler that navigates away
+from its own unfinished save; so does any other abort.
 
 `ct-risk.py` marks a change consequential by path rules (built-in and `.clickthrough/risk.yaml`), and its `gate` adds `--require-review` to the readiness gate for such a change; it only raises the bar, only where it is called, and the review it asks for is self-reported as independent (docs/risk.md).
 `ct-budget.py` records a token or minute cap a person sets, counts it from the Claude Code session logs, and with its opt-in hook stops new work at the cap; the counts are not plan usage or money, and the budget is a cooperative cap, not a security control: it stops an honest agent that keeps going by accident, not one that decides to remove it (docs/budgets.md).
@@ -230,6 +239,11 @@ pass of an assertion, or exit code, differs from what its run recorded is
 invalid evidence, never a pass, and a failing receipt edited that way still
 counts as a failure. A bug's `fixed_in.run` can no longer be the run named in
 its `found_in.run`.
+
+An agent-reported receipt (`ct.py record`) is compared the same way with the
+`observations.json` hashed next to it: a `result.json` whose steps, assertions
+or status differ from those observations is invalid evidence, so a failing walk
+edited into a pass is no longer READY under `--accept-agent-reported`.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A
@@ -684,7 +698,8 @@ entry. The protocol's inline reference
 runner, which waited for ever in that case, is replaced by it, and the protocol
 says how a headless run differs from an interactive session.
 A headless benchmark pilot on the hard demo with two runs per condition is in
-`experiment/scorecard.csv` and `docs/benchmark-results.md`. It is not a
-comparison-ready cohort: the treatment did not execute the procedure (both
-skills runs ran no flows, kept no receipts and did not run the gate), so
-`ct-benchmark.py` leaves the skills runs out and no comparison is claimed.
+`experiment/scorecard.csv` and `docs/benchmark-results.md`. It is preliminary
+and not a comparison-ready cohort: the treatment did not execute the procedure
+(both skills runs ran no flows, kept no receipts and did not run the gate), so
+it measured loading the pack, not using it. `ct-benchmark.py` leaves the skills
+runs out and no comparison is claimed.
