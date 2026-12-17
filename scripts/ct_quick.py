@@ -123,15 +123,17 @@ TIMELINE_NOTE = ('Offsets are milliseconds from the moment the actor\'s page was
                  'that video, measured on the runner\'s clock: expect them to be off by a few frames. A step\'s window '
                  'runs from just before it starts to just after it ends, before its screenshot. "blurred" is true when '
                  'the blur style was in the page and its shadow roots, every sensitive element found there was blurred '
-                 'before and after the step, and the page reported no lapse (the style removed and put back, or an '
-                 'element seen unblurred) since the check before. The result of each step comes from the step log; '
+                 'before and after the step, and the page reported no lapse (the style removed and put back, an '
+                 'element seen unblurred, or a shadow root found late) since the check before. The result of each step comes from the step log; '
                  'the video and this file are evidence of what the browser showed, never a result of their own.')
 # One function for both uses: the context's init script (every new document), and the call before and after each
 # step, which also reports selectors the browser cannot read and sensitive elements that are not blurred.
 # Run as the init script it keeps the style in place for the life of the document: a page that replaces its own
 # style sheets (document.adoptedStyleSheets = [...], as Lit and theme code do) keeps the blur sheet, every shadow
-# root the page attaches gets it too, a field that stops being a password field is marked, and before each frame the
-# sheet is put back if it was removed some other way; that is reported as a lapse, never hidden.
+# root the page attaches gets it too, a field that stops being a password field is marked, a subtree the page inserts
+# and the whole page before each frame are searched for open shadow roots (declarative ones, setHTMLUnsafe), and before
+# each frame the sheet is put back if it was removed some other way; that is reported as a lapse, never hidden, and
+# so is a shadow root that only the check before or after a step finds.
 BLUR_SCRIPT = r'''(args) => {
   const key = Symbol.for('clickthrough.sensitive-blur');
   const report = (kind, detail) => {
@@ -150,22 +152,28 @@ BLUR_SCRIPT = r'''(args) => {
     const valid = args.selectors.filter(s => !invalid.includes(s));
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(valid.map(s => s + ' { ' + args.style + ' }').join('\n'));
-    state = {sheet, invalid, valid, roots: [], restored: 0, unblurred: 0, last: 0, ready: false};
+    state = {sheet, invalid, valid, roots: [], known: new WeakSet(), restored: 0, unblurred: 0, last: 0, ready: false};
     Object.defineProperty(document, key, {value: state});
   }
   const holder = (root) => (root.nodeType === 9 ? root : root.ownerDocument);
   const watch = (root) => {
-    // A field that was a password field stays blurred after a show-password button makes it a text field.
+    // A field that was a password field stays blurred after a show-password button makes it a text field. And a
+    // subtree the page inserts is searched for shadow roots it already holds (setHTMLUnsafe, a parsed declarative
+    // shadow root), in the microtask after the insertion, so before the next frame is painted.
     new MutationObserver((records) => {
       for (const record of records) {
-        if (String(record.oldValue).toLowerCase() === 'password' && record.target.setAttribute) {
+        if (record.type === 'childList') {
+          for (const node of record.addedNodes) reach(node);
+        } else if (String(record.oldValue).toLowerCase() === 'password' && record.target.setAttribute) {
           record.target.setAttribute('data-ct-was-password', '');
         }
       }
-    }).observe(root, {attributes: true, attributeFilter: ['type'], attributeOldValue: true, subtree: true});
+    }).observe(root, {attributes: true, attributeFilter: ['type'], attributeOldValue: true, childList: true,
+                      subtree: true});
   };
   const adopt = (root) => {
-    if (!state.roots.includes(root)) {
+    if (!state.known.has(root)) {
+      state.known.add(root);
       state.roots.push(root);
       try { watch(root); } catch (error) {}
     }
@@ -173,16 +181,34 @@ BLUR_SCRIPT = r'''(args) => {
     root.adoptedStyleSheets = [...root.adoptedStyleSheets, state.sheet];
     return 1;
   };
-  const discover = () => {
-    for (let i = 0; i < state.roots.length; i += 1) {
-      for (const element of state.roots[i].querySelectorAll('*')) {
-        if (element.shadowRoot && !state.roots.includes(element.shadowRoot)) adopt(element.shadowRoot);
+  // Every open shadow root in node and below it (nested ones too) gets the sheet; returns how many were new.
+  const reach = (node) => {
+    let added = 0;
+    if (!node || (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11)) return added;
+    const queue = [node];
+    while (queue.length) {
+      const current = queue.pop();
+      const elements = current.nodeType === 1 ? [current, ...current.querySelectorAll('*')] : current.querySelectorAll('*');
+      for (const element of elements) {
+        const shadow = element.shadowRoot;
+        if (shadow && !state.known.has(shadow)) {
+          adopt(shadow);
+          added += 1;
+          queue.push(shadow);
+        }
       }
     }
+    return added;
+  };
+  // Run in every frame before it is painted, so a shadow root no insertion announced (a declarative shadow root the
+  // parser attaches while the page streams in) is blurred before it is ever shown.
+  const discover = () => {
+    let added = 0;
+    for (let i = 0; i < state.roots.length; i += 1) added += reach(state.roots[i]);
+    return added;
   };
   const count = () => {
     let found = 0, unblurred = 0;
-    discover();
     for (const root of state.roots) {
       if (root.nodeType !== 9 && !(root.host && root.host.isConnected)) continue;
       for (const selector of state.valid) {
@@ -230,6 +256,7 @@ BLUR_SCRIPT = r'''(args) => {
     }
     const tick = (now) => {
       try {
+        discover();
         const missing = ensure();
         if (missing) {
           state.restored += missing;
@@ -250,19 +277,40 @@ BLUR_SCRIPT = r'''(args) => {
     };
     requestAnimationFrame(tick);
   }
-  let found = 0, unblurred = 0, restored = state.restored;
-  if (args.check) {
+  if (!args.check) return {invalid: state.invalid, found: 0, unblurred: 0, restored: state.restored};
+  const finish = () => {
+    let restored = state.restored;
     const missing = ensure();
     if (missing && !fresh) {
       state.restored += missing;
       restored = state.restored;
       report('restored', {count: missing});
     }
+    // A shadow root found only now was missed by the check in each frame, so it may have been painted unblurred:
+    // a lapse, reported and never hidden.
+    const late = discover();
+    if (late && !fresh) {
+      state.restored += late;
+      restored = state.restored;
+      report('late', {count: late});
+    }
     // A document the init script never reached was not blurred until now (about:blank holds nothing to blur).
     if (fresh && document.URL !== 'about:blank') restored += 1;
-    ({found, unblurred} = count());
-  }
-  return {invalid: state.invalid, found, unblurred, restored};
+    const {found, unblurred} = count();
+    return {invalid: state.invalid, found, unblurred, restored};
+  };
+  if (fresh) return finish();
+  // Wait for the next frame (at most 100 ms), whose check runs first: what is new since is then really late.
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      try { resolve(finish()); } catch (error) { reject(error); }
+    };
+    requestAnimationFrame(go);
+    setTimeout(go, 100);
+  });
 }'''
 
 
@@ -384,7 +432,7 @@ class VideoTimeline:
 
     def report(self, actor, message):
         """What the blur script in an actor's page reports (BLUR_REPORT): a lapse is kept, whatever page sent it."""
-        if isinstance(message, dict) and message.get('kind') in ('restored', 'unblurred'):
+        if isinstance(message, dict) and message.get('kind') in ('restored', 'unblurred', 'late'):
             self.lapses.append({'actor': actor, 'kind': message['kind']})
 
     def lapsed(self):
@@ -466,7 +514,7 @@ PLAYWRIGHT_HOOK = r'''"use strict";
         open.add(state);
         try {
           await context.exposeBinding(SPEC.report, (source, message) => {
-            if (message && (message.kind === "restored" || message.kind === "unblurred")) state.lapses += 1;
+            if (message && (message.kind === "restored" || message.kind === "unblurred" || message.kind === "late")) state.lapses += 1;
             if (message && message.kind === "ready") state.ready += 1;
           });
           await context.addInitScript(SPEC.init);

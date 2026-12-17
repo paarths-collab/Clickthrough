@@ -9,7 +9,8 @@ video. Password, email, card and one-time-code fields, elements marked
 `data-ct-sensitive` and the `sensitive_selectors` of `.clickthrough/config.yaml`
 are blurred in the page while the video is recorded, checked before and after
 each step, and masked in every screenshot. The blur is kept in place when a page
-replaces its own style sheets, reaches shadow roots, follows a password field a
+replaces its own style sheets, reaches shadow roots (declarative and
+streamed-in ones too, before they are painted), follows a password field a
 show-password button turns into a text field, and any lapse leaves the step
 unconfirmed. A Playwright test that `ct.py run` starts (`npx playwright test
 FILE`, adopted tests too) is recorded the same way: a hook loaded through

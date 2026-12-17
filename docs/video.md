@@ -50,9 +50,9 @@ be put back, every sensitive element found there (shadow roots included) was
 blurred, and no page reported a lapse since the check before (see [Blur while
 recording](#blur-while-recording)). `sensitive_elements` is how many were found
 after the step. If a step cannot be confirmed (the page could not be asked, the
-style had been removed, or an element was not blurred), the journey gets a
-warning and its video is never put in a shared export. `blur.lapses` in the
-timeline counts the lapses the pages reported.
+style had been removed, an element was not blurred, or a shadow root was
+found late), the journey gets a warning and its video is never put in a shared
+export. `blur.lapses` in the timeline counts the lapses the pages reported.
 
 The timeline and the video are listed with the other evidence in
 `summary.json` with their SHA-256, so `ct.py verify` reports an edited or
@@ -130,6 +130,16 @@ What it does not do for a Playwright test:
   video is still hashed in the receipt, without a link.
 - Contexts that are not made through Playwright's library loaded by Node (a
   browser driven over CDP by other code, Python Playwright) are not reached.
+- The hook is added only when the command itself says `playwright test`
+  (directly, or through `npx`, `pnpm exec`, `yarn`, `bunx` or an adopted
+  wrapper). A command that runs Playwright Test through a `package.json`
+  script (`npm test`, `npm run e2e`) or names a version
+  (`npx playwright@1.x test`) gets no hook, so no video and no timeline: run
+  `npx playwright test FILE` under `ct.py run` instead.
+- The hook uses Playwright's internal instrumentation, which is not a public
+  API. If a Playwright release changes it, the test runs as before with no
+  video link and no timeline; nothing is marked blurred and nothing is
+  exported.
 - These videos are never put in a shared export: `ct.py export
   --from-browser-run` reads quick-check folders only.
 
@@ -149,6 +159,14 @@ element the browser found:
   sheet, and so does every open shadow root found in the page; and before every
   frame the sheet is put back if it was removed some other way. A put-back is a
   lapse: the page reports it to the runner, and the step is not confirmed.
+- Open shadow roots the page gets without calling `attachShadow` (a declarative
+  `<template shadowrootmode="open">`, as Lit SSR and other server rendering
+  emit, put in by `setHTMLUnsafe` or `innerHTML`-like parsing, or parsed while
+  the page is still streaming in) get the sheet before they are painted: a
+  subtree the page inserts is searched in the microtask after the insertion,
+  and the whole page, shadow roots included, is searched again before every
+  frame. A shadow root that the check before or after a step finds and these
+  searches did not is a lapse (`late`): it may have been shown unblurred.
 - A field that was a password field and stops being one (a show-password
   button sets `type="text"`) is marked `data-ct-was-password` and stays
   blurred and masked.
@@ -204,9 +222,16 @@ What it cannot do:
 - The check before and after each step reads the top document; frames get the
   style sheet and the guard from the init script but are not checked, and the
   screenshot mask does not reach into frames.
-- A page that sets `filter` on such an element with an inline `!important`
-  style overrides the blur. The check after the step then finds it unblurred,
-  the step is recorded as `"blurred": false`, and the video is never exported.
+- A page whose own CSS wins over the blur sheet overrides the blur: an inline
+  `filter` with `!important`, a `filter: ... !important` rule inside an
+  `@layer` (layered important declarations beat the unlayered blur sheet), or
+  an `!important` rule with a more specific selector. The element is then
+  sharp in the video. The check about five times a second, and the check
+  before and after each step, find it unblurred: the lapse is reported, the
+  step is recorded as `"blurred": false`, and the video is never exported.
+- The blur stays on while `accessibility` steps run, so axe sees the blurred
+  sensitive elements: a `color-contrast` result for one of them (a violation,
+  or an item axe could not decide) can differ from a run without the blur.
 - The Playwright trace (`trace.zip`) keeps the page's DOM snapshots, which
   include the values; it stays private as before.
 - Screenshot baselines approved before v2.1 (`ct-visual.py`) show the masked

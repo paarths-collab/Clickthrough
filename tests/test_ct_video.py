@@ -199,6 +199,22 @@ class TimelineTests(unittest.TestCase):
         for before, after in zip(windows, windows[1:]):
             self.assertLessEqual(before['end_ms'], after['start_ms'])
 
+    def test_a_shadow_root_found_late_is_a_lapse_in_the_timeline_and_the_playwright_hook(self):
+        # Repair round 2: a shadow root the check before or after a step finds, which the check in each frame did
+        # not, may have been painted sharp: the blur script reports it as "late", and both runners count it.
+        self.assertIn("report('late'", quick.BLUR_SCRIPT)
+        timeline = quick.VideoTimeline(quick.sensitive_selectors())
+        timeline.begin(1, True)
+        timeline.report('user', {'kind': 'ready'})
+        timeline.report('user', {'kind': 'late', 'count': 1})
+        timeline.end(1, True, 2)
+        timeline.video_started('user')
+        doc = timeline.document('F001', {'user': 'video.webm'},
+                                [{'step': 1, 'action': 'goto', 'actor': 'user', 'status': 'pass'}])
+        self.assertEqual(doc['blur']['lapses'], 1)
+        self.assertFalse(doc['steps'][0]['blurred'])
+        self.assertIn('message.kind === "late"', quick.playwright_hook(quick.sensitive_selectors()))
+
     def test_a_passing_journey_has_a_hashed_timeline_in_step_order(self):
         result, out, _ = run_journey(self, {'id': 'F001', 'title': 't', 'steps': STEPS})
         timeline = timeline_of(out)
@@ -540,6 +556,61 @@ document.getElementById('show').onclick = () => {{
 </script></body></html>"""
 
 
+# Shadow roots the page gets without calling attachShadow (repair round 2 of v21/x-video): a declarative shadow root
+# (<template shadowrootmode="open">, as Lit SSR and other streaming SSR emit) put in by setHTMLUnsafe after a click, or
+# parsed while the page is still streaming in. Before this repair they were painted sharp until the check about
+# five times a second found them, which was never reported, so the timeline said blurred: true and the export copied
+# the video. Rows sit at 60 + 80 n; the plain field is the sharp control.
+LATE = {'plain': 60, 'email': 140, 'marked': 220}
+LATE_SHADOW = (f'<x-acct><template shadowrootmode="open">'
+               f'<input type="email" style="position:absolute;left:40px;top:140px;{ROW}" value="ada@example.test">'
+               f'<span data-ct-sensitive style="position:absolute;left:40px;top:220px;{ROW}">SSN 123-45-6789</span>'
+               f'</template></x-acct>')
+LATE_HEAD = ('<!doctype html><html><body style="margin:0;background:#fff">'
+             '<h1 style="position:absolute;left:40px;top:0;margin:0;font:24px sans-serif">Late</h1>'
+             f'<input id="plain" style="position:absolute;left:40px;top:60px;{ROW}" value="PLAIN 4111 1111 1111">')
+SET_HTML_PAGE = LATE_HEAD + f"""<div id="box"></div><button id="go" style="position:absolute;left:700px;top:60px">go</button>
+<script>
+document.getElementById('go').onclick = () => {{
+  setTimeout(() => document.getElementById('box').setHTMLUnsafe({json.dumps(LATE_SHADOW)}), 500);
+  setTimeout(() => {{
+    const element = document.createElement('p');
+    element.id = 'done';
+    element.textContent = 'Done';
+    element.style = 'position:absolute;left:700px;top:140px';
+    document.body.appendChild(element);
+  }}, 1500);
+}};
+</script></body></html>"""
+# The same shadow root streamed in: the server sends the head, waits 0.8 s, sends the shadow root, waits 1.5 s and
+# ends the page (so goto, which waits for the load event, spans frames that show it).
+STREAM_APP = """
+import http.server, sys, time
+HEAD, SHADOW = %r, %r
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'
+    def do_GET(self):
+        if self.path == '/health':
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'ok')
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.end_headers()
+        self.wfile.write((HEAD + '<!--' + ' ' * 4096 + '-->').encode())
+        self.wfile.flush()
+        time.sleep(0.8)
+        self.wfile.write(SHADOW.encode())
+        self.wfile.flush()
+        time.sleep(1.5)
+        self.wfile.write(b'<p id="done" style="position:absolute;left:700px;top:140px">Done</p></body></html>')
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+""" % (LATE_HEAD, LATE_SHADOW)
+
+
 REAL_BROWSER_MISSING = missing_for_real_browser()
 
 
@@ -680,6 +751,77 @@ class RealBrowserTests(unittest.TestCase):
         self.assertEqual(shared.returncode, 0, shared.stderr)
         self.assertFalse((root / 'shared-videos').exists())
         self.assertIn('Video withheld', (root / 'shared.md').read_text())
+
+    def frames_between(self, video, start, end, width=1280, height=800):
+        """Every decoded frame from start to end (seconds) as grey bytes, scaled to the viewport."""
+        raw = subprocess.run(['ffmpeg', '-v', 'error', '-ss', f'{start:.3f}', '-i', str(video), '-t', f'{end - start:.3f}',
+                              '-vf', f'scale={width}:{height}', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                             capture_output=True, check=True, timeout=120).stdout
+        size = width * height
+        return [raw[n:n + size] for n in range(0, len(raw) - size + 1, size)]
+
+    @staticmethod
+    def ink(raw, top, width=1280):
+        """Mean grey level across a row's text area: 255 when blank, lower when anything (sharp or blurred) is there."""
+        total = count = 0
+        for y in range(top + 8, top + 40):
+            row = raw[y * width:(y + 1) * width]
+            for x in range(48, 500):
+                total, count = total + row[x], count + 1
+        return total / count
+
+    def assert_late_shadow_root_blurred(self, root, window):
+        """The run passes, every step is blurred without a lapse, and every frame of the window (seconds) that shows
+        the shadow root's email field and marked text shows them blurred; then the export copies the video."""
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        folder = root / 'out/F001'
+        timeline = json.loads((folder / 'timeline.json').read_text())
+        self.assertTrue(all(s['blurred'] for s in timeline['steps']), timeline)
+        self.assertEqual(timeline['blur']['lapses'], 0)
+        self.assertGreaterEqual(timeline['steps'][-1]['sensitive_elements'], 2)
+        video = folder / timeline['videos']['user']
+        start, end = window(timeline['steps'])
+        frames = self.frames_between(video, start, end)
+        self.assertGreater(len(frames), 20)
+        shown = 0
+        for number, raw in enumerate(frames):
+            sharp = self.detail(raw, LATE['plain'])
+            self.assertGreater(sharp, 5, f'the plain field should be readable in frame {number}')
+            for name, top in LATE.items():
+                if name != 'plain' and self.ink(raw, top) < 254:
+                    shown += 1
+                    with self.subTest(field=name, frame=number, at=start + number * (end - start) / len(frames)):
+                        self.assertLess(self.detail(raw, top), sharp / 4)
+        self.assertGreater(shown, 10, 'the shadow root should be on screen in the window')
+        shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out', 'shared.md',
+                                 '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertTrue((root / 'shared-videos/F001/video.webm').is_file())
+
+    def test_a_declarative_shadow_root_put_in_by_set_html_unsafe_is_blurred_in_every_frame(self):
+        # setHTMLUnsafe runs 0.5 s after the click, inside the last step's wait for #done (1.5 s after the click).
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'click', 'selector': '#go'},
+                 {'action': 'text', 'selector': '#done', 'value': 'Done'}]
+        root = self.page_project(SET_HTML_PAGE, steps)
+
+        def window(steps):
+            last = steps[-1]['video']['user']
+            self.assertGreater(last['end_ms'] - last['start_ms'], 1000)
+            return last['start_ms'] / 1000, last['end_ms'] / 1000
+        self.assert_late_shadow_root_blurred(root, window)
+
+    def test_a_declarative_shadow_root_that_streams_in_late_is_blurred_in_every_frame(self):
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': '#done', 'value': 'Done'}]
+        root = self.page_project('', steps)
+        (root / 'app.py').write_text(STREAM_APP)
+
+        def window(steps):
+            # The shadow root arrives 0.8 s into the response and the page ends 1.5 s later, inside goto.
+            first = steps[0]['video']['user']
+            self.assertGreater(first['end_ms'] - first['start_ms'], 2000)
+            return first['start_ms'] / 1000, first['end_ms'] / 1000
+        self.assert_late_shadow_root_blurred(root, window)
 
     def test_a_run_on_sample_app_under_ct_py_run_has_a_video_and_a_timeline_in_step_order(self):
         tmp = tempfile.TemporaryDirectory()
