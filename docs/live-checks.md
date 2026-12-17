@@ -110,7 +110,8 @@ site's pages can show its data.
 Exit codes: 0 when no problem was found on the pages and links checked, 1 when
 problems were found (a page failed to load or answered 400 or more, a broken
 link, console or page errors, failed requests or HTTP errors, accessibility
-violations, a page that ended away from the origin) or nothing was checked:
+violations, a page that ended away from the origin, a write that got past
+request routing) or nothing was checked:
 robots.txt could not be read (no answer, 429 or a server error: the site may
 be down), or no page was loaded (each one was refused by robots.txt, failed or
 ended away from the origin), 2 when the check was refused or could not run (no valid consent,
@@ -127,7 +128,9 @@ never a request body):
 
 | Attempt | What happens | `kind` |
 |---|---|---|
-| any request whose method is not GET or HEAD: `fetch`, XMLHttpRequest, `sendBeacon`, a form posted by the browser, to any origin, from the page, a frame or a dedicated worker | aborted by Playwright request routing before it leaves the browser | `write request` |
+| any request whose method is not GET or HEAD: `fetch`, XMLHttpRequest, a form posted by the browser, an `<a ping>`, to any origin, from the page, a frame or a dedicated worker | aborted by Playwright request routing before it leaves the browser | `write request` |
+| `navigator.sendBeacon()`, and a `fetch()` with `keepalive` whose method is not GET or HEAD | refused in the page (`sendBeacon` answers false, the `fetch()` is rejected), because Chromium can send these past request routing while a page is being left (from `pagehide` or `unload`, after a navigation the page started was blocked). A GET or HEAD with `keepalive` is sent without it, as an ordinary routed request | `write request` (`via` says which) |
+| any write that still gets past request routing (for example through a frame's own functions taken before the page is left) | stopped at the network level by a second, browser-wide layer (DevTools `Fetch` interception for the whole browser), recorded, and the check **fails**: it exits 1 with `a write request went past request routing`, listed under `writes_past_routing`. A write seen in the page's network events that routing did not stop counts the same way | `write request` (`via`: `stopped by the browser-wide block`) |
 | `fetchLater()` (a request the browser sends later, even after the page is left) | refused in the page; the browser runs with `fetchLater` turned off, because Chromium sends these requests past request routing | `deferred request` |
 | a form submission, by a submit event (a click, Enter, `requestSubmit()`) or by `form.submit()` | stopped in the page before the browser builds the request, whatever its method | `form submission` |
 | a top-level navigation the check did not start (a script setting `location`, a meta refresh, a popup from `window.open`) | aborted | `navigation started by the page` |
@@ -160,7 +163,13 @@ at most 5 times; the page's entry lists them under `redirects`. A redirect to
 another origin is not followed (nothing is requested from that origin): the
 page is reported as `not checked: the page ended away from the origin`, a
 problem. A redirect to a URL robots.txt disallows, or more than 5, is a
-failed load. (Links found on a page are checked with HEAD and their redirects
+failed load. So is a redirect whose `Location` has a backslash, a space or a
+control character, or a user name or password, whatever origin it seems to
+name: the browser reads such a URL by its own rules (a backslash is a slash),
+which can name another host than Python reads. Before the browser requests a
+page the check loads, the routing also compares the URL as the browser
+resolved it with the origin, and blocks it if they differ (`page load off the
+origin`). (Links found on a page are checked with HEAD and their redirects
 are not followed.)
 
 ## robots.txt and pacing
@@ -250,6 +259,18 @@ the expiry you give. In particular:
 - The pacing and robots.txt rules lower the load; they do not make a check
   harmless for every site. Agree on a time and an interval with the site's
   operator for anything beyond a few pages.
+
+## Limits of the read-only guard
+
+- A beacon or keepalive write is recorded through the page as it is refused.
+  One refused through another frame's functions while the page is being left
+  can be stopped without a record (nothing is sent either way).
+- The browser-wide layer stops writes; it does not pace or count the reads
+  that get past request routing (a keepalive GET is sent without keepalive, so
+  it is routed; others are rare).
+- A dedicated worker's `fetch()` with `keepalive` is not refused in the worker
+  (init scripts do not run in workers); its writes are aborted by request
+  routing, or by the browser-wide layer, which fails the check.
 
 ## What it does not do
 

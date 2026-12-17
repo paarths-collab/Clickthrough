@@ -17,14 +17,16 @@ A check loads the given pages of that origin in Chromium and reports page loads,
 failed requests, basic accessibility (axe-core) and broken links (same origin only, HEAD then GET). It
 respects robots.txt, spaces its own requests at least --interval seconds apart, and is read-only in the
 browser: every request that is not GET or HEAD, every form submission, every navigation the page starts on
-its own, every WebSocket (from the page, a frame or a worker), every SharedWorker and every fetchLater() is
-blocked, and each blocked attempt is recorded. A page counts as checked only when it ends on the origin.
+its own, every WebSocket (from the page, a frame or a worker), every SharedWorker, every fetchLater(), beacon and
+keepalive fetch() write is blocked, and each blocked attempt is recorded. A browser-wide layer stops at the network
+level any write that gets past request routing, and the check then exits 1. A page counts as checked only when it
+ends on the origin.
 Results are labelled "live check" and are never journey evidence: they cannot make READY.
 
 Exit codes (check):
     0  no problems found on the pages and links checked
     1  problems found (a page or link failed, console or page errors, failed requests, accessibility, a page
-       that ended away from the origin), or nothing was checked: robots.txt could not be read (no answer, 429 or
+       that ended away from the origin, a write that got past request routing), or nothing was checked: robots.txt could not be read (no answer, 429 or
        a 5xx: the site may be down), or no page was loaded
     2  refused (no valid consent for this origin), invalid input, or the browser could not start
 Other commands exit 0 on success and 2 on a refusal or invalid input.
@@ -79,7 +81,15 @@ IMPACTS = ('minor', 'moderate', 'serious', 'critical')
 # Runs in every document before the page's own scripts: a form submission is recorded and stopped, whether it
 # comes from a submit event (a click, Enter, requestSubmit) or from form.submit(), which fires no event.
 FORM_GUARD = r'''(() => {
-  const report = (detail) => { try { window.__ctLiveBlocked(detail); } catch (e) {} };
+  // Each record goes to the binding and, as a beacon, to RECORD_URL, which never reaches a site (Browser.route and
+  // Browser.network_guard answer it): while a page is being left, a call to the binding can be lost with the
+  // document, the beacon is not. The check keeps one record per id.
+  const recordBeacon = Navigator.prototype.sendBeacon;
+  const report = (detail) => {
+    detail.id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    try { recordBeacon.call(navigator, 'RECORD_URL', JSON.stringify(detail)); } catch (e) {}
+    try { window.__ctLiveBlocked(detail); } catch (e) {}
+  };
   const describe = (form, via) => ({kind: 'form submission', via: via,
     method: String((form && form.getAttribute && form.getAttribute('method')) || 'get').toUpperCase(),
     url: String((form && form.action) || location.href)});
@@ -107,6 +117,30 @@ FORM_GUARD = r'''(() => {
     throw new DOMException('fetchLater is blocked by the read-only live check', 'SecurityError');
   };
   Object.defineProperty(window, 'fetchLater', {configurable: false, writable: false, value: blockedLater});
+  // A beacon, or a fetch() with keepalive, may be sent while the page is being left (pagehide, unload), when
+  // Chromium no longer passes it through request routing: refused here and recorded. sendBeacon answers false,
+  // as it does when the browser does not queue a beacon; a write with keepalive is rejected as a blocked fetch
+  // is, and a read with keepalive is sent without it (an ordinary request, routed and paced).
+  const beacon = function sendBeacon(url, data) {
+    report({kind: 'write request', via: 'navigator.sendBeacon()', method: 'POST',
+            url: String(new URL(String(url), location.href))});
+    return false;
+  };
+  Object.defineProperty(Navigator.prototype, 'sendBeacon', {configurable: false, writable: false, value: beacon});
+  const pageFetch = window.fetch;
+  const guardedFetch = function fetch(input, init) {
+    const isRequest = input instanceof Request;
+    const keepalive = (init && 'keepalive' in Object(init)) ? !!init.keepalive : !!(isRequest && input.keepalive);
+    if (!keepalive) return pageFetch.apply(this, arguments);
+    const method = String((init && init.method) || (isRequest && input.method) || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      report({kind: 'write request', via: 'fetch() with keepalive', method: method,
+              url: String(new URL(String(isRequest ? input.url : input), location.href))});
+      return Promise.reject(new TypeError('a request with keepalive is blocked by the read-only live check'));
+    }
+    return pageFetch.call(this, input, Object.assign({}, init || {}, {keepalive: false}));
+  };
+  Object.defineProperty(window, 'fetch', {configurable: false, writable: false, value: guardedFetch});
 })();'''
 # Chromium does not pass the requests of a SharedWorker, or the deferred requests of fetchLater(), through
 # Playwright's request routing; with these features off neither exists in any frame, including about:blank frames
@@ -119,8 +153,13 @@ BLINK_OFF = '--disable-blink-features=SharedWorker,FetchLaterAPI'
 # its script). The browser reports each refused connection to CSP_REPORT_URL, which the routing answers itself:
 # the .invalid name cannot reach any site.
 CSP_REPORT_URL = 'http://clickthrough-live-check.invalid/csp-report'
+RECORD_URL = 'http://clickthrough-live-check.invalid/blocked'
+FORM_GUARD = FORM_GUARD.replace('RECORD_URL', RECORD_URL)
 CONNECT_POLICY = f'connect-src http: https: blob: data:; report-uri {CSP_REPORT_URL}'
 POLICY_TYPES = ('document', 'script')
+# A Location a redirect of the check's own page load must not have: Python and the browser can read the host of
+# such a URL differently (the browser reads a backslash as a slash, drops tabs and newlines), so it is not followed.
+UNSAFE_LOCATION = re.compile(r'[\\\x00-\x20\x7f]')
 
 
 class Refused(Exception):
@@ -181,6 +220,15 @@ def url_origin(url):
         return normalize_origin(f'{parts.scheme}://{parts.netloc.rsplit("@", 1)[-1]}')
     except (Refused, ValueError):
         return None
+
+
+def unsafe_location(location, base):
+    """Why a redirect's Location is not followed whatever its origin (it could be read as another host), or None."""
+    if UNSAFE_LOCATION.search(location):
+        return 'its Location has a backslash, a space or a control character'
+    if '@' in urlsplit(urljoin(base, location)).netloc:
+        return 'its Location has a user name or password'
+    return None
 
 
 def parse_expires(text, now):
@@ -471,12 +519,23 @@ class Browser:
     def __init__(self, playwright, origin, limiter, max_requests, blocked, events):
         self.origin, self.limiter, self.max_requests = origin, limiter, max_requests
         self.redirected_to = None
+        self.redirect_refused = None
         self.blocked, self.events = blocked, events
+        self.reported_ids = set()
+        self.escaped = []           # writes seen past request routing (see network_guard and page_network)
+        self.routed_writes = []     # (method, URL) of each write request routing stopped
+        self.seen_writes = []       # (method, URL) of each write request the page's network events showed
         self.requests = 0
         self.over_cap = 0
         self.allow_navigation = False
         self.current = None
         self.browser = playwright.chromium.launch(args=[BLINK_OFF])
+        # Request routing is per page and worker. Chromium sends some requests past it: a beacon or a keepalive
+        # fetch() of a page that is being left. This second layer intercepts every request of the whole browser
+        # at the network level: reads go on, a write is stopped, recorded, and makes the check fail.
+        self.guard = self.browser.new_browser_cdp_session()
+        self.guard.on('Fetch.requestPaused', self.network_guard)
+        self.guard.send('Fetch.enable', {'patterns': [{'urlPattern': '*'}]})
         probe = self.browser.new_page()
         agent = probe.evaluate('navigator.userAgent')
         probe.close()
@@ -490,6 +549,9 @@ class Browser:
         if hasattr(self.context, 'route_web_socket'):
             self.context.route_web_socket('**/*', self.web_socket)
         self.page = self.context.new_page()
+        self.network = self.context.new_cdp_session(self.page)
+        self.network.on('Network.requestWillBeSent', self.page_network)
+        self.network.send('Network.enable')
         self.page.on('console', self.console)
         self.page.on('pageerror', lambda e: self.event('pageerror', str(e)))
         self.page.on('requestfailed', self.request_failed)
@@ -510,6 +572,10 @@ class Browser:
 
     def page_reported(self, source, detail):
         detail = detail if isinstance(detail, dict) else {}
+        if detail.get('id') is not None:
+            if detail['id'] in self.reported_ids:
+                return
+            self.reported_ids.add(detail['id'])
         self.block(str(detail.get('kind', 'form submission')), str(detail.get('method', '')), str(detail.get('url', '')),
                    via=str(detail.get('via', '')))
 
@@ -520,8 +586,12 @@ class Browser:
             # The browser's report of a connection refused by CONNECT_POLICY: recorded, answered here.
             self.policy_report(request)
             return route.fulfill(status=204)
+        if request.url == RECORD_URL:
+            self.recorded(request.post_data)
+            return route.fulfill(status=204)
         if method not in READ_METHODS:
             self.blocked_requests.add(id(request))
+            self.routed_writes.append((method, request.url.split('#')[0]))
             self.block('write request', method, request.url, resource_type=request.resource_type)
             return route.abort('blockedbyclient')
         if request.is_navigation_request():
@@ -537,6 +607,11 @@ class Browser:
                 self.block('navigation started by the page', method, request.url)
                 return route.abort('blockedbyclient')
             self.allow_navigation = False
+            if url_origin(request.url) != self.origin:
+                # The URL as the browser resolved it is the one it would request: compared, not the text given.
+                self.blocked_requests.add(id(request))
+                self.block('page load off the origin', method, request.url)
+                return route.abort('blockedbyclient')
             own_load = True
         else:
             own_load = False
@@ -567,6 +642,7 @@ class Browser:
         location = response.headers.get('location')
         if own_load and 300 <= response.status < 400 and location:
             self.redirected_to = urljoin(request.url, location)
+            self.redirect_refused = unsafe_location(location, request.url)
             self.blocked_requests.add(id(request))
             return route.abort('blockedbyclient')
         # The body is passed on decoded, so its encoding and length headers are left to the browser.
@@ -585,6 +661,52 @@ class Browser:
         kind = 'websocket' if target.split(':')[0].lower() in ('ws', 'wss') else 'connection'
         self.block(kind, 'GET', target, via='refused by the connection policy',
                    source=redact(str(report.get('source-file') or report.get('document-uri') or '')))
+
+    def network_guard(self, event):
+        """Fetch.requestPaused of the browser-wide layer: a read goes on, a write is stopped and recorded."""
+        request = event.get('request') or {}
+        method = str(request.get('method') or '').upper()
+        try:
+            if method in READ_METHODS:
+                self.guard.send('Fetch.continueRequest', {'requestId': event['requestId']})
+                return
+            url = str(request.get('url') or '')
+            if url == RECORD_URL:
+                # FORM_GUARD's record of an attempt it stopped while the page was being left: not a write to a site.
+                self.recorded(request.get('postData'))
+                self.guard.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'BlockedByClient'})
+                return
+            self.escaped.append((method, url))
+            self.block('write request', method, url, via='stopped by the browser-wide block: it went past request routing',
+                       resource_type=str(event.get('resourceType') or ''))
+            self.guard.send('Fetch.failRequest', {'requestId': event['requestId'], 'errorReason': 'BlockedByClient'})
+        except Exception:      # the browser is closing; a request left paused is never sent
+            pass
+
+    def recorded(self, body):
+        try:
+            detail = json.loads(body or '{}')
+        except (TypeError, ValueError):
+            detail = {}
+        self.page_reported(None, detail)
+
+    def page_network(self, event):
+        request = event.get('request') or {}
+        method = str(request.get('method') or '').upper()
+        url = str(request.get('url') or '').split('#')[0]
+        if method not in READ_METHODS and url.split('?')[0] not in (CSP_REPORT_URL, RECORD_URL):
+            self.seen_writes.append((method, url))
+
+    def writes_past_routing(self):
+        """Each write seen by any means that request routing did not stop: the check fails closed on these."""
+        stopped = list(self.routed_writes)
+        unexplained = []
+        for item in self.seen_writes:
+            if item in stopped:
+                stopped.remove(item)
+            else:
+                unexplained.append(item)
+        return [f'{m} {redact(u)}' for m, u in self.escaped + [w for w in unexplained if w not in self.escaped]]
 
     def web_socket(self, ws):
         # Never connected to the server: the page's socket stays open to nothing, and nothing it sends leaves the
@@ -608,7 +730,7 @@ class Browser:
         while True:
             self.limiter.wait()
             self.allow_navigation = True
-            self.redirected_to = None
+            self.redirected_to = self.redirect_refused = None
             started = time.monotonic()
             try:
                 response = self.page.goto(url, wait_until='load')
@@ -623,6 +745,8 @@ class Browser:
             if target is None:
                 break
             redirects.append(redact(target))
+            if self.redirect_refused:
+                return None, loaded_ms, redirects, f'it redirects to {redact(target)}, not followed: {self.redirect_refused}'
             if url_origin(target) != self.origin:
                 return None, loaded_ms, redirects, f'it redirects to another origin ({redact(target)}), not followed'
             if not robots.allows(target):
@@ -773,6 +897,7 @@ def checked(root, args, origin, consent, pages, selectors, sync_playwright, rela
                 entry['events'] = len(events) - before
         finally:
             browser.close()
+    escaped = browser.writes_past_routing()
     links = check_links(found_links, origin, robots, limiter, args.max_links)
     report.update(pages=results, links=links, events=events, blocked=blocked,
                   requests={'browser_requests_allowed': min(browser.requests, args.max_requests),
@@ -780,7 +905,9 @@ def checked(root, args, origin, consent, pages, selectors, sync_playwright, rela
                             'paced_requests_by_the_check': limiter.count,
                             'smallest_gap_seconds': None if limiter.smallest_gap is None else round(limiter.smallest_gap, 3)},
                   finished_at=iso(now_utc()))
-    problems = []
+    problems = [f'a write request went past request routing: {w} (stopped by the browser-wide block, or seen in '
+                'the browser\'s network events); the read-only guarantee of this check did not hold' for w in escaped]
+    report['writes_past_routing'] = escaped
     unreadable = robots.unreadable()
     if unreadable:
         problems.append(f'robots.txt could not be read, so the site may be down: {unreadable}')

@@ -50,7 +50,13 @@ robots.txt and spacing its own requests (`--interval`, a longer Crawl-delay
 wins). Read-only is enforced in the browser: every request that is not GET or
 HEAD, every form submission, navigations the page starts, WebSockets (from
 workers too, through an added connection policy), SharedWorkers and
-`fetchLater()` (whose requests Chromium does not route) are blocked and recorded.
+`fetchLater()` (whose requests Chromium does not route) are blocked and recorded;
+so are beacons and keepalive `fetch()` writes, which Chromium can send past routing
+while a page is being left. A second, browser-wide layer stops any write that still
+gets past routing at the network level, and the check then exits 1. A redirect of a
+checked page is followed only on the origin, and never when its Location has a
+backslash, a user name or a control character; the URL the browser resolved is
+checked against the origin before it is requested.
 A site that is down (robots.txt unreadable), a page that ends away from the
 origin (a redirect, a script or meta refresh navigating at once) or a run that
 loads no page exits 1, never "no problems found". Optional screenshots mask the same sensitive elements as

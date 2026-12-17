@@ -113,6 +113,25 @@ JS_NAVIGATION_PAGE = b'''<!doctype html><html lang="en"><head><title>Moving</tit
 META_REFRESH_PAGE = b'''<!doctype html><html lang="en"><head><meta http-equiv="refresh" content="0;url=/elsewhere">
 <title>Refresh</title></head><body><main>refresh</main></body></html>'''
 
+# Writes sent while a page is being left after it navigated itself (the check blocks that navigation and Chromium
+# commits an error page): Chromium sends a keepalive fetch() or a beacon of a page in that state past request routing.
+LEAVE = (b'<!doctype html><html lang="en"><head><title>Leave</title></head><body><main>leave<script>'
+         b"addEventListener('pagehide', () => { %s });"
+         b"setTimeout(() => { location.href = '/ok'; }, 200);</script></main></body></html>")
+LEAVE_PAGES = {
+    '/leave-keepalive': LEAVE % b"fetch('/w/leave-keepalive', {method: 'DELETE', keepalive: true}).catch(() => {});",
+    '/leave-beacon': LEAVE % b"navigator.sendBeacon('/w/leave-beacon', 'account=1&action=delete');",
+    '/leave-request': LEAVE % (b"fetch(new Request('/w/leave-request', {method: 'PUT', body: 'x', keepalive: true}))"
+                               b".catch(() => {});"),
+    # The functions of a frame's own window, taken before the page is left.
+    '/leave-frame': (b'<!doctype html><html lang="en"><head><title>Leave</title></head><body><main>leave<script>'
+                     b"const f = document.createElement('iframe'); document.body.appendChild(f);"
+                     b"const beacon = f.contentWindow.Navigator.prototype.sendBeacon, send = f.contentWindow.fetch;"
+                     b"addEventListener('pagehide', () => { beacon.call(navigator, '/w/leave-frame-beacon', 'x');"
+                     b"  send('/w/leave-frame-keepalive', {method: 'DELETE', keepalive: true}).catch(() => {}); });"
+                     b"setTimeout(() => { location.href = '/ok'; }, 200);</script></main></body></html>"),
+}
+
 
 class Site:
     """A local site that records every request it receives."""
@@ -162,7 +181,7 @@ class Site:
                 if path == '/sw.js':
                     return self.answer(200, SHARED_WORKER_JS, 'text/javascript')
                 pages = {'/later': FETCH_LATER_PAGE, '/worker-sockets': WORKER_SOCKETS_PAGE, '/jsnav': JS_NAVIGATION_PAGE,
-                         '/meta': META_REFRESH_PAGE}
+                         '/meta': META_REFRESH_PAGE, **LEAVE_PAGES}
                 if path in pages:
                     return self.answer(200, pages[path])
                 if path == '/socket-worker.js':
@@ -179,6 +198,13 @@ class Site:
                     return self.answer(200, SOCKET_FRAME_PAGE)
                 if path == '/away':
                     return self.answer(302, headers=[('Location', site.away + '/ok')])
+                port = self.server.server_port
+                if path == '/backslash':
+                    # Python reads the host after '@' (this origin); the browser reads '\\' as '/' (the other origin).
+                    other = site.away.split('//', 1)[1].replace('127.0.0.1', 'localhost')
+                    return self.answer(302, headers=[('Location', f'http://{other}\\@127.0.0.1:{port}/stolen')])
+                if path == '/userinfo':
+                    return self.answer(302, headers=[('Location', f'http://user:secret@127.0.0.1:{port}/ok')])
                 if path in ('/ok', '/elsewhere', '/form-get', '/private/secret') or path.startswith('/link'):
                     return self.answer(200, b'<!doctype html><html lang="en"><title>t</title><main>ok</main></html>')
                 if path == '/redirect':
@@ -231,6 +257,23 @@ def env():
 def run_live(root, *args, python=sys.executable):
     return subprocess.run([python, str(SCRIPT), '--project', str(root), *args], capture_output=True, text=True,
                           env=env(), timeout=240)
+
+
+# Runs ct-live.py with one of its layers changed, to show that the next layer holds on its own.
+PATCHED_RUN = '''
+import importlib.util, re, sys
+spec = importlib.util.spec_from_file_location('ct_live', sys.argv[1])
+live = importlib.util.module_from_spec(spec)
+sys.path.insert(0, sys.argv[2])
+spec.loader.exec_module(live)
+exec(sys.argv[3])
+sys.exit(live.main(sys.argv[4:]))
+'''
+
+
+def run_live_patched(root, patch, *args, python=sys.executable):
+    return subprocess.run([python, '-c', PATCHED_RUN, str(SCRIPT), str(SCRIPTS), patch, '--project', str(root), *args],
+                          capture_output=True, text=True, env=env(), timeout=240)
 
 
 def png_pixels(data):
@@ -832,6 +875,67 @@ class BrowserCheckTest(Project):
         self.assertEqual([p['result'] for p in report['pages']],
                          ['not checked: the page ended away from the origin', 'loaded'])
         self.assertEqual(code, 1)
+
+    def test_writes_sent_while_a_page_is_left_are_stopped(self):
+        # A keepalive fetch() or a beacon sent from pagehide while the page navigates itself went past request
+        # routing: the page refuses them now, and records them even as the document goes away.
+        self.consent()
+        code, report = self.check('--path', '/leave-keepalive', '--path', '/leave-beacon', '--path', '/leave-request',
+                                  '--path', '/leave-frame', '--path', '/ok')
+        self.assertEqual(self.written(), [])
+        self.assertFalse(any(p.startswith('/w/') for p in self.site.paths()), self.site.paths())
+        writes = {(b['method'], b['url'].replace(self.site.origin, '')) for b in report['blocked']
+                  if b['kind'] == 'write request'}
+        for item in (('DELETE', '/w/leave-keepalive'), ('POST', '/w/leave-beacon'), ('PUT', '/w/leave-request')):
+            self.assertIn(item, writes, report['blocked'])
+        self.assertEqual(report['writes_past_routing'], [])
+        self.assertEqual(report['pages'][-1]['result'], 'loaded')
+
+    def test_a_write_past_request_routing_is_stopped_and_fails_the_check(self):
+        # The browser-wide layer on its own: with the page's beacon and keepalive guard taken out, the writes go past
+        # request routing; they are stopped at the network level, recorded, and the check fails closed.
+        self.consent()
+        patch = ("live.FORM_GUARD = re.sub(r\"  const beacon = function sendBeacon.*?"
+                 "Object\\.defineProperty\\(window, 'fetch'[^\\n]*\\n\", '', live.FORM_GUARD, flags=re.S)")
+        out = run_live_patched(self.root, patch, 'check', '--origin', self.site.origin, '--interval', '0.25',
+                               '--settle-ms', '700', '--json', '--path', '/leave-keepalive', '--path', '/leave-beacon',
+                               '--path', '/ok', python=BROWSER_PYTHON)
+        self.assertEqual(self.written(), [])
+        self.assertIn(out.returncode, (0, 1), out.stdout + out.stderr)
+        report = json.loads(out.stdout)
+        past = {(b['method'], b['url'].replace(self.site.origin, '')) for b in report['blocked']
+                if 'browser-wide' in b.get('via', '')}
+        self.assertEqual(past, {('DELETE', '/w/leave-keepalive'), ('POST', '/w/leave-beacon')}, report['blocked'])
+        self.assertEqual(len(report['writes_past_routing']), 2, report)
+        self.assertTrue(any(p.startswith('a write request went past request routing: DELETE') for p in report['problems']))
+        self.assertEqual(out.returncode, 1)
+
+    def test_a_redirect_the_browser_reads_as_another_origin_is_not_followed(self):
+        # A Location with a backslash names this origin for Python but another for the browser; one with a user
+        # name and password is refused too. The other origin receives nothing.
+        other = Site()
+        self.addCleanup(other.close)
+        self.site.away = other.origin
+        self.consent()
+        for path, why in (('/backslash', 'backslash'), ('/userinfo', 'user name or password')):
+            with self.subTest(path=path):
+                code, report = self.check('--path', path)
+                page, = report['pages']
+                self.assertEqual(page['result'], 'failed to load', page)
+                self.assertIn(why, page['error'])
+                self.assertEqual(code, 1)
+        self.assertEqual(other.requests, [])
+        self.assertNotIn('/ok', self.site.paths())
+        # Should Python's reading still disagree with the browser's, the URL the browser resolved is checked in the
+        # routing before anything is requested.
+        out = run_live_patched(self.root, 'live.unsafe_location = lambda location, base: None', 'check', '--origin',
+                               self.site.origin, '--interval', '0.25', '--settle-ms', '300', '--json',
+                               '--path', '/backslash', python=BROWSER_PYTHON)
+        self.assertEqual(other.requests, [])
+        report = json.loads(out.stdout)
+        self.assertIn('page load off the origin', [b['kind'] for b in report['blocked']], report)
+        self.assertEqual(report['pages'][0]['result'], 'failed to load')
+        self.assertEqual(out.returncode, 1)
 
 
 if __name__ == '__main__':
