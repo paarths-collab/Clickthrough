@@ -20,6 +20,7 @@ and log a tool gap.
 """
 import argparse
 import builtins
+import ct_traffic
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
                      trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
@@ -1674,6 +1675,10 @@ def main():
                         "`git add --renormalize .` and commit, check every file out again with no uncommitted "
                         "changes (`git rm --cached -r -q . && git reset --hard`), then regenerate and reconcile the "
                         "inventory once and rerun the flows)")
+                missing = ct_traffic.unrecorded(root, inventory_doc)
+                if missing:
+                    # Captured traffic is a source of entry points like the code (docs/api-from-traffic.md).
+                    err("inventory is stale: " + ct_traffic.stale_message(missing))
                 # The review pins the entry points it reviewed (items_sha256 over the saved items, recomputed
                 # here), so an edit that adds or removes none keeps it current. A legacy review pins the product.
                 review = data.get("inventory_review") or {}

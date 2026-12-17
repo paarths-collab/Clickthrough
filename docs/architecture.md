@@ -12,7 +12,8 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 
 | File | What it does |
 |---|---|
-| `scripts/ct-inventory.py` | Scans the source for pages, routes, commands, MCP tools, jobs, webhooks, outbound calls, email sends, data writes and env vars. |
+| `scripts/ct-inventory.py` | Scans the source for pages, routes, commands, MCP tools, jobs, webhooks, outbound calls, email sends, data writes and env vars. Adds the entry points seen in captured traffic (HAR) as observed items, with the differences both ways. |
+| `scripts/ct_traffic.py`, `scripts/ct-api.py` | Read HAR files into normalised endpoints for the inventory and the gate's out-of-date check; `ct-api.py` lists them and exports OpenAPI 3.1. Read only; nothing is fetched. |
 | `scripts/ct-affected.py` | Maps a Git diff to the flows it could affect, to run first (the gate still requires every flow rerun on the changed product), or exits 3 when it cannot narrow the change. |
 | `scripts/ct-pairs.py` | Prints an all-pairs (or full) set of combinations from a case card's `dimensions`; `--check` verifies a card's cases. |
 | `scripts/ct-intent.py` | Reports gaps, questions and conflicts between the registry and the intent sources it names. Never writes `flows.yaml`; `--record` writes the source hashes. |

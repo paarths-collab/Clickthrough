@@ -2,7 +2,7 @@
 """Dissect a codebase into the things a user (or an attacker) can reach.
 
 Usage:
-    python3 ct-inventory.py [PROJECT_DIR] [--json] [--out FILE]
+    python3 ct-inventory.py [PROJECT_DIR] [--json] [--out FILE] [--runtime FILE] [--har FILE ...] [--host HOST ...]
 
 Walks the source tree and lists, with file:line:
     page        UI routes and screens (see "Pages from client-side routers" below)
@@ -221,6 +221,13 @@ items as (kind, what, file, source), with the scan limits as (file, reason), lin
 numbers left out. An entry point (page, route, cli, mcp_tool, job, webhook) or a scan
 limit listed at several places of one file is counted at each of them. An item a
 decorator declares is named after its name argument or the function under it.
+Entry points seen in captured traffic are added next to the scan (docs/api-from-traffic.md): every HAR file under
+.clickthrough/runs/, and any given with --har, gives one item per method and normalised path
+(/orders/42 -> GET /orders/{param}) with `source: observed` and `where: observed traffic`; a HAR file that cannot
+be read is a scan limit. With any traffic, --json has a `traffic` section with the differences both ways (seen at
+runtime but not found by the scan, found by the scan but never exercised). They count in `items_sha256`, and
+traffic captured later that shows an entry point the saved inventory does not list makes it out of date
+(ct-check.py, ct-approve.py) as a product change does.
 `ct-approve.py inventory` records them, so the review pins the digest
 and the count of the entries the reviewer saw; `ct-approve.py list` compares them with
 the current inventory. The evaluate gate does not read the pin yet: it still goes by the
@@ -2845,6 +2852,28 @@ TITLES = {
 }
 
 
+def traffic_markdown(traffic):
+    """The Markdown sections on captured traffic: what was read and the differences with the scan, both ways."""
+    diff = traffic["differences"]
+    left_out = ", ".join(f"{n} {why}" for why, n in traffic["skipped"].items()) or "nothing"
+    out = ["", "## Observed at runtime", "",
+           f"{traffic['endpoints']} entry points (`observed traffic` items above) from {len(traffic['files'])} HAR "
+           f"file(s); {diff['matched']} of them match a scanned page or route. Left out: {left_out}."]
+    if traffic["other_hosts"]:
+        out.append("Requests to other hosts, not listed: " + ", ".join(f"{h} ({n})" for h, n in traffic["other_hosts"].items())
+                   + " (give --host for each host that is the product's).")
+    out += ["", f"## Seen at runtime, not found by the scanner ({len(diff['seen_not_scanned'])})", ""]
+    out += [f"- `{e['what']}`  statuses {', '.join(map(str, e['statuses'])) or 'none'}; {e['count']} request(s)"
+            for e in diff["seen_not_scanned"][:400]]
+    out += ["", f"## Found by the scanner, never exercised ({len(diff['scanned_not_seen'])})", ""]
+    out += [f"- `{i['what']}`  {i['where']}" for i in diff["scanned_not_seen"][:400]]
+    if diff["not_compared"]:
+        out += ["", "Not compared (traffic cannot show them as such): "
+                + ", ".join(f"{n} {kind} items" for kind, n in diff["not_compared"].items())
+                + " such as GraphQL fields, tRPC procedures, server actions and socket events."]
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("project", nargs="?", default=".")
@@ -2852,6 +2881,11 @@ def main():
     parser.add_argument("--out", help="write the result to this file")
     parser.add_argument("--include-tests", action="store_true", help="keep matches from test files")
     parser.add_argument("--runtime", help="local JSON route export (items list) or OpenAPI document; never fetched")
+    parser.add_argument("--har", action="append", default=[], metavar="FILE",
+                        help="captured traffic (HAR file, or a folder of them) to add as observed entry points; "
+                             "the HAR files of the project's runs (.clickthrough/runs/) are always read")
+    parser.add_argument("--host", action="append", default=[],
+                        help="a host (name[:port]) of the product in the traffic; default: the hosts that served pages")
     args = parser.parse_args()
     root = os.path.abspath(args.project)
     if not os.path.isdir(root):
@@ -2872,6 +2906,18 @@ def main():
             items.extend({**i, "source": "runtime", "test": False} for i in extra)
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             parser.error(f"invalid runtime inventory: {exc}")
+    for path in args.har:
+        if not os.path.exists(path):
+            parser.error(f"no such HAR file or folder: {path}")
+    # Entry points seen in captured traffic, next to the static scan (docs/api-from-traffic.md). Imported here:
+    # the tools that load this file for scan() alone (ct-applicable.py, ct-approve.py) do not need it.
+    import ct_traffic
+    observed = ct_traffic.observe(root, args.har, hosts=args.host)
+    traffic = None
+    if observed["files"] or observed["problems"]:
+        traffic = ct_traffic.summary(observed, items)
+        items.extend(ct_traffic.inventory_items(observed))
+        diagnostics.extend(observed["problems"])
     # A stable order: two scans of the same tree give byte-identical output.
     items.sort(key=lambda i: (i["kind"], i["what"], i["where"], i.get("source", ""), bool(i.get("test"))))
     line_of = lambda path: int(path.rpartition(":")[2]) if file_part(path) != path else 0
@@ -2881,7 +2927,7 @@ def main():
     items_sha256, items_count = items_digest(items, diagnostics)
     if args.json:
         text = json.dumps({"version": 2, **identity(root), "items_sha256": items_sha256, "items_count": items_count,
-                           "items": items, "diagnostics": diagnostics,
+                           "items": items, "diagnostics": diagnostics, **({"traffic": traffic} if traffic else {}),
                            "limits": "Heuristic inventory; reconcile skipped files, mounted/dynamic routes and runtime schemas before readiness."}, indent=2)
     else:
         out = [f"# Code inventory: {os.path.basename(root)}", "",
@@ -2904,6 +2950,8 @@ def main():
                 out.append(f"- `{i['what']}`  {i['where']}")
             if len(rows) > 400:
                 out.append(f"- ... {len(rows) - 400} more (use --json for all)")
+        if traffic:
+            out += traffic_markdown(traffic)
         out += ["", f"## Scan limits requiring review ({len(diagnostics)})"]
         out += [f"- {d['path']}: {d['reason']}" for d in diagnostics[:50]]
         if len(diagnostics) > 50:

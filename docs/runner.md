@@ -104,6 +104,11 @@ python3 .clickthrough/bin/ct-inventory.py --runtime routes.json --json --out .cl
 
 The runtime JSON is either OpenAPI `paths`, or `{ "items": [{ "kind": "route",
 "what": "GET /orders", "where": "runtime:1" }] }`. No URLs are fetched.
+The HAR files of the runs (under `.clickthrough/runs/`) and any given with
+`--har FILE` add the endpoints they show as observed entry points, with the
+differences from the scan both ways; traffic that shows an entry point the saved
+inventory does not list makes it out of date
+([API from traffic](api-from-traffic.md)).
 Review scan diagnostics, mounted routes, dynamic registrations and the product's
 menus/docs. Then record the review with `ct-approve.py inventory --by WHO --notes
 WHAT`: it writes `inventory_review` in flows.yaml with the reviewer, date, notes
