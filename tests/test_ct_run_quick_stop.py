@@ -9,12 +9,14 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import default_sigint, read_ints, scaled, wait_for  # noqa: E402
@@ -96,20 +98,34 @@ time.sleep(300)
 CHECK = [sys.executable, CT, 'check', '--mode', 'local', '--flow', 'F001']
 
 
-def running(pid):
+PROC = Path('/proc')
+
+
+def running(pid, proc=None):
     """Whether pid is a live process. A zombie (exited, waiting for its parent to collect it) is not: it holds no
-    port and runs nothing, and in a container the init process may be slow to collect it."""
+    port and runs nothing, and in a container the init process may be slow to collect it. Linux reads the state
+    from /proc; elsewhere (macOS) from `ps`, and without ps it fails rather than guess."""
+    proc = PROC if proc is None else proc
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    try:
-        stat = Path(f'/proc/{pid}/stat').read_text()
-    except OSError:
-        return True
-    return stat.rsplit(')', 1)[1].split()[0] not in ('Z', 'X')
+    if (proc / 'self/stat').exists():
+        try:
+            stat = (proc / str(pid) / 'stat').read_text()
+        except FileNotFoundError:
+            return False        # collected since the signal above
+        return stat.rsplit(')', 1)[1].split()[0] not in ('Z', 'X')
+    ps = shutil.which('ps')
+    if ps is None:
+        raise AssertionError(f'cannot tell whether process {pid} is running or a zombie: no {proc} and no ps on PATH')
+    listed = subprocess.run([ps, '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True, timeout=scaled(30))
+    state = listed.stdout.strip()
+    if listed.returncode not in (0, 1) or (listed.returncode == 0 and not state):
+        raise AssertionError(f'ps could not tell the state of process {pid}: exit {listed.returncode}, {listed.stderr!r}')
+    return bool(state) and not state.startswith(('Z', 'X'))
 
 
 def can_bind(port):
@@ -350,6 +366,29 @@ class StopWhatTheTestLeftTest(LifecycleCase):
         [attempt] = self.attempts()
         self.assertIn('left 1 process(es) it started running outside its process group; they were stopped',
                       (attempt / 'output.txt').read_text())
+
+
+class RunningTest(unittest.TestCase):
+    """running() without /proc, as on macOS: a live process runs, a zombie or a collected one does not, and with
+    no ps it fails instead of guessing."""
+
+    def test_without_proc_the_state_comes_from_ps(self):
+        with tempfile.TemporaryDirectory() as no_proc:
+            no_proc = Path(no_proc)
+            live = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+            self.addCleanup(lambda: (live.poll() is None and live.kill(), live.wait()))
+            self.assertTrue(running(live.pid, no_proc))
+            zombie = subprocess.Popen([sys.executable, '-c', 'pass'])
+            self.addCleanup(zombie.wait)
+            # Not collected (no wait): it stays a zombie until the cleanup above.
+            wait_for(lambda: not running(zombie.pid, no_proc), 'the exited child to read as not running', 30)
+            os.kill(zombie.pid, 0)      # still in the process table: only its state says it is not running
+            self.assertFalse(running(zombie.pid))       # /proc agrees
+            zombie.wait()
+            self.assertFalse(running(zombie.pid, no_proc))
+            with mock.patch.object(shutil, 'which', return_value=None), self.assertRaises(AssertionError) as caught:
+                running(live.pid, no_proc)
+            self.assertIn('no ps on PATH', str(caught.exception))
 
 
 class FixtureServerTest(unittest.TestCase):
