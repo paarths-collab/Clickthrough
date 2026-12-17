@@ -8,14 +8,18 @@
 RUN is a run id under .clickthrough/runs/. The draft is built from the failing receipt of that run
 (the latest one of --flow when several flows failed): a title, steps to reproduce from the flow in
 flows.yaml (the failing step marked: --step N, else the step the browser quick check recorded as
-failed), expected against observed for each failed assertion, a timeline excerpt (the flow's attempts
+failed when its browser steps are the ones listed; with flows.yaml do/see steps the failed browser
+action is named and no step is marked), expected against observed for each failed assertion, a timeline excerpt (the flow's attempts
 in the run, the quick check's step log and the last lines of the test transcript), the evidence that
 stays on this machine (project-relative paths and sha256; screenshots, recordings and traces are
 counted, never attached) and the environment.
 
 Every piece of text goes through the cleaner of `ct.py export --from-browser-run` (the project and
-home folders, other machine paths and file URLs replaced, credentials masked with ct_core.redact).
-A draft that still holds a secret signature, the project folder or the home folder is refused.
+home folders, other machine paths and file URLs replaced, credentials masked with ct_core.redact),
+plus masks for what raw transcripts hold (URL credentials, github_pat_ and Slack tokens, private key
+blocks, data: URLs, URL-encoded or JSON-escaped folders; long encoded runs in transcript lines).
+A draft that still holds a secret signature, the project folder or the home folder is refused, and
+--post refuses a draft holding the token it would post with.
 
 Posting needs --post and a repository (--repo, or the `origin` remote on GitHub). It uses ct-github.py's
 request path and token handling: the token comes from GH_TOKEN / GITHUB_TOKEN (GH_ENTERPRISE_TOKEN /
@@ -62,6 +66,42 @@ SECTIONS = ('Summary', 'Steps to reproduce', 'Expected and observed', 'Timeline 
             'Environment')
 FOOTER = ('Drafted by `clickthrough issue`. Screenshots, recordings and traces stay on the reporter\'s machine and are '
           'not attached; local paths and credentials were removed. Review before posting.')
+
+
+MAX_TRANSCRIPT_LINE = 300
+# Credential shapes a raw test transcript holds that ct_core.redact (built for structured data) does not mask.
+# Applied to every piece of text before and after the shareable cleaner, and checked again on the whole draft.
+PEM_BLOCK = re.compile(r'-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----.*?(?:-----END \1PRIVATE KEY-----|\Z)', re.S)
+EXTRA_SECRETS = (
+    (re.compile(r'-----(?:BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY-----'), '<redacted private key>'),
+    # user:password@ in any scheme://... URL (postgres, https, amqp, redis, ...)
+    (re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#@:]+:[^\s/?#@]*@'), r'\1<redacted>@'),
+    (re.compile(r'\bgithub_pat_\w{20,}'), '<redacted>'),
+    (re.compile(r'\bxox[abposr]-[\w-]{10,}'), '<redacted>'),
+    (re.compile(r'\b(?:glpat-[\w-]{20,}|AIza[\w-]{35}|(?:sk|rk|pk)_(?:live|test)_\w{16,}|npm_\w{36})'), '<redacted>'),
+    (re.compile(r'(?i)\bdata:[\w.+-]+/[\w.+-]+(?:;[\w.=-]+)*,[^\s"\'<>)\]]*'), '<data URL>'),
+)
+# A long run of base64 / hex in a transcript line (a key body, an encoded image, a token of unknown shape).
+ENCODED_RUN = re.compile(r'[A-Za-z0-9+/_-]{48,}={0,2}')
+
+
+def encoded(match):
+    """An encoded run has digits and few slashes; a long folder or route path is kept for the cleaner."""
+    run = match.group(0)
+    return '<encoded text>' if re.search(r'\d', run) and run.count('/') * 16 <= len(run) else run
+
+
+def mask_extra(text):
+    text = PEM_BLOCK.sub('<redacted private key>', text)
+    for pattern, replacement in EXTRA_SECRETS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def encoded_places(place):
+    """The forms a folder takes in URLs and JSON: /a/b as %2Fa%2Fb and \\/a\\/b."""
+    from urllib.parse import quote
+    return {quote(place, safe=''), quote(place, safe='/'), place.replace('/', '\\/')} - {place}
 
 
 class Refusal(Exception):
@@ -147,19 +187,48 @@ def browser_flow(attempt_folder, flow_id):
 
 
 def transcript_tail(path):
+    """The last lines of the transcript, with private key blocks (which span lines) masked whole first, long
+    encoded runs (key bodies, image bytes) replaced and every line cut to MAX_TRANSCRIPT_LINE characters."""
     try:
-        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        text = path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return []
-    kept = [line for line in lines if line.strip() and not line.startswith('Command: ')]
-    return kept[-MAX_TRANSCRIPT_LINES:]
+    lines = mask_extra(text).splitlines()
+    kept = [line for line in lines if line.strip() and not line.startswith('Command: ')][-MAX_TRANSCRIPT_LINES:]
+    kept = [ENCODED_RUN.sub(encoded, line) for line in kept]
+    return [line if len(line) <= MAX_TRANSCRIPT_LINE else line[:MAX_TRANSCRIPT_LINE] + ' ...' for line in kept]
+
+
+def browser_action(quick, number):
+    """What the quick check's browser action NUMBER does, with typed text masked, or None."""
+    steps = quick.get('steps') if isinstance(quick.get('steps'), list) else []
+    if not 1 <= number <= len(steps):
+        return None
+    from ct_quick import describe_step
+    item = dict(steps[number - 1]) if isinstance(steps[number - 1], dict) else {'action': str(steps[number - 1])}
+    if item.get('action') == 'fill':
+        item['value'] = '<entered text>'
+    try:
+        return describe_step(item)
+    except (KeyError, TypeError, ValueError):
+        return str(item.get('action'))
+
+
+def close_fences(body):
+    """A cut body whose ``` block was left open gets its closing fence back."""
+    fences = sum(1 for line in body.splitlines() if line.startswith('```'))
+    if fences % 2 == 0:
+        return body
+    head, sep, note = body.rpartition('\n\n')
+    return f'{head}\n```{sep}{note}' if sep else body + '\n```'
 
 
 def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns=()):
     """{'title', 'body', 'sections': [{'heading', 'text'}], 'flow', 'run', 'attempt'} for the failure."""
     root = Path(root).resolve()
     runs, folder = run_folder(root, run_id)
-    attempt, receipt, receipt_path = pick_failure(receipts(root, runs, folder), flow_id)
+    found = receipts(root, runs, folder)
+    attempt, receipt, receipt_path = pick_failure(found, flow_id)
     flow_id = str(receipt.get('flow_id'))
     try:
         registry = read_registry(root)
@@ -175,7 +244,17 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
     captures = sorted({a['path'] for a in artifacts if kind_of(a['path'])}
                       | {name for name in ((quick or {}).get('artifacts') or {}) if isinstance(name, str)},
                       key=len, reverse=True)
-    clean = CT.shareable_cleaner(root, captures, tuple(k.lower() for k in redact_keys), list(redact_patterns))
+    shareable = CT.shareable_cleaner(root, captures, tuple(k.lower() for k in redact_keys), list(redact_patterns))
+    folders = sorted({(form, label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
+                      for place in {str(base), os.path.realpath(base)} if len(place) > 1
+                      for form in encoded_places(place)}, key=lambda item: len(item[0]), reverse=True)
+
+    def clean(value, paths=True):
+        """The shareable cleaner, with transcript credential shapes and URL- or JSON-encoded folders masked too."""
+        text = mask_extra(str(value))
+        for form, label in folders:
+            text = re.sub(re.escape(form), label, text, flags=re.I)
+        return mask_extra(shareable(text, paths=paths))
 
     # Steps: the flow as registered (do / see); the quick check's configured steps when the flow lists none.
     configured = [s for s in flow.get('steps') or [] if isinstance(s, (dict, str))]
@@ -183,29 +262,30 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
     for item in configured[:MAX_STEPS]:
         if isinstance(item, dict):
             do, see = item.get('do'), item.get('see')
+            if do is None and 'value' in item:  # a browser-style step: typed text is not shown
+                item = {**item, 'value': '<entered text>'}
             described.append((clean(do if do is not None else json.dumps(item, sort_keys=True), paths=False),
                               clean(see, paths=False) if see else None))
         else:
             described.append((clean(item, paths=False), None))
-    quick_failed = None
+    # The quick check's step_log numbers its own browser actions (the steps of its config), not the do/see steps
+    # of flows.yaml, so its failed number marks a step only when those browser actions are the steps listed.
+    quick_failed, listed = None, 'flows.yaml' if described else None
     if quick:
         log = quick.get('step_log') if isinstance(quick.get('step_log'), list) else []
         quick_failed = next((e.get('step') for e in log if isinstance(e, dict) and e.get('status') == 'failed'
-                             and isinstance(e.get('step'), int)), None)
+                             and isinstance(e.get('step'), int) and not isinstance(e.get('step'), bool)), None)
         if not described and isinstance(quick.get('steps'), list):
-            from ct_quick import describe_step
-            for item in quick['steps'][:MAX_STEPS]:
-                item = dict(item) if isinstance(item, dict) else {'action': str(item)}
-                if item.get('action') == 'fill':
-                    item['value'] = '<entered text>'
-                described.append((clean(describe_step(item), paths=False), None))
+            for number in range(1, min(len(quick['steps']), MAX_STEPS) + 1):
+                described.append((clean(browser_action(quick, number), paths=False), None))
+            listed = 'quick check' if described else None
     if step is not None:
         if not described:
             raise Refusal(f'--step {step}: flow {flow_id} lists no steps in flows.yaml')
         if not 1 <= step <= len(described):
             raise Refusal(f'--step must be between 1 and {len(described)} for flow {flow_id}')
         failed_step, step_source = step, 'given with --step'
-    elif quick_failed is not None and 1 <= quick_failed <= len(described):
+    elif listed == 'quick check' and quick_failed is not None and 1 <= quick_failed <= len(described):
         failed_step, step_source = quick_failed, 'recorded as failed by the browser quick check'
     else:
         failed_step, step_source = None, None
@@ -224,8 +304,18 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
                f'{(", priority " + clean(flow["priority"])) if flow.get("priority") else ""}.']
     if failed_step:
         summary.append(f'Failing step: {failed_step} ({step_source}).')
+    elif quick_failed is not None and listed == 'flows.yaml':
+        action = browser_action(quick, quick_failed)
+        summary.append(f'The browser quick check failed at its browser action {quick_failed}'
+                       f'{(" (" + clean(action, paths=False) + ")") if action else ""}, which is not numbered as the '
+                       'flow\'s steps below; name the failing step with `--step N`.')
     else:
         summary.append('The failing step was not recorded; name it with `--step N`.')
+    later = [item for item in found if item[1].get('flow_id') == flow_id
+             and str(item[1].get('recorded_at') or '') > str(receipt.get('recorded_at') or '')]
+    if later and later[-1][1].get('status') == 'pass':
+        summary.append(f'Note: a later attempt of this flow in the same run passed '
+                       f'({clean(later[-1][1].get("recorded_at", "unknown time"))}); this draft reports the earlier failure.')
     if flow.get('finding'):
         summary.append(f'Finding on record: {clean(flow["finding"], paths=False)}')
     if flow.get('failure_class'):
@@ -266,12 +356,13 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
     if len(failed) > MAX_ASSERTIONS:
         pairs.append(f'- ({len(failed) - MAX_ASSERTIONS} more failed assertions in the receipt)')
     passed = len(receipt['assertions']) - len(failed)
-    pairs.append(f'\n{len(failed)} failed and {passed} passed assertion(s); the test command exited with '
-                 f'{clean(receipt.get("exit_code"))}.')
+    exited = (f'the test command exited with {clean(receipt["exit_code"])}' if receipt.get('exit_code') is not None
+              else 'the test command\'s exit code was not recorded')
+    pairs.append(f'\n{len(failed)} failed and {passed} passed assertion(s); {exited}.')
     sections.append(('Expected and observed', '\n'.join(pairs)))
 
     timeline = []
-    mine = [item for item in receipts(root, runs, folder) if item[1].get('flow_id') == flow_id][-MAX_ATTEMPTS:]
+    mine = [item for item in found if item[1].get('flow_id') == flow_id][-MAX_ATTEMPTS:]
     for name, other, _ in mine:
         marker = ' (this receipt)' if name == attempt else ''
         timeline.append(f'- {clean(other.get("recorded_at", "unknown time"))}: {clean(other.get("status"))}{marker}')
@@ -316,12 +407,12 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
 
     body = '\n\n'.join(f'## {heading}\n\n{text}' for heading, text in sections) + '\n\n---\n' + FOOTER + '\n'
     if len(body) > MAX_BODY:
-        body = CG.bounded(body, MAX_BODY, '(Draft truncated to fit GitHub\'s limit.)')
+        body = close_fences(CG.bounded(body, MAX_BODY, '(Draft truncated to fit GitHub\'s limit.)'))
     text = title + '\n' + body
-    if SECRET_TEXT.search(text):
+    if SECRET_TEXT.search(text) or PEM_BLOCK.search(text) or any(p.search(text) for p, _ in EXTRA_SECRETS):
         raise Refusal('a secret signature remains after redaction; nothing was drafted')
     for place in {str(root), str(Path.home()), os.path.realpath(Path.home())}:
-        if len(place) > 1 and place.lower() in text.lower():
+        if len(place) > 1 and any(form.lower() in text.lower() for form in {place, *encoded_places(place)}):
             raise Refusal('a local folder remains after redaction; nothing was drafted')
     return {'title': title, 'body': body, 'sections': [{'heading': h, 'text': t} for h, t in sections],
             'flow': flow_id, 'run': run_id, 'attempt': attempt, 'failed_step': failed_step}
@@ -383,6 +474,9 @@ def main(argv=None, _api_base=None):
                 base = _api_base or CG.api_base(args.host)
                 repo = CG.valid_repo(args.repo) if args.repo else CG.repo_from_remote(str(root), args.host)
                 token, source = CG.user_token(args.host)
+                if token in issue['title'] or token in issue['body']:
+                    raise Refusal('not posted: the draft holds the token used to post it; remove it from the run\'s '
+                                  'output and draft again')
                 code, answer = CG.send(CG.request('POST', '/repos/%s/issues' % repo,
                                                   {'title': issue['title'], 'body': issue['body']}), base, token)
             except CG.Refusal as exc:

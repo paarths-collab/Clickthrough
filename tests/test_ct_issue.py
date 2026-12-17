@@ -387,5 +387,230 @@ class McpDraftOnlyTest(unittest.TestCase):
         self.assertNotIn("'--out'", mcp)
 
 
+
+# ---- a recorded run built as files (no Node needed) -----------------------------------------
+
+# Credential shapes a raw test transcript holds (repair round 1); assembled here so no real-looking literal is
+# committed whole.
+PAT = 'github_' + 'pat_11ABCDEFG0' + 'x' * 70
+SLACK = 'xox' + 'b-1234567890-abcdefghijklmnop'
+DB_PASSWORD = 'SuperSecretPw9'
+PEM_BODY = ('MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7' + 'a' * 12, 'q3Zr9TtailLine0')
+PEM = '\n'.join(['-----BEGIN ' + 'PRIVATE KEY-----', *PEM_BODY, '-----END ' + 'PRIVATE KEY-----'])
+DATA_URL = 'data:image/png;base64,' + 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB' * 4
+FILL_VALUE = 'typed-secret-value-42'
+
+
+class RecordedRun:
+    """A project with one recorded run: flows.yaml, run.json and per-attempt receipts, browser summaries and
+    transcripts, laid out as ct.py run and the quick check write them."""
+
+    def __init__(self, test, flows):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.home = base / 'home-of-tester'
+        self.home.mkdir()
+        self.root = base / 'quick-project'
+        (self.root / '.clickthrough').mkdir(parents=True)
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(
+            {'version': 2, 'personas': [{'id': 'P1', 'name': 'Owner'}], 'flows': flows}, sort_keys=False))
+        self.run_id = 'run-1'
+        self.folder = self.root / '.clickthrough/runs' / self.run_id
+        (self.folder / 'evidence').mkdir(parents=True)
+        self.attempts = []
+        test.enterContext(mock.patch.dict(os.environ, {'HOME': str(self.home)}))
+
+    def attempt(self, flow_id, status, recorded_at, quick=None, transcript='', exit_code=1, assertions=None):
+        name = 'a%d' % (len(self.attempts) + 1)
+        folder = self.folder / 'evidence' / name
+        folder.mkdir()
+        if quick is not None:
+            (folder / 'browser').mkdir()
+            (folder / 'browser/summary.json').write_text(json.dumps({'flows': [dict(quick, id=flow_id)]}))
+        (folder / 'output.txt').write_text(transcript)
+        receipt = {'flow_id': flow_id, 'status': status, 'recorded_at': recorded_at,
+                   'environment': {'target': 'local', 'description': 'fixture'},
+                   'assertions': assertions if assertions is not None else
+                   [{'expected': 'signed in', 'observed': 'login form still shown', 'passed': status == 'pass'}],
+                   'artifacts': [{'path': '.clickthrough/runs/%s/evidence/%s/output.txt' % (self.run_id, name),
+                                  'sha256': '0' * 64}]}
+        if exit_code is not None:
+            receipt['exit_code'] = exit_code
+        (folder / 'result.json').write_text(json.dumps(receipt))
+        self.attempts.append(name)
+        (self.folder / 'run.json').write_text(json.dumps({'attempts': self.attempts}))
+        return folder
+
+    def draft(self, **kwargs):
+        return ISSUE.draft(self.root, self.run_id, **kwargs)
+
+
+QUICK_STEPS = [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#password', 'value': FILL_VALUE},
+               {'action': 'click', 'selector': '#login'}]
+QUICK_LOG = [{'step': 1, 'action': 'goto', 'status': 'done'},
+             {'step': 2, 'action': 'fill', 'status': 'done', 'description': 'Enter “%s” into #password' % FILL_VALUE},
+             {'step': 3, 'action': 'click', 'status': 'failed'}]
+DO_SEE = [{'do': 'Open the sign-in page', 'see': 'Sign-in form'}, {'do': 'Enter my password', 'see': 'Password masked'},
+          {'do': 'Save the profile', 'see': 'Saved'}]
+
+
+class QuickCheckStepTest(unittest.TestCase):
+    """The failing step from the browser quick check: its step_log numbers its own browser actions."""
+
+    def test_quick_check_failure_is_not_put_on_a_flows_yaml_step(self):
+        run = RecordedRun(self, [{'id': 'F1', 'title': 'Owner signs in', 'steps': DO_SEE, 'test_file': 'quick.json'}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z', quick={'steps': QUICK_STEPS, 'step_log': QUICK_LOG})
+        issue = run.draft()
+        self.assertIsNone(issue['failed_step'])
+        self.assertNotIn('fails here', issue['body'])
+        self.assertNotIn('at step', issue['title'])
+        self.assertIn('3. Save the profile (expect: Saved)\n', issue['body'])
+        self.assertIn('The browser quick check failed at its browser action 3 (Click #login), which is not numbered as '
+                      "the flow's steps below; name the failing step with `--step N`.", issue['body'])
+        self.assertNotIn(FILL_VALUE, issue['body'])
+        # --step still names a flows.yaml step.
+        self.assertEqual(run.draft(step=2)['failed_step'], 2)
+
+    def test_quick_check_steps_are_listed_and_marked_when_the_flow_has_none(self):
+        run = RecordedRun(self, [{'id': 'F1', 'title': 'Owner signs in', 'test_file': 'quick.json'}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z', quick={'steps': QUICK_STEPS, 'step_log': QUICK_LOG})
+        issue = run.draft()
+        self.assertEqual(issue['failed_step'], 3)
+        self.assertTrue(issue['title'].startswith('F1: Owner signs in fails at step 3: '), issue['title'])
+        self.assertIn('Failing step: 3 (recorded as failed by the browser quick check).', issue['body'])
+        self.assertIn('1. Open /login\n2. Enter “<entered text>” into #password\n3. Click #login **<- fails here**',
+                      issue['body'])
+        self.assertIn('Browser quick check step log:\n- step 1: done\n- step 2: done\n- step 3: failed', issue['body'])
+        self.assertNotIn(FILL_VALUE, issue['body'] + issue['title'])
+
+    def test_a_step_without_do_hides_its_typed_value(self):
+        run = RecordedRun(self, [{'id': 'F1', 'steps': [{'action': 'fill', 'selector': '#pin', 'value': FILL_VALUE}]}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z')
+        issue = run.draft(step=1)
+        self.assertNotIn(FILL_VALUE, issue['body'])
+        self.assertIn('<entered text>', issue['body'])
+
+    def test_missing_exit_code_is_said_so(self):
+        run = RecordedRun(self, [{'id': 'F1', 'steps': DO_SEE}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z', exit_code=None)
+        body = run.draft()['body']
+        self.assertNotIn('exited with None', body)
+        self.assertIn("the test command's exit code was not recorded.", body)
+
+    def test_a_later_pass_is_noted(self):
+        run = RecordedRun(self, [{'id': 'F1', 'steps': DO_SEE}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z')
+        run.attempt('F1', 'pass', '2026-01-01T11:00:00Z', exit_code=0)
+        issue = run.draft()
+        self.assertEqual(issue['attempt'], 'a1')
+        self.assertIn('Note: a later attempt of this flow in the same run passed (2026-01-01T11:00:00Z); this draft '
+                      'reports the earlier failure.', issue['body'])
+        only_fail = RecordedRun(self, [{'id': 'F1', 'steps': DO_SEE}])
+        only_fail.attempt('F1', 'fail', '2026-01-01T10:00:00Z')
+        self.assertNotIn('later attempt', only_fail.draft()['body'])
+
+    def test_a_truncated_draft_closes_its_transcript_block(self):
+        run = RecordedRun(self, [{'id': 'F1', 'steps': DO_SEE}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z',
+                    transcript='\n'.join('transcript line %02d %s' % (n, 'x' * 200) for n in range(12)) + '\n')
+        whole = run.draft()['body']
+        inside = whole.index('transcript line 06')
+        note = "(Draft truncated to fit GitHub's limit.)"
+        with mock.patch.object(ISSUE, 'MAX_BODY', inside + len(note) + 2 + 10):
+            body = run.draft()['body']
+        self.assertIn('transcript line 05', body)
+        self.assertNotIn('transcript line 07', body)
+        self.assertTrue(body.endswith(note), body[-200:])
+        self.assertEqual(sum(1 for line in body.splitlines() if line.startswith('```')) % 2, 0, body[-600:])
+        self.assertEqual(ISSUE.close_fences('a\n```\nb\n\nnote'), 'a\n```\nb\n```\n\nnote')
+        self.assertEqual(ISSUE.close_fences('a\n```\nb\n```\n\nnote'), 'a\n```\nb\n```\n\nnote')
+
+
+class TranscriptSecretsTest(unittest.TestCase):
+    """What a raw transcript holds that the structured-data cleaner did not mask never reaches the draft or the post."""
+
+    def setUp(self):
+        self.run = RecordedRun(self, [{'id': 'F1', 'title': 'Owner signs in', 'steps': DO_SEE}])
+        root = str(self.run.root)
+        from urllib.parse import quote
+        self.leaked = {'url credentials': DB_PASSWORD, 'fine-grained token': PAT, 'slack token': SLACK,
+                       'key body': PEM_BODY[0], 'key tail': PEM_BODY[1], 'key end': '-----END ' + 'PRIVATE KEY-----',
+                       'image bytes': 'iVBORw0KGgo', 'url-encoded project': quote(root, safe=''),
+                       'json-escaped project': root.replace('/', '\\/'), 'project name': self.run.root.name}
+        transcript = '\n'.join([
+            'connecting to postgres://admin:%s@db.internal:5432/app' % DB_PASSWORD,
+            'using token %s' % PAT,
+            'slack says hi with %s' % SLACK,
+            PEM,
+            'screenshot %s' % DATA_URL,
+            'redirect to http://127.0.0.1/cb?dir=%s' % quote(root, safe=''),
+            '{"cwd": "%s"}' % root.replace('/', '\\/'),
+            'AssertionError: Saved not shown'])
+        self.run.attempt('F1', 'fail', '2026-01-01T10:00:00Z', transcript=transcript + '\n')
+
+    def leaks(self, text):
+        return [name for name, value in self.leaked.items() if value in text]
+
+    def test_transcript_credentials_and_encoded_folders_are_masked(self):
+        issue = self.run.draft()
+        text = issue['title'] + issue['body']
+        self.assertEqual(self.leaks(text), [])
+        for kept in ('postgres://<redacted>@db.internal:5432/app', '<redacted private key>', '<data URL>',
+                     'AssertionError: Saved not shown', '"cwd": "<project>"'):
+            self.assertIn(kept, text)
+
+    def test_every_transcript_line_is_bounded(self):
+        run = RecordedRun(self, [{'id': 'F1', 'steps': DO_SEE}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z', transcript='long ' + 'word ' * 2000 + '\n')
+        body = run.draft()['body']
+        line = next(line for line in body.splitlines() if line.startswith('long '))
+        self.assertLessEqual(len(line), ISSUE.MAX_TRANSCRIPT_LINE + 4)
+
+    def post(self, token):
+        api = FakeAPI()
+        self.addCleanup(api.close)
+        environ = {k: v for k, v in os.environ.items() if k not in TOKEN_VARS}
+        environ['GH_TOKEN'] = token
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = ISSUE.main([self.run.run_id, '--project', str(self.run.root), '--post', '--repo', 'acme/app', '--json'],
+                              _api_base=api.base)
+        return code, out.getvalue(), err.getvalue(), api.requests
+
+    def test_post_sends_no_transcript_secret(self):
+        code, out, err, requests = self.post(PAT)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(self.leaks(json.dumps(requests[0]['body'])), [])
+        self.assertNotIn(PAT, json.dumps(requests[0]['body']) + out + err)
+
+    def test_post_refuses_a_draft_holding_its_own_token(self):
+        token = 'plain-tok3n-value'  # a token of no known shape, printed by the test
+        (self.run.folder / 'evidence/a1/output.txt').write_text('debug: GH_TOKEN is %s\n' % token)
+        self.assertIn(token, self.run.draft()['body'])  # nothing masks an unknown shape
+        code, out, err, requests = self.post(token)
+        self.assertEqual((code, requests), (1, []))
+        self.assertIn('not posted: the draft holds the token used to post it', err)
+        self.assertNotIn(token, err + out)
+
+
+class PackagedCommandTest(unittest.TestCase):
+    def test_clickthrough_issue_runs_the_draft(self):
+        run = RecordedRun(self, [{'id': 'F1', 'title': 'Owner signs in', 'steps': DO_SEE}])
+        run.attempt('F1', 'fail', '2026-01-01T10:00:00Z')
+        env = {k: v for k, v in os.environ.items() if k not in TOKEN_VARS}
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(ROOT / 'src'), env.get('PYTHONPATH'))))
+        out = subprocess.run([sys.executable, '-m', 'clickthrough', 'issue', run.run_id, '--step', '3', '--json'],
+                             cwd=run.root, env=env, text=True, capture_output=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('DRAFT: nothing was sent.', out.stderr)
+        data = json.loads(out.stdout)
+        self.assertEqual({k: data[k] for k in ('title', 'body', 'failed_step', 'posted')},
+                         {**{k: v for k, v in run.draft(step=3).items() if k in ('title', 'body', 'failed_step')},
+                          'posted': None})
+
+
 if __name__ == '__main__':
     unittest.main()

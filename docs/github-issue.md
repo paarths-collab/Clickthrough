@@ -24,16 +24,25 @@ these sections, in this order:
 
 | Section | From |
 | - | - |
-| Summary | The flow, run, target and priority. The failing step and where that came from. The `finding` and `failure_class` on record. A note when the flow in `flows.yaml` changed after the run. |
-| Steps to reproduce | The persona, `start` and `preconditions`, then the flow's `steps` from `flows.yaml` (`do`, with `see` as the expectation). The failing step is marked `<- fails here`. A quick-check flow with no `steps` uses its configured browser steps, with typed text shown as `<entered text>`. |
-| Expected and observed | What the failing step should show (its `see`), then each failed assertion's `expected` and `observed` (up to 10), and the counts and exit code. |
-| Timeline excerpt | When each attempt of this flow in the run was recorded, and its status. The quick check's step log, when there is one. The last 12 lines of the test transcript (`output.txt`). |
+| Summary | The flow, run, target and priority. The failing step and where that came from. The `finding` and `failure_class` on record. A note when the flow in `flows.yaml` changed after the run, and a note when a later attempt of the flow in the same run passed. |
+| Steps to reproduce | The persona, `start` and `preconditions`, then the flow's `steps` from `flows.yaml` (`do`, with `see` as the expectation). The failing step is marked `<- fails here`. A quick-check flow with no `steps` uses its configured browser steps. Typed text is shown as `<entered text>`, in those browser steps and in a `flows.yaml` step written without `do`. |
+| Expected and observed | What the failing step should show (its `see`), then each failed assertion's `expected` and `observed` (up to 10), and the counts and exit code (or that the exit code was not recorded). |
+| Timeline excerpt | When each attempt of this flow in the run was recorded, and its status. The quick check's step log, when there is one. The last 12 lines of the test transcript (`output.txt`), each cut to 300 characters. |
 | Evidence kept locally | The receipt and the text evidence as project-relative paths, with the first 16 characters of each sha256. Screenshots, recordings and traces are only counted. They are never named, linked or attached. |
 | Environment | Target, the run's environment description, deployed revision, commit, product fingerprint, when it was recorded, the OS name and the Python version. |
 
 The failing step is the one given with `--step N`. Without `--step`, it is the
-step the browser quick check recorded as failed. If neither is available, the
-draft says the step was not recorded and marks no step. It never guesses.
+step the browser quick check recorded as failed, but only when the listed steps
+are the quick check's own browser steps (the flow has no `steps` in
+`flows.yaml`). The quick check numbers its browser actions, not the `do`/`see`
+steps of `flows.yaml`, so when those are listed the draft marks no step. It
+names the browser action that failed instead (for example `browser action 3
+(Click #login)`) and asks for `--step N`. If neither is available, the draft
+says the step was not recorded and marks no step. It never guesses.
+
+When the flow failed and a later attempt in the same run passed, the draft
+still reports the latest failing receipt, and its summary says that a later
+attempt passed.
 
 ## Redaction
 
@@ -47,11 +56,29 @@ Every piece of text goes through the cleaner that
 - credentials (bearer tokens, `ghp_`/`sk-`/`AKIA` keys, `password=` and
   `token:` values, and so on) are masked by `ct_core.redact`.
 
+The draft adds masks for what a raw test transcript holds:
+
+- `user:password@` in a URL (`postgres://`, `https://` and other schemes);
+- `github_pat_` tokens, Slack `xoxb-`/`xoxp-` tokens, and GitLab, Google,
+  Stripe and npm keys of their usual shapes;
+- whole private key blocks, from `-----BEGIN ... PRIVATE KEY-----` to the
+  `END` line;
+- `data:` URLs (an image printed as text);
+- the project and home folders written URL-encoded (`%2F...`) or
+  JSON-escaped (`\/...`).
+
+In the transcript lines, a run of 48 or more base64 or hex characters with
+digits in it (a key body, encoded bytes, a token of unknown shape) becomes
+`<encoded text>`, and each line is cut to 300 characters. If a draft is cut to
+fit GitHub's limit inside the transcript block, the block is closed.
+
 `--redact-key` and `--redact-pattern` add keys and regular expressions to mask,
-as with `export`. If a secret signature, the project folder or the home folder
-is still in the result, nothing is drafted. The redaction is pattern-based, so
-read the draft before you post it. Selectors, page text and error messages are
-copied as recorded.
+as with `export`. If a secret signature (including the shapes above), the
+project folder or the home folder (also URL-encoded or JSON-escaped) is still
+in the result, nothing is drafted. The redaction is pattern-based, so read the
+draft before you post it. A secret written as prose (for example `log in as
+alice / hunter2` in a flow step) is not recognised. Selectors, page text and
+error messages are copied as recorded.
 
 ## Posting
 
@@ -65,7 +92,8 @@ The request path and token handling are those of
 [`ct-github.py`](github-checks.md). The token comes from `GH_TOKEN` or
 `GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` with
 `--host`), or else from `gh auth token`. It is never taken from an argument and
-never printed. Requests go over HTTPS to `api.github.com`, or to the GitHub
+never printed. If the token's value appears in the draft's title or body,
+the post is refused and nothing is sent. Requests go over HTTPS to `api.github.com`, or to the GitHub
 Enterprise Server named by `--host` or `GH_HOST`. Redirects are refused.
 Nothing else is uploaded: no video, screenshot, trace or receipt is attached.
 
@@ -92,6 +120,14 @@ and home folders. The tests check that:
 
 - the draft matches the layout above;
 - none of the secrets, folders or capture names reach the draft;
+- on recorded runs built as files: the quick check's failed browser action is
+  not marked on a `flows.yaml` step, its browser steps are listed and marked
+  when the flow has no `steps`, typed text is hidden, and a later pass, a
+  missing exit code and a cut transcript block are handled;
+- URL credentials, `github_pat_` and Slack tokens, private key blocks, `data:`
+  URLs and encoded project folders printed by a test reach neither the draft
+  nor the post, and a draft holding the posting token is not posted;
+- the packaged `clickthrough issue` command prints the same draft;
 - `--post` to a local stand-in for the GitHub API sends one request whose
   title and body equal the draft;
 - without `--post`, nothing is sent and no token is read;
