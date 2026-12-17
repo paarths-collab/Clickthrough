@@ -18,7 +18,8 @@ import stat
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-# A captured run keeps its HAR files under the run's folder (`ct.py check` and `ct.py run` both write there).
+# HAR files of runs live under the run folders (`ct.py check` and `ct.py run` create them and take a .har file
+# as a trace capture; neither records HAR itself).
 RUNS_DIR = ".clickthrough/runs"
 MAX_HAR_BYTES = 256 * 1024 * 1024
 WHERE = "observed traffic"
@@ -34,7 +35,7 @@ NUMBER = re.compile(r"^[-+]?\d+(?:[.,]\d+)?$")
 HEX_ID = re.compile(r"^(?=.*\d)[0-9a-f]{12,}$", re.I)            # ObjectId, hashes, hex keys
 OPAQUE_ID = re.compile(r"^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_~=-]{20,}$")  # ULID, nanoid, base64url
 PREFIXED_ID = re.compile(r"^[A-Za-z]{2,10}_(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{8,}$")  # cus_9s6XKzkN, usr_01H...
-DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+Z?)?$")
+DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$")
 EMAIL = re.compile(r"^[^@/\s]+@[^@/\s]+\.[^@/\s]+$")
 
 
@@ -57,7 +58,9 @@ def normalise_path(path):
             count += 1
             segments.append("{param}" if count == 1 else "{param%d}" % count)
         else:
-            segments.append(unquote(segment))
+            # Decoded for reading, except what would change the template's shape: an encoded '/' would split
+            # the segment and an encoded '{' or '}' would read as a path parameter (in the OpenAPI export too).
+            segments.append(unquote(segment).replace("/", "%2F").replace("{", "%7B").replace("}", "%7D"))
     return "/" + "/".join(segments)
 
 
@@ -124,16 +127,30 @@ def classify(entry):
     return ("route", method, host, template, status, names)
 
 
-def product_hosts(rows, wanted):
-    """The hosts that are the product's: those given, else the hosts that served a page and any other port of the
-    same machine (an API on localhost:8000 next to pages on localhost:3000), else every host seen."""
+def host_name(host):
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def is_loopback(host):
+    name = host_name(host).lower()
+    return (name == "localhost" or name.endswith(".localhost") or name.startswith("127.") or name == "0.0.0.0"
+            or re.fullmatch(r"::1(:\d+)?|\[::1\](:\d+)?", host) is not None)
+
+
+def product_hosts(rows, wanted, exclude=()):
+    """(rule, hosts): the hosts that are the product's and why. `given`: those given; `pages`: the hosts that served
+    a page and any other port of the same machine (an API on localhost:8000 next to pages on localhost:3000);
+    `loopback`: with no page, the hosts of this machine (localhost, 127.x); `all`: with neither, every host seen.
+    Hosts in `exclude` (those an earlier choice found not to be the product's) are never picked by the default."""
     if wanted:
-        return {h.lower() for h in wanted}
+        return "given", {h.lower() for h in wanted}
+    rows = [r for r in rows if r[2] not in exclude]
     pages = {r[2] for r in rows if r[0] == "page"}
     if not pages:
-        return {r[2] for r in rows}
-    names = {h.rsplit(":", 1)[0] if h.count(":") == 1 else h for h in pages}
-    return {r[2] for r in rows if r[2] in pages or (r[2].rsplit(":", 1)[0] if r[2].count(":") == 1 else r[2]) in names}
+        local = {r[2] for r in rows if is_loopback(r[2])}
+        return ("loopback", local) if local else ("all", {r[2] for r in rows})
+    names = {host_name(h) for h in pages}
+    return "pages", {r[2] for r in rows if r[2] in pages or host_name(r[2]) in names}
 
 
 def label(path, root):
@@ -171,9 +188,9 @@ def expand(paths):
     return out
 
 
-def observe(root, imported=(), runs=True, hosts=()):
+def observe(root, imported=(), runs=True, hosts=(), exclude=()):
     """What the traffic shows: {"endpoints": [...], "files": [...], "problems": [...], "skipped": {...},
-    "other_hosts": {...}}, in a stable order. `imported` are HAR files (or folders) given by the user; with `runs`
+    "other_hosts": {...}, "host_rule": ..., "product_hosts": [...]}, in a stable order. `imported` are HAR files (or folders) given by the user; with `runs`
     the HAR files of the project's runs are read too. A file that cannot be read is a problem, never skipped quietly."""
     sources = [(os.path.join(root, rel), rel, "run") for rel in (run_hars(root) if runs else [])]
     sources += [(p, label(p, root), "imported") for p in expand(imported)]
@@ -198,7 +215,7 @@ def observe(root, imported=(), runs=True, hosts=()):
                 rows.append(row + (origin,))
             else:
                 skipped[row[0]] = skipped.get(row[0], 0) + 1
-    mine = product_hosts(rows, hosts)
+    rule, mine = product_hosts(rows, hosts, exclude)
     merged, other = {}, {}
     for kind, method, host, template, status, names, origin in rows:
         if host not in mine:
@@ -218,7 +235,8 @@ def observe(root, imported=(), runs=True, hosts=()):
     endpoints = [{**e, "statuses": sorted(e["statuses"]), "hosts": sorted(e["hosts"]), "query": sorted(e["query"]),
                   "seen_in": sorted(e["seen_in"])} for _, e in sorted(merged.items())]
     return {"endpoints": endpoints, "files": files, "problems": problems,
-            "skipped": dict(sorted(skipped.items())), "other_hosts": dict(sorted(other.items()))}
+            "skipped": dict(sorted(skipped.items())), "other_hosts": dict(sorted(other.items())),
+            "host_rule": rule, "product_hosts": sorted(mine)}
 
 
 def endpoint_what(e):
@@ -334,13 +352,36 @@ def compare(items, observed):
 def summary(observed, items):
     """The `traffic` section of inventory.json: files read, what was left out, and the differences."""
     return {"files": observed["files"], "endpoints": len(observed["endpoints"]), "skipped": observed["skipped"],
-            "other_hosts": observed["other_hosts"], "differences": compare(items, observed)}
+            "other_hosts": observed["other_hosts"], "host_rule": observed["host_rule"],
+            "product_hosts": observed["product_hosts"], "differences": compare(items, observed)}
+
+
+def recorded_host_choice(doc):
+    """(hosts, exclude) for observe() that repeat the host choice the saved inventory was generated with: the
+    --host values it was given, else no host it put under other_hosts (so --host, an imported --har whose pages
+    picked the hosts, and API-only runs all give the same endpoints at generation and in the staleness check)."""
+    traffic = doc.get("traffic") if isinstance(doc, dict) and isinstance(doc.get("traffic"), dict) else {}
+    product = [str(h) for h in traffic.get("product_hosts") or [] if isinstance(h, str)]
+    if traffic.get("host_rule") == "given" and product:
+        return product, ()
+    other = traffic.get("other_hosts") if isinstance(traffic.get("other_hosts"), dict) else {}
+    return (), {str(h) for h in other} - set(product)
+
+
+def host_note(observed):
+    """A warning line when every host was counted as the product's (no page, no --host, nothing on this machine)."""
+    if observed.get("host_rule") == "all" and len(observed.get("product_hosts") or []) > 1:
+        return ("No page and no --host: every host is counted as the product's ("
+                + ", ".join(observed["product_hosts"]) + "); give --host for each host that is the product's "
+                "so third-party calls are not listed.")
+    return None
 
 
 def unrecorded(root, doc):
     """Observed entry points (and unreadable HAR files) in the project's runs now that the saved inventory does not
     list: ["GET /x", ".clickthrough/runs/.../step-1.har (cannot be read)", ...]. Empty when it is up to date."""
-    observed = observe(root)
+    hosts, exclude = recorded_host_choice(doc)
+    observed = observe(root, hosts=hosts, exclude=exclude)
     items = doc.get("items") if isinstance(doc, dict) else None
     known = {(i.get("kind"), i.get("what")) for i in items or [] if isinstance(i, dict) and i.get("source") == SOURCE}
     limits = {d.get("path") for d in doc.get("diagnostics") or [] if isinstance(d, dict)} if isinstance(doc, dict) else set()

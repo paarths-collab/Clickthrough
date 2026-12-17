@@ -4,9 +4,9 @@
 Usage:
     python3 ct-api.py [PROJECT] [--har FILE_OR_FOLDER ...] [--host HOST ...] [--json] [--out FILE] [--openapi FILE]
 
-Reads the HAR files of the project's runs (.clickthrough/runs/, written by `ct.py check` and `ct.py run`) and any
-HAR given with --har (exported from browser developer tools, a proxy or another recorder), and lists one endpoint
-per method and normalised path (/orders/42 and /orders/7 are GET /orders/{param}) with the statuses seen, the number
+Reads the HAR files under .clickthrough/runs/ (the run folders `ct.py check` and `ct.py run` create; a HAR saved
+there as a trace capture is read, neither tool records HAR itself) and any HAR given with --har (exported from
+browser developer tools, a proxy or another recorder), and lists one endpoint per method and normalised path (/orders/42 and /orders/7 are GET /orders/{param}) with the statuses seen, the number
 of requests and the query parameter names. Static files, CORS preflights and other hosts are left out and counted.
 --openapi writes the HTTP endpoints as an OpenAPI 3.1 document: what the runs exercised, not a contract.
 
@@ -39,6 +39,9 @@ def markdown(observed, name):
         out += ["", "Requests to other hosts, not listed: "
                 + ", ".join(f"{h} ({n})" for h, n in observed["other_hosts"].items())
                 + " (give --host for each host that is the product's)."]
+    note = ct_traffic.host_note(observed)
+    if note:
+        out += ["", note]
     if observed["problems"]:
         out += ["", "## HAR files that cannot be read", ""]
         out += [f"- {p['path']}: {p['reason']}" for p in observed["problems"]]
@@ -57,7 +60,7 @@ def main():
                         help="a HAR file, or a folder of them, besides those of the project's runs")
     parser.add_argument("--no-runs", action="store_true", help="read only the files given with --har")
     parser.add_argument("--host", action="append", default=[],
-                        help="a host (name[:port]) of the product; default: the hosts that served pages")
+                        help="a host (name[:port]) of the product; default: the hosts that served pages, else those of this machine")
     parser.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     parser.add_argument("--out", help="write the list to this file")
     parser.add_argument("--openapi", metavar="FILE", help="also write the HTTP endpoints as an OpenAPI 3.1 JSON document")

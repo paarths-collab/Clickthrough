@@ -2854,6 +2854,7 @@ TITLES = {
 
 def traffic_markdown(traffic):
     """The Markdown sections on captured traffic: what was read and the differences with the scan, both ways."""
+    import ct_traffic
     diff = traffic["differences"]
     left_out = ", ".join(f"{n} {why}" for why, n in traffic["skipped"].items()) or "nothing"
     out = ["", "## Observed at runtime", "",
@@ -2862,6 +2863,9 @@ def traffic_markdown(traffic):
     if traffic["other_hosts"]:
         out.append("Requests to other hosts, not listed: " + ", ".join(f"{h} ({n})" for h, n in traffic["other_hosts"].items())
                    + " (give --host for each host that is the product's).")
+    note = ct_traffic.host_note(traffic)
+    if note:
+        out.append(note)
     out += ["", f"## Seen at runtime, not found by the scanner ({len(diff['seen_not_scanned'])})", ""]
     out += [f"- `{e['what']}`  statuses {', '.join(map(str, e['statuses'])) or 'none'}; {e['count']} request(s)"
             for e in diff["seen_not_scanned"][:400]]
@@ -2885,7 +2889,8 @@ def main():
                         help="captured traffic (HAR file, or a folder of them) to add as observed entry points; "
                              "the HAR files of the project's runs (.clickthrough/runs/) are always read")
     parser.add_argument("--host", action="append", default=[],
-                        help="a host (name[:port]) of the product in the traffic; default: the hosts that served pages")
+                        help="a host (name[:port]) of the product in the traffic; default: the hosts that served pages, else those of "
+                             "this machine; recorded in the traffic section so the staleness check makes the same choice")
     args = parser.parse_args()
     root = os.path.abspath(args.project)
     if not os.path.isdir(root):

@@ -53,6 +53,16 @@ the recorded inventory review is stale, as with a new static route. `ct-api.py`
 (`clickthrough api`) lists the endpoints and `--openapi FILE` exports them as an
 OpenAPI 3.1 document. Nothing is fetched.
 
+Upgrading with HAR files already under `.clickthrough/runs/`: they are read
+from now on, with no option to skip them. The next `ct-check.py` reports the
+inventory as stale until it is regenerated; the regenerated inventory lists the
+observed endpoints, so the recorded inventory review is no longer current and
+each observed endpoint needs a surface `covers` pattern. An endpoint both
+scanned and observed is listed twice (`GET /api/orders/:id` from the code,
+`GET /api/orders/{param}` observed) and needs a pattern for each form. The host
+choice (`--host`, or the default) is recorded in the inventory's `traffic`
+section and reused by the staleness check.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted

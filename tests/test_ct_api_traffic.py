@@ -98,6 +98,20 @@ class NormaliseTest(unittest.TestCase):
         for path, template in cases.items():
             self.assertEqual(ct_traffic.normalise_path(path), template, path)
 
+    def test_encoded_slash_and_braces_do_not_change_the_template_shape(self):
+        cases = {
+            "/files/a%2Fb": "/files/a%2Fb",
+            "/files/%7Bid%7D": "/files/%7Bid%7D",
+            "/files/%7Bparam%7D/7": "/files/%7Bparam%7D/{param}",
+            "/docs/hello%20world": "/docs/hello world",
+            "/events/2026-01-31T10:00:00+02:00": "/events/{param}",
+            "/events/2026-01-31T10:00:00-0500": "/events/{param}",
+            "/events/2026-01-31T10:00:00.123Z": "/events/{param}",
+        }
+        for path, template in cases.items():
+            self.assertEqual(ct_traffic.normalise_path(path), template, path)
+        self.assertEqual(ct_traffic.path_params(ct_traffic.normalise_path("/files/%7Bx%7D/a%2Fb")), [])
+
 
 class ObserveTest(unittest.TestCase):
     def setUp(self):
@@ -271,6 +285,67 @@ class ObserveTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.review_status(), "current")
 
+    # Run traffic with no page: an API on this machine and a third-party analytics call.
+    API_ONLY = har(entry("GET", "http://localhost:8000/api/orders", kind="fetch"),
+                   entry("POST", "https://analytics.example.net/collect", kind="fetch"))
+    # The same on a staging host (not this machine), where the default rule counts every host.
+    STAGING = har(entry("GET", "https://shop.test:8000/api/orders", kind="fetch"),
+                  entry("POST", "https://analytics.example.net/collect", kind="fetch"))
+
+    def assert_review_can_be_recorded(self):
+        self.assertEqual(self.review_status(), "none")
+        result = self.approve("inventory", "--by", "reviewer", "--on", "2026-01-02", "--notes", "reconciled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.review_status(), "current")
+        self.assertEqual(ct_traffic.unrecorded(str(self.root), json.loads(
+            (self.root / ".clickthrough" / "inventory.json").read_text())), [])
+
+    def test_host_option_is_reused_by_the_staleness_check(self):
+        self.write_run_har(self.STAGING)
+        self.save_inventory("--host", "shop.test:8000")
+        data = json.loads((self.root / ".clickthrough" / "inventory.json").read_text())
+        self.assertEqual(data["traffic"]["host_rule"], "given")
+        self.assertEqual(data["traffic"]["product_hosts"], ["shop.test:8000"])
+        self.assertEqual(data["traffic"]["other_hosts"], {"analytics.example.net": 1})
+        self.assert_review_can_be_recorded()
+        # A new endpoint on the product's host still makes it out of date; more third-party calls do not.
+        self.write_run_har(har(entry("POST", "https://analytics.example.net/v2/collect", kind="fetch")), name="b-2/j/s.har")
+        self.assertEqual(self.review_status(), "current")
+        self.write_run_har(har(entry("DELETE", "https://shop.test:8000/api/orders/9", kind="fetch")), name="b-3/j/s.har")
+        self.assertEqual(self.review_status(), "inventory_out_of_date")
+
+    def test_imported_har_pages_choose_the_hosts_for_api_only_runs(self):
+        self.write_run_har(har(*self.STAGING["log"]["entries"], entry("GET", "https://cdn.example.org/x", kind="fetch")))
+        imported = self.outside / "browser.har"
+        imported.write_text(json.dumps(har(entry("GET", "https://shop.test:3000/", kind="document", mime="text/html"))))
+        self.save_inventory("--har", imported)
+        data = json.loads((self.root / ".clickthrough" / "inventory.json").read_text())
+        self.assertEqual(data["traffic"]["host_rule"], "pages")
+        self.assertEqual(data["traffic"]["other_hosts"], {"analytics.example.net": 1, "cdn.example.org": 1})
+        self.assertEqual(sorted(i["what"] for i in data["items"] if i.get("source") == "observed"),
+                         ["/", "GET /api/orders"])
+        self.assert_review_can_be_recorded()
+        # A host generation never saw follows the default rule: it is listed until a regeneration places it.
+        self.write_run_har(har(entry("GET", "https://new.example.com/thing", kind="fetch")), name="b-2/j/s.har")
+        self.assertEqual(self.review_status(), "inventory_out_of_date")
+
+    def test_api_only_runs_default_to_this_machine_and_warn_otherwise(self):
+        self.write_run_har(self.API_ONLY)
+        observed = ct_traffic.observe(str(self.root))
+        self.assertEqual(observed["host_rule"], "loopback")
+        self.assertEqual([(e["method"], e["path"]) for e in observed["endpoints"]], [("GET", "/api/orders")])
+        self.assertEqual(observed["other_hosts"], {"analytics.example.net": 1})
+        self.assertIsNone(ct_traffic.host_note(observed))
+        self.write_run_har(har(entry("GET", "https://api.shop.test/orders", kind="fetch"),
+                               entry("POST", "https://analytics.example.net/collect", kind="fetch")))
+        observed = ct_traffic.observe(str(self.root))
+        self.assertEqual(observed["host_rule"], "all")
+        self.assertIn("No page and no --host: every host is counted as the product's", ct_traffic.host_note(observed))
+        self.assertIn("No page and no --host", self.run_tool(INVENTORY).stdout)
+        self.assertIn("No page and no --host", self.run_tool(API).stdout)
+        self.save_inventory()
+        self.assert_review_can_be_recorded()
+
     def test_an_unreadable_new_har_makes_the_inventory_out_of_date(self):
         self.save_inventory()
         self.assertEqual(self.approve("inventory", "--by", "r", "--notes", "n").returncode, 0)
@@ -294,6 +369,28 @@ class ObserveTest(unittest.TestCase):
                       "it does not list (/); regenerate it", out)
         listed = [{"kind": "page", "what": "/", "where": "observed traffic", "source": "observed"}]
         _, out = case.run_check(test_ct_check.BASE, inventory=listed, mutate=capture)
+        self.assertNotIn("traffic captured since", out)
+
+    def test_the_gate_reuses_the_recorded_host_choice(self):
+        import test_ct_check
+
+        def capture(given):
+            def mutate(root):
+                path = root / ".clickthrough" / "runs" / "browser-9" / "j" / "step-1.har"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(self.STAGING))
+                doc = json.loads((root / ".clickthrough" / "inventory.json").read_text())
+                if given:
+                    doc["traffic"] = {"host_rule": "given", "product_hosts": ["shop.test:8000"],
+                                      "other_hosts": {"analytics.example.net": 1}}
+                (root / ".clickthrough" / "inventory.json").write_text(json.dumps(doc))
+            return mutate
+        listed = [{"kind": "route", "what": "GET /api/orders", "where": "observed traffic", "source": "observed"}]
+        case = test_ct_check.CheckTest()
+        _, out = case.run_check(test_ct_check.BASE, inventory=listed, mutate=capture(False))
+        self.assertIn("ERROR inventory is stale: traffic captured since it was generated shows 1 entry point(s) "
+                      "it does not list (POST /collect)", out)
+        _, out = case.run_check(test_ct_check.BASE, inventory=listed, mutate=capture(True))
         self.assertNotIn("traffic captured since", out)
 
     # ---- ct-api.py and the OpenAPI export --------------------------------------------------------------------

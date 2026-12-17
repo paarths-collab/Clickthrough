@@ -14,13 +14,16 @@ Nothing is fetched. HAR files are only read; no request is replayed.
 
 ## Where the traffic comes from
 
-- **Runs.** Every `.har` file under `.clickthrough/runs/` (the result folders
-  of `ct.py check` and `ct.py run`) is read, always. Links are not followed: a
-  linked folder is skipped and a linked file is reported as unreadable.
+- **Runs.** Every `.har` file under `.clickthrough/runs/` is read, always.
+  `ct.py check` and `ct.py run` create the run folders there and take a `.har`
+  file as a trace capture; neither records HAR itself, so the HAR comes from the
+  browser tool or proxy the run used. Links are not followed: a linked folder is
+  skipped and a linked file is reported as unreadable.
 - **Imported files.** `--har FILE` (repeatable; a folder stands for the `.har`
   files in it and below) adds a HAR exported from browser developer tools, a
-  proxy or another recorder. Only its file name is written to the output, never
-  its folder.
+  proxy or another recorder. A file inside the project is named by its
+  project-relative path; a file outside it by its file name only, never its
+  folder.
 
 ## What an endpoint is
 
@@ -33,10 +36,13 @@ One endpoint per method and normalised path:
   12 or more hexadecimal characters with a digit (Mongo ObjectId, hashes), an
   opaque id of 20 or more letters, digits, `_`, `-`, `~` or `=` with both a
   letter and a digit (ULID, nanoid, base64url), a prefixed id such as
-  `cus_9s6XKzkNRiz8i3`, an ISO date, or an e-mail address. So `/orders/42` and
+  `cus_9s6XKzkNRiz8i3`, an ISO date or timestamp (`2026-01-31`,
+  `2026-01-31T10:00:00+02:00`), or an e-mail address. So `/orders/42` and
   `/orders/7` are one endpoint, `GET /orders/{param}`; `/api/v2/health` and
   `/blog/hello-world` stay as they are. A short id made of letters only (`/u/ann`)
-  is not recognised: it stays literal.
+  is not recognised: it stays literal. Other segments are percent-decoded for
+  reading, except an encoded `/`, `{` or `}` (`%2F`, `%7B`, `%7D`), which stays
+  encoded so it cannot split the segment or read as a path parameter.
 - A document request (`_resourceType` `document`, or, in a HAR without resource
   types, a GET answered with `text/html`) is a **page**; anything else is a
   **route** (`METHOD /path`; a WebSocket is `WS /path`).
@@ -52,10 +58,12 @@ read.
 
 **Whose hosts.** By default the product is the hosts that served a page, and
 any other port of the same machine (an API on `localhost:8000` next to pages
-on `localhost:3000`); with no page at all, every host. Requests to other hosts
-(analytics, CDNs, third-party APIs) are not endpoints; they are counted per
-host under `other_hosts`. Give `--host NAME[:PORT]` (repeatable) to say which
-hosts are the product's.
+on `localhost:3000`); with no page at all (API-only runs), the hosts of this
+machine (`localhost`, `*.localhost`, `127.x`, `0.0.0.0`, `::1`); with neither,
+every host, and the output warns that third-party calls may be listed.
+Requests to other hosts (analytics, CDNs, third-party APIs) are not endpoints;
+they are counted per host under `other_hosts`. Give `--host NAME[:PORT]`
+(repeatable) to say which hosts are the product's.
 
 ## In the inventory
 
@@ -69,7 +77,8 @@ python3 .clickthrough/bin/ct-inventory.py --har exported.har --json --out .click
 
 When there is any traffic, `--json` also has a `traffic` section: the files read
 (name, `run` or `imported`, entry count, SHA-256), the number of endpoints,
-`skipped`, `other_hosts`, and `differences`:
+`skipped`, `other_hosts`, the host choice (`host_rule`: `given`, `pages`,
+`loopback` or `all`, and `product_hosts`), and `differences`:
 
 - `seen_not_scanned`: endpoints seen at runtime that no scanned page or route
   matches, such as a route registered at run time or a framework the scanner
@@ -122,7 +131,13 @@ More runs of endpoints the inventory already lists change nothing. Traffic that
 goes away (a run folder pruned) does not make the inventory out of date; the
 next regeneration drops those observed items and the review asks to be redone.
 Imported files are not read again by these checks: they count when the
-inventory is generated with `--har`.
+inventory is generated with `--har`. The checks make the host choice the
+inventory was generated with, as recorded in its `traffic` section: the
+`--host` values when it was given, otherwise the default rule above applied to
+the runs' traffic, minus every host generation put under `other_hosts` (so
+hosts picked from the pages of an imported HAR stay the product's, and the
+analytics host it left out stays out). A host never seen before follows the
+default rule.
 
 ## The API list and OpenAPI export
 
