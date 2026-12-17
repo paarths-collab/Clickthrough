@@ -17,12 +17,14 @@ A check loads the given pages of that origin in Chromium and reports page loads,
 failed requests, basic accessibility (axe-core) and broken links (same origin only, HEAD then GET). It
 respects robots.txt, spaces its own requests at least --interval seconds apart, and is read-only in the
 browser: every request that is not GET or HEAD, every form submission, every navigation the page starts on
-its own and every WebSocket is blocked, and each blocked attempt is recorded. Results are labelled
-"live check" and are never journey evidence: they cannot make READY.
+its own, every WebSocket and every SharedWorker is blocked, and each blocked attempt is recorded. Results
+are labelled "live check" and are never journey evidence: they cannot make READY.
 
 Exit codes (check):
     0  no problems found on the pages and links checked
-    1  problems found (a page or link failed, console or page errors, failed requests, accessibility)
+    1  problems found (a page or link failed, console or page errors, failed requests, accessibility), or
+       nothing was checked: robots.txt could not be read (no answer or a 5xx: the site may be down), or no page
+       was loaded
     2  refused (no valid consent for this origin), invalid input, or the browser could not start
 Other commands exit 0 on success and 2 on a refusal or invalid input.
 
@@ -36,6 +38,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import socket
 import struct
 import sys
@@ -86,7 +89,18 @@ FORM_GUARD = r'''(() => {
   const proto = HTMLFormElement.prototype;
   Object.defineProperty(proto, 'submit', {configurable: false, writable: false,
     value: function () { report(describe(this, 'form.submit()')); }});
+  // Chromium does not pass a SharedWorker's requests through request routing, so it could send writes past it.
+  // The browser is started with SharedWorker turned off (SHARED_WORKER_OFF); this records the attempt.
+  const blockedWorker = function SharedWorker(url) {
+    report({kind: 'shared worker', via: 'new SharedWorker()', method: 'GET',
+            url: String(new URL(String(url), location.href))});
+    throw new DOMException('SharedWorker is blocked by the read-only live check', 'SecurityError');
+  };
+  Object.defineProperty(window, 'SharedWorker', {configurable: false, writable: false, value: blockedWorker});
 })();'''
+# Chromium does not route a SharedWorker's requests through Playwright's request routing; with the feature off the
+# constructor does not exist in any frame, including about:blank frames the init script may not reach in time.
+SHARED_WORKER_OFF = '--disable-blink-features=SharedWorker'
 
 
 class Refused(Exception):
@@ -242,6 +256,8 @@ def consent_problem(record, origin, now):
         return f'it was created in the future ({record["created"]})'
     if expires <= now:
         return f'it expired at {record["expires"]}'
+    if expires - created > timedelta(days=MAX_CONSENT_DAYS, minutes=1):
+        return f'it lasts more than {MAX_CONSENT_DAYS} days (created {record["created"]}, expires {record["expires"]})'
     return None
 
 
@@ -303,8 +319,9 @@ def http_request(url, method, limiter, timeout=15):
 
 
 class Robots:
-    """robots.txt of the origin, read as RFC 9309 says: 4xx allows everything, except 401 and 403, which, like a
-    5xx or an unreachable file, disallow everything."""
+    """robots.txt of the origin, based on RFC 9309 and stricter in some cases: 4xx allows everything, except 401
+    and 403, which, like a redirect, a 5xx or an unreachable file, disallow everything (the RFC allows everything
+    on any 4xx and follows redirects). At most 64 KiB is read (the RFC asks for at least 500 KiB)."""
 
     def __init__(self, origin, limiter):
         self.url = origin + '/robots.txt'
@@ -331,6 +348,12 @@ class Robots:
 
     def allows(self, url):
         return self.parser.can_fetch(ROBOTS_AGENT, url)
+
+    def unreadable(self):
+        """Why robots.txt could not be read (the site may be down), or None: no answer or a server error."""
+        if self.status is None or self.status >= 500:
+            return self.rule
+        return None
 
     def summary(self):
         return {'url': self.url, 'status': self.status, 'rule': self.rule, 'user_agent': ROBOTS_AGENT,
@@ -427,7 +450,7 @@ class Browser:
         self.over_cap = 0
         self.allow_navigation = False
         self.current = None
-        self.browser = playwright.chromium.launch()
+        self.browser = playwright.chromium.launch(args=[SHARED_WORKER_OFF])
         probe = self.browser.new_page()
         agent = probe.evaluate('navigator.userAgent')
         probe.close()
@@ -576,6 +599,15 @@ def run_check(root, args):
     except UnsafeWrite as exc:
         raise Refused(str(exc)) from None
     folder = root / relative
+    try:
+        return checked(root, args, origin, consent, pages, selectors, sync_playwright, relative, folder)
+    except Refused:
+        # Nothing was checked: leave no report folder behind (it holds only the placeholder and our own files).
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def checked(root, args, origin, consent, pages, selectors, sync_playwright, relative, folder):
     limiter = RateLimit(args.interval)
     report = {'label': LABEL, 'counts_as_journey_evidence': False, 'note': NOT_EVIDENCE, 'origin': origin,
               'consent': {k: consent[k] for k in ('by', 'scope', 'created', 'expires', 'hash')},
@@ -643,6 +675,11 @@ def run_check(root, args):
                             'paced_requests_by_the_check': limiter.count},
                   finished_at=iso(now_utc()))
     problems = []
+    unreadable = robots.unreadable()
+    if unreadable:
+        problems.append(f'robots.txt could not be read, so the site may be down: {unreadable}')
+    if not any(page['result'] == 'loaded' for page in results):
+        problems.append('no page was loaded: nothing on the site was checked')
     for page in results:
         if page['result'] == 'failed to load':
             problems.append(f'{page["url"]}: failed to load' + (f' ({page.get("status") or page.get("error")})'))

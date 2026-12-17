@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import yaml
@@ -40,6 +42,10 @@ PAGE = b'''<!doctype html><html lang="en"><head><title>Home</title></head><body>
 <a href="/redirect">redirect</a> <a href="/no-head">no head</a> <a href="https://other.invalid/x">other</a>
 <a href="/ok#part">same page, other fragment</a>
 <form><label>Email <input type="email" autocomplete="email" value="person@example.com"></label></form>
+<p><input id="pw" type="password" aria-label="Password" value="hunter22"
+  style="display:block;width:300px;height:80px;background:#00ff00;border:0"></p>
+<div id="mine" class="mine" style="width:300px;height:80px;background:#00ff00">account 1234</div>
+<div id="shown" style="width:300px;height:80px;background:#0000ff">not sensitive</div>
 </main></body></html>'''
 
 WRITES_PAGE = b'''<!doctype html><html lang="en"><head><title>Writes</title></head><body><main><h1>Writes</h1>
@@ -59,12 +65,23 @@ window.open('/popup');
 console.error('page says something broke');
 </script></main></body></html>'''
 
+SHARED_WORKER_PAGE = b'''<!doctype html><html lang="en"><head><title>Shared</title></head><body><main><h1>Shared</h1>
+<script>
+try { new SharedWorker('/sw.js'); } catch (e) {}
+const frame = document.createElement('iframe');
+document.body.appendChild(frame);
+try { new frame.contentWindow.SharedWorker('/sw.js?frame'); } catch (e) {}
+</script></main></body></html>'''
+SHARED_WORKER_JS = (b"fetch('/shared-post', {method: 'POST', body: 'x'}).catch(() => {});\n"
+                    b"fetch('/shared-del', {method: 'DELETE'}).catch(() => {});\n")
+
 
 class Site:
     """A local site that records every request it receives."""
 
     def __init__(self, robots=b'User-agent: *\nDisallow: /private\n', robots_status=200):
         self.robots, self.robots_status = robots, robots_status
+        self.down = False       # True: every request answers 500
         self.requests = []
         site = self
 
@@ -88,6 +105,8 @@ class Site:
                 if length:
                     self.rfile.read(length)
                 path = self.path.split('?')[0]
+                if site.down:
+                    return self.answer(500, b'down')
                 if self.command not in ('GET', 'HEAD'):
                     return self.answer(200, b'written')
                 if path == '/robots.txt':
@@ -96,6 +115,10 @@ class Site:
                     return self.answer(200, PAGE)
                 if path == '/writes':
                     return self.answer(200, WRITES_PAGE)
+                if path == '/shared':
+                    return self.answer(200, SHARED_WORKER_PAGE)
+                if path == '/sw.js':
+                    return self.answer(200, SHARED_WORKER_JS, 'text/javascript')
                 if path in ('/ok', '/elsewhere', '/form-get', '/private/secret') or path.startswith('/link'):
                     return self.answer(200, b'<!doctype html><html lang="en"><title>t</title><main>ok</main></html>')
                 if path == '/redirect':
@@ -125,6 +148,43 @@ def env():
 def run_live(root, *args, python=sys.executable):
     return subprocess.run([python, str(SCRIPT), '--project', str(root), *args], capture_output=True, text=True,
                           env=env(), timeout=240)
+
+
+def png_pixels(data):
+    """The (r, g, b) pixels of an 8-bit RGB or RGBA, non-interlaced PNG (as Chromium writes screenshots)."""
+    assert data.startswith(b'\x89PNG\r\n\x1a\n')
+    pos, idat = 8, b''
+    while pos < len(data):
+        size = int.from_bytes(data[pos:pos + 4], 'big')
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + size]
+        if kind == b'IHDR':
+            width, height = int.from_bytes(body[:4], 'big'), int.from_bytes(body[4:8], 'big')
+            depth, color, interlace = body[8], body[9], body[12]
+            assert depth == 8 and color in (2, 6) and interlace == 0, (depth, color, interlace)
+            step = 3 if color == 2 else 4
+        elif kind == b'IDAT':
+            idat += body
+        pos += 12 + size
+    raw, stride, previous, pixels = zlib.decompress(idat), width * step, bytearray(width * step), []
+    for row in range(height):
+        start = row * (stride + 1)
+        kind, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride):
+            left = line[i - step] if i >= step else 0
+            up, corner = previous[i], previous[i - step] if i >= step else 0
+            if kind == 1:
+                line[i] = (line[i] + left) & 255
+            elif kind == 2:
+                line[i] = (line[i] + up) & 255
+            elif kind == 3:
+                line[i] = (line[i] + (left + up) // 2) & 255
+            elif kind == 4:
+                guess = left + up - corner
+                best = min((abs(guess - left), 0, left), (abs(guess - up), 1, up), (abs(guess - corner), 2, corner))[2]
+                line[i] = (line[i] + best) & 255
+        pixels += [tuple(line[i:i + 3]) for i in range(0, stride, step)]
+        previous = line
+    return pixels
 
 
 def tomorrow():
@@ -237,6 +297,18 @@ class ConsentTest(Project):
         self.assertIn('edited after it was written', out.stderr)
         self.assertEqual(self.site.requests, [])
 
+    def test_a_hand_made_record_longer_than_the_cap_is_refused(self):
+        # The hash has no key: a record written by hand hashes correctly. Its length is checked when it is read.
+        self.write_record(expires='2036-01-01T00:00:00Z')
+        out = run_live(self.root, 'check', '--origin', self.site.origin)
+        self.assertEqual(out.returncode, 2, out.stdout)
+        self.assertIn('lasts more than 366 days', out.stderr)
+        self.assertEqual(self.site.requests, [])
+        now = datetime.now(timezone.utc)
+        within = live.make_record(self.site.origin, 'Site Owner', 'read-only',
+                                  live.parse_expires((now + timedelta(days=365)).strftime('%Y-%m-%d'), now), now)
+        self.assertIsNone(live.consent_problem(within, self.site.origin, now))
+
     def test_revoke_removes_consent(self):
         self.consent()
         self.assertEqual(run_live(self.root, 'revoke', '--origin', self.site.origin).returncode, 0)
@@ -328,6 +400,59 @@ class RobotsAndRateTest(Project):
         self.assertEqual(out.returncode, 2)
         self.assertIn('at least 0.25 seconds', out.stderr)
         self.assertEqual(self.site.requests, [])
+
+
+class NothingCheckedTest(Project):
+    """A site that is down, or a run that loads no page, is never reported as 'no problems found'. The browser is a
+    stand-in here: no page is loaded in these runs, so only the check's own robots.txt request reaches the site."""
+
+    def run_check(self, origin):
+        self.consent(origin)
+        sync_api = mock.MagicMock()
+        sync_api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value.new_page \
+            .return_value.evaluate.return_value = 'Agent'
+        out = []
+        with mock.patch.dict(sys.modules, {'playwright': mock.MagicMock(), 'playwright.sync_api': sync_api}), \
+                mock.patch('builtins.print', lambda *a, **k: out.append(' '.join(map(str, a)))):
+            code = live.main(['--project', str(self.root), 'check', '--origin', origin, '--interval', '0.25', '--json'])
+        return code, json.loads('\n'.join(out))
+
+    def test_an_unreachable_origin_is_not_a_pass(self):
+        self.site.close()
+        code, report = self.run_check(self.site.origin)
+        self.assertEqual(code, 1)
+        self.assertEqual(report['outcome'], 'problems found')
+        self.assertTrue(any(p.startswith('robots.txt could not be read') for p in report['problems']), report['problems'])
+        self.assertIn('no page was loaded: nothing on the site was checked', report['problems'])
+
+    def test_a_site_answering_500_is_not_a_pass(self):
+        for down in (False, True):          # robots.txt answers 500; then every request does
+            with self.subTest(down=down):
+                self.site.robots_status, self.site.down = 500, down
+                code, report = self.run_check(self.site.origin)
+                self.assertEqual(code, 1)
+                self.assertTrue(any('robots.txt could not be read' in p and 'HTTP 500' in p for p in report['problems']),
+                                report['problems'])
+                self.assertIn('no page was loaded: nothing on the site was checked', report['problems'])
+                self.assertEqual(report['pages'][0]['result'], 'not loaded: robots.txt disallows it')
+
+    def test_a_run_that_loads_no_page_is_not_a_pass(self):
+        self.site.robots = b'User-agent: *\nDisallow: /\n'
+        code, report = self.run_check(self.site.origin)
+        self.assertEqual(code, 1)
+        self.assertEqual(report['problems'], ['no page was loaded: nothing on the site was checked'])
+        self.assertEqual(self.site.paths(), ['/robots.txt'])
+
+    def test_no_report_folder_is_left_when_the_browser_cannot_start(self):
+        self.consent()
+        sync_api = mock.MagicMock()
+        sync_api.sync_playwright.return_value.__enter__.return_value.chromium.launch.side_effect = RuntimeError('no')
+        with mock.patch.dict(sys.modules, {'playwright': mock.MagicMock(), 'playwright.sync_api': sync_api}), \
+                mock.patch('sys.stderr'):
+            code = live.main(['--project', str(self.root), 'check', '--origin', self.site.origin, '--interval', '0.25'])
+        self.assertEqual(code, 2)
+        checks = self.root / '.clickthrough/live/checks'
+        self.assertEqual(list(checks.iterdir()) if checks.exists() else [], [])
 
 
 class NeverEvidenceTest(unittest.TestCase):
@@ -494,9 +619,22 @@ class BrowserCheckTest(Project):
         self.assertTrue(any('page says something broke' in e['message'] for e in report['events'] if e['kind'] == 'console'))
         self.assertEqual(code, 1)
 
+    def test_a_shared_worker_cannot_send_writes(self):
+        # Chromium does not pass a SharedWorker's requests through request routing: it is turned off and recorded.
+        self.consent()
+        code, report = self.check('--path', '/shared')
+        self.assertEqual([(m, p) for m, p, _, _ in self.site.requests if m not in ('GET', 'HEAD')], [])
+        self.assertNotIn('/sw.js', self.site.paths())
+        shared = [b for b in report['blocked'] if b['kind'] == 'shared worker']
+        urls = [b['url'].replace(self.site.origin, '') for b in shared]
+        self.assertIn('/sw.js', urls, report['blocked'])
+        self.assertTrue(all(u.startswith('/sw.js') for u in urls), urls)   # the iframe's attempt, when it is seen
+        self.assertEqual(report['pages'][0]['result'], 'loaded')
+
     def test_pages_links_robots_and_labels(self):
         self.consent()
-        code, report = self.check('--path', '/', '--path', '/private/secret', '--screenshots')
+        code, report = self.check('--path', '/', '--path', '/private/secret', '--screenshots',
+                                  '--sensitive-selector', '#mine')
         self.assertEqual((report['label'], report['counts_as_journey_evidence']), ('live check', False))
         home, private = report['pages']
         self.assertEqual((home['result'], home['status']), ('loaded', 200))
@@ -515,6 +653,14 @@ class BrowserCheckTest(Project):
         folder = self.root / report['folder']
         shot = (folder / 'page-1.png').read_bytes()
         self.assertTrue(ct_core.png_live_mark(shot))
+        # Masked: the password field and the --sensitive-selector element (both green on the page) are painted
+        # over in the mask colour; the element that is not sensitive (blue) is shown.
+        colours = {}
+        for pixel in png_pixels(shot):
+            colours[pixel] = colours.get(pixel, 0) + 1
+        self.assertEqual(colours.get((0, 255, 0), 0), 0)
+        self.assertGreaterEqual(colours.get((255, 0, 255), 0), 2 * 300 * 80)
+        self.assertGreaterEqual(colours.get((0, 0, 255), 0), 300 * 80 // 2)
         self.assertEqual(json.loads((folder / 'report.json').read_text())['label'], 'live check')
         self.assertIn('checks/', (self.root / '.clickthrough/live/.gitignore').read_text())
         # Paced: requests the check itself makes (robots, pages, links) are at least the interval apart.

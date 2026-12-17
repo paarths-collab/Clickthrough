@@ -48,8 +48,10 @@ Chromium and reports page loads, console and page errors, failed requests,
 axe-core accessibility and same-origin broken links (HEAD, then GET), respecting
 robots.txt and spacing its own requests (`--interval`, a longer Crawl-delay
 wins). Read-only is enforced in the browser: every request that is not GET or
-HEAD, every form submission, navigations the page starts and WebSockets are
-blocked and recorded. Optional screenshots mask the same sensitive elements as
+HEAD, every form submission, navigations the page starts, WebSockets and
+SharedWorkers (whose requests Chromium does not route) are blocked and recorded.
+A site that is down (robots.txt unreadable) or a run that loads no page exits 1,
+never "no problems found". Optional screenshots mask the same sensitive elements as
 the browser run. Results are labelled "live check" and never count toward READY:
 the gate now refuses a receipt or artifact under `.clickthrough/live/`, `ct.py
 run` and `ct.py record` refuse files there, and a live check screenshot copied

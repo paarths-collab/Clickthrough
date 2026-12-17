@@ -40,6 +40,12 @@ a year ahead. Recording consent again for the same origin replaces its record.
 `clickthrough live consents` lists the records and whether each allows a check
 now; `clickthrough live revoke --origin https://example.com` removes one.
 
+The hash detects accidental edits; it is not a seal. It is a plain SHA-256 of
+the fields with no key, so anyone who can write the file, an AI agent
+included, can recompute it or simply run `clickthrough live consent`. What
+stands behind a record is the person named in `by`, not the hash. The
+366-day limit is checked again whenever a record is read.
+
 The file is meant to be kept: commit it if your team reviews such records. It
 holds the name given with `--by`.
 
@@ -58,6 +64,7 @@ and refuses (exit 2, nothing requested) when:
 - the record has expired, or was created in the future;
 - the record was edited after it was written (its hash no longer matches, for
   example an `expires` moved by hand): record consent again instead;
+- the record lasts more than 366 days from `created` to `expires`;
 - the file or a folder on its way is a symbolic link, or the file is not a
   consent file.
 
@@ -96,7 +103,9 @@ site's pages can show its data.
 Exit codes: 0 when no problem was found on the pages and links checked, 1 when
 problems were found (a page failed to load or answered 400 or more, a broken
 link, console or page errors, failed requests or HTTP errors, accessibility
-violations), 2 when the check was refused or could not run (no valid consent,
+violations) or nothing was checked: robots.txt could not be read (no answer,
+or a server error: the site may be down), or no page was loaded (each one was
+refused by robots.txt or failed), 2 when the check was refused or could not run (no valid consent,
 invalid options, Playwright or Chromium missing). `consent`, `revoke` and
 `consents` exit 0, or 2 when they refuse. "No problems found" is about what
 was checked; it is not a verdict on the site.
@@ -114,6 +123,7 @@ never a request body):
 | a form submission, by a submit event (a click, Enter, `requestSubmit()`) or by `form.submit()` | stopped in the page before the browser builds the request, whatever its method | `form submission` |
 | a top-level navigation the check did not start (a script setting `location`, a meta refresh, a popup from `window.open`) | aborted | `navigation started by the page` |
 | a WebSocket | never connected to the server | `websocket` |
+| a SharedWorker (`new SharedWorker(...)`) | refused in the page before the worker script is requested; the browser runs with SharedWorker turned off, because Chromium does not pass a SharedWorker's requests through request routing | `shared worker` |
 
 Service workers are blocked, so no request goes around the routing, and
 downloads are refused. A blocked attempt is recorded, not counted as a
@@ -128,18 +138,31 @@ makes itself with GET (fonts, images, scripts from a CDN) go out as they would
 for any visitor; they are not paced. Requests are judged by their method
 only: their URLs and the GET requests a page's scripts make are not inspected.
 
+Redirects of the check's own page loads are followed by the browser: when a
+`--path` answers with a redirect to another origin, the browser requests that
+page with GET, although that origin has no consent. The page's entry then says
+it ended on another origin, and its links and accessibility are not checked.
+Give pages that do not redirect away from the origin. (Links found on a page
+are checked with HEAD and their redirects are not followed.)
+
 ## robots.txt and pacing
 
-robots.txt is read as [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309) says,
-with the user agent `ClickthroughLiveCheck` (rules for `*` apply when there are
-none for it):
+robots.txt is read based on [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309),
+stricter in some cases, with the user agent `ClickthroughLiveCheck` (rules for
+`*` apply when there are none for it):
 
 - a page or link it disallows is not requested, and is reported as
   `not loaded: robots.txt disallows it` or `not checked: robots.txt disallows it`;
 - no robots.txt (404 or another 4xx) allows everything;
 - 401 or 403, a server error, a redirect or an unreachable file disallow
-  everything;
+  everything. The RFC allows everything on any 4xx, 401 and 403 included, and
+  asks crawlers to follow up to five redirects; the check does neither;
+- at most the first 64 KiB of the file is read (the RFC asks for at least
+  500 KiB);
 - a `Crawl-delay` longer than `--interval` is used instead.
+
+A robots.txt that cannot be read (no answer or a server error) is a problem
+of the check (exit 1), not a pass: the site may be down.
 
 Every request the check makes itself (robots.txt, each page load, each link
 check) waits until at least `--interval` seconds have passed since the last
