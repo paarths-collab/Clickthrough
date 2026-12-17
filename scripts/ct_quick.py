@@ -508,7 +508,8 @@ def encoded_forms(value):
         if ch == ' ':
             forms.append(r'\+')
         chars.append('(?:' + '|'.join(forms) + ')')
-    escaped = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], html.escape(value)} - {value}
+    escaped = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], html.escape(value),
+               html.escape(value).replace('&#x27;', '&#39;'), html.escape(value, quote=False)} - {value}
     return '|'.join([''.join(chars)] + [re.escape(v) for v in sorted(escaped, key=len, reverse=True)])
 
 

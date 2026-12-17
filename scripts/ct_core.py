@@ -991,7 +991,7 @@ def redact(value, extra_keys=(), patterns=()):
 SECRET_HEADERS = re.compile(r'auth|cookie|token|secret|password|api[-_]?key|session|csrf|xsrf|^x-amz-security', re.I)
 # Field names in captured traffic (JSON, form, multipart and query fields) whose value is a credential or session:
 # SECRET_KEY plus session and anti-forgery names and the short password names forms use.
-SECRET_FIELD = re.compile(SECRET_KEY.pattern + r'|session|csrf|xsrf|auth|passcode|^(?:sid|pin|pwd|pass)$', re.I)
+SECRET_FIELD = re.compile(SECRET_KEY.pattern + r'|session|csrf|xsrf|auth|passcode|jwt|^(?:sid|pin|pwd|pass)$', re.I)
 REDACTED = '<redacted>'
 TRUNCATED_NOTE = 'truncated by Clickthrough'
 
@@ -1033,6 +1033,57 @@ def _multipart_parts(text):
 
 
 HTML_INPUT = re.compile(r'<input\b[^>]*>', re.I)
+HTML_META = re.compile(r'<meta\b[^>]*>', re.I)        # <meta name="csrf-token" content="..."> (Rails, Laravel)
+# A field with a secret name in body text that is not JSON, a form or multipart as a whole (a JSON body stored cut, an
+# XSSI-prefixed JSON response, an inline script in a page): "name": value, 'name': value, name: "value" and name=value.
+TEXT_FIELD = re.compile(
+    r'''(?P<q>["'])(?P<qname>[^"'\\\r\n]{1,80})(?P=q)\s*:\s*'''
+    r'''(?P<qvalue>"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,}\]{\[]+)'''
+    r'''|(?<![\w$.-])(?P<name>[A-Za-z_$][\w$-]{0,79})'''
+    r'''(?:\s*:\s*(?P<value>"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$))|=(?P<evalue>[^&\s"'<>;]+))''')
+# Response headers whose value is a URL (or, for Link, URLs in <>): their query goes through _redact_url.
+URL_HEADERS = ('location', 'content-location', 'referer', 'origin')
+
+
+def _text_fields(text, keys):
+    """[(match, name, value group)] of every TEXT_FIELD in text whose name is a secret field name."""
+    found = []
+    for match in TEXT_FIELD.finditer(text):
+        name = match.group('qname') if match.group('qname') is not None else match.group('name')
+        group = next(g for g in ('qvalue', 'value', 'evalue') if match.group(g) is not None)
+        if _secret_field(name, keys):
+            found.append((match, name, group))
+    return found
+
+
+def _text_value(raw):
+    """A TEXT_FIELD value as the app holds it: without its quotes, JSON-unescaped where it can be."""
+    if raw[:1] in ('"', "'"):
+        try:
+            return json.loads(raw) if raw[:1] == '"' and len(raw) > 1 and raw.endswith('"') else raw[1:].rstrip(raw[0])
+        except ValueError:
+            return raw[1:-1]
+    return raw
+
+
+def _redact_text_fields(text, keys):
+    out, last = [], 0
+    for match, _, group in _text_fields(text, keys):
+        start, end = match.span(group)
+        quoted = match.group(group)[:1] in ('"', "'")
+        out += [text[last:start], '"' + REDACTED + '"' if quoted else REDACTED]
+        last = end
+    return ''.join(out) + text[last:]
+
+
+def _redact_text(text, keys, patterns):
+    """Body text that does not parse: secret-named fields (TEXT_FIELD), secret-named HTML inputs and meta tags,
+    then redact()."""
+    text = HTML_INPUT.sub(lambda m: _input_attr(m.group(0), 'value', '"' + REDACTED + '"')
+                          if _secret_field(_input_attr(m.group(0), 'name') or '', keys) else m.group(0), text)
+    text = HTML_META.sub(lambda m: _input_attr(m.group(0), 'content', '"' + REDACTED + '"')
+                         if _secret_field(_input_attr(m.group(0), 'name') or '', keys) else m.group(0), text)
+    return redact(_redact_text_fields(text, keys), keys, patterns)
 
 
 def _input_attr(tag, attr, replacement=None):
@@ -1056,18 +1107,15 @@ def _redact_body(text, keys, patterns):
     multipart = _multipart_parts(text)
     if multipart:
         boundary, parts = multipart
-        return redact(''.join(boundary + head + blank + (REDACTED if name is not None and _secret_field(name, keys) else value)
-                              + end for name, head, blank, value, end in parts) + boundary + '--', keys, patterns)
+        return _redact_text(''.join(boundary + head + blank + (REDACTED if name is not None and _secret_field(name, keys) else value)
+                                    + end for name, head, blank, value, end in parts) + boundary + '--', keys, patterns)
     if '=' in text and not any(c.isspace() for c in text.strip()):
         from urllib.parse import parse_qsl, urlencode
         pairs = parse_qsl(text, keep_blank_values=True)
         if pairs:
             return redact(urlencode([(k, REDACTED if _secret_field(k, keys) else v)
                                      for k, v in pairs], safe='<>'), keys, patterns)
-
-    return redact(HTML_INPUT.sub(lambda m: _input_attr(m.group(0), 'value', '"' + REDACTED + '"')
-                                 if _secret_field(_input_attr(m.group(0), 'name') or '', keys) else m.group(0), text),
-                  keys, patterns)
+    return _redact_text(text, keys, patterns)
 
 
 def _redact_url(url, keys, patterns):
@@ -1110,7 +1158,17 @@ def redact_har(har, extra_keys=(), patterns=(), body_limit=None, masks=()):
                 continue
             name = str(h.get('name', ''))
             secret = SECRET_HEADERS.search(name) or SECRET_KEY.search(name) or name.lower() in keys
-            out.append({'name': name, 'value': REDACTED if secret else redact(str(h.get('value', '')), keys, patterns)})
+            value = str(h.get('value', ''))
+            if secret:
+                value = REDACTED
+            elif name.lower() in URL_HEADERS:
+                value = _redact_url(value, keys, patterns)
+            elif name.lower() == 'link':
+                value = redact(re.sub(r'<([^<>]*)>', lambda m: '<' + _redact_url(m.group(1), keys, patterns) + '>', value),
+                               keys, patterns)
+            else:
+                value = redact(value, keys, patterns)
+            out.append({'name': name, 'value': value})
         return out
 
     def cookies(items):
@@ -1177,9 +1235,10 @@ MIN_KNOWN_SECRET = 8
 def har_secret_values(har, extra_keys=()):
     """Values a HAR shows to be credentials: every cookie value (also without its quotes and URL-decoded), the values
     of credential and session headers (and the token after a scheme such as Bearer), and query, form, multipart and
-    JSON fields with secret names (SECRET_FIELD) in request and response bodies. ct.py export removes
+    JSON fields with secret names (SECRET_FIELD) in request and response bodies (also in body text that does not
+    parse, TEXT_FIELD), and secret-named HTML inputs and meta tags. ct.py export removes
     each of them (of at least MIN_KNOWN_SECRET characters) wherever else it appears, such as in a page body or a console
-    message that echoes a session ID."""
+    message that echoes a session ID, also percent-encoded (ct_quick.encoded_forms)."""
     keys = tuple(k.lower() for k in extra_keys)
     found = set()
 
@@ -1249,6 +1308,11 @@ def har_secret_values(har, extra_keys=()):
             for tag in HTML_INPUT.findall(text):        # a hidden csrf_token the page holds
                 if secret_name(_input_attr(tag, 'name') or ''):
                     found.add(_input_attr(tag, 'value') or '')
+            for tag in HTML_META.findall(text):         # <meta name="csrf-token" content="...">
+                if secret_name(_input_attr(tag, 'name') or ''):
+                    found.add(_input_attr(tag, 'content') or '')
+            for match, _, group in _text_fields(text, keys):   # a JSON body stored cut, XSSI JSON, an inline script
+                found.add(str(_text_value(match.group(group))))
             if not multipart and '=' in text and not any(c.isspace() for c in text.strip()):
                 from urllib.parse import parse_qsl
                 found.update(v for k, v in parse_qsl(text, keep_blank_values=True) if secret_name(k))

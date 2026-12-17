@@ -53,8 +53,10 @@ notes. The export takes `--size full|standard|compact|minimal` (default
 `standard`, which for an older result has the same content as the report it
 wrote before); network and console text goes through the `ct_core` redaction
 first, which removes credential headers, every cookie value, secret fields
-(JSON, form and multipart fields of requests and responses, and secret-named
-HTML inputs) and every such value wherever else it appears; text typed into the
+(JSON, form and multipart fields of requests and responses, also in body text
+that does not parse, secret-named HTML inputs and meta tags, and secret query
+fields in URL-valued headers) and every such value wherever else it appears,
+also percent-encoded; text typed into the
 page is masked, also URL-encoded, before bodies and messages are cut per size.
 `value_env` values are replaced in the stored files also where a request
 carries them URL-encoded or JSON-escaped. Ideas only from an

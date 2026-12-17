@@ -752,6 +752,133 @@ class EchoedSecretTest(unittest.TestCase):
         self.assertIn('<input type="hidden" name="csrf_token" value="<redacted>">', text)
 
 
+
+# Repair round 2: known values echoed percent-encoded, secret fields in body text that does not parse, meta CSRF
+# tokens and URL-valued headers. Each distinctive core below must be absent from every shareable output.
+ENCODED = {
+    'cookie': 'Ab+cd/EF==sessCOOKIE77', 'login_token': 'tok/with+plus=LOGIN999', 'b64_token': 'Zm9vYmFyYmF6cXV4MTIzNDU2Nzg=',
+    'cut_json': 'TRUNCSESSION77665544', 'xssi': 'XSSISESSION33221100', 'inline_script': 'JSSESSIONVALUE121212',
+    'unquoted_key': 'JSUNQUOTEDSID5566', 'meta_csrf': 'METACSRF1122334455', 'location_sid': 'LOCSID9988776655',
+    'referer_sid': 'REFSID5544332211', 'link_sid': 'LINKSID7788990011', 'jwt_field': 'JWTFIELDVALUE4433',
+}
+CORES = {'cookie': 'sessCOOKIE77', 'login_token': 'LOGIN999', 'b64_token': 'Zm9vYmFyYmF6cXV4'}
+
+
+def encoded_traffic():
+    """(step, request) pairs whose secrets only the repair round-2 rules catch."""
+    o = 'http://127.0.0.1:4391'
+    e = ENCODED
+    json_type = [('Content-Type', 'application/json')]
+    login = Request('POST', f'{o}/api/login', json_type, b'{"user": "a"}',
+                    Response(200, json_type, json.dumps({'access_token': e['login_token'], 'token2': e['b64_token']}).encode()))
+    me = Request('GET', f'{o}/api/me?a=' + quote_plus(e['b64_token']) + '&t=' + quote(e['login_token'], safe='/'),
+                 [('Cookie', 'sess=' + e['cookie'])], None, Response(200, json_type, b'{}'))
+    echo = Request('POST', f'{o}/echo?c=' + quote(e['cookie'], safe=''),
+                   [('Content-Type', 'application/x-www-form-urlencoded')], ('note=' + quote_plus(e['cookie'])).encode(),
+                   Response(200, [('Content-Type', 'text/plain')], ('seen ' + quote_plus(e['login_token'])).encode()))
+    redirect = Request('GET', f'{o}/sso', [('Referer', f'{o}/prev?sid={e["referer_sid"]}')], None,
+                       Response(302, [('Location', f'{o}/home?sid={e["location_sid"]}'),
+                                      ('Link', f'<{o}/next?sid={e["link_sid"]}>; rel="preload"')], b''), 'document')
+    page = Request('GET', f'{o}/home', [], None, Response(200, [('Content-Type', 'text/html')], (
+        f'<meta name="csrf-token" content="{e["meta_csrf"]}"><script>window.s = {{"session_id": "{e["inline_script"]}"}}; '
+        f'var t = {{sessionKey: "{e["unquoted_key"]}"}};</script><p>Author: Ann</p>').encode()), 'document')
+    big = Request('GET', f'{o}/api/big', [], None, Response(200, json_type, json.dumps(
+        {'sessionId': e['cut_json'], 'pad': 'x' * (quick.MAX_STORED_BODY + 100)}).encode()))
+    xssi = Request('GET', f'{o}/api/x', [], None, Response(200, json_type, (
+        ")]}'\n" + json.dumps({'sessionId': e['xssi'], 'jwt': e['jwt_field'], 'name': 'plain'})).encode()))
+    return [(1, login), (1, me), (1, echo), (1, redirect), (1, page), (1, big), (1, xssi)]
+
+
+def encoded_result(root):
+    """A ct.py check result with one journey, F004, fed encoded_traffic(), its console echoing the cookie and the
+    token percent-encoded."""
+    out = root / '.clickthrough/runs/browser-test'
+    steps = [{'action': 'goto', 'path': '/login'}]
+    flow = {'id': 'F004', 'steps': steps}
+    capture, page = quick.Capture(flow, False), Page()
+    tag = capture.attach(page, 'user')
+    for step, request in encoded_traffic():
+        capture.step = step
+        page.handlers['request'](request)
+        page.handlers['requestfinished'](request)
+    capture.step = 1
+    capture.console_message(ConsoleMessage('log', 'cookie is ' + quote(ENCODED['cookie'], safe='')), tag)
+    capture.console_message(ConsoleMessage('log', 'token ' + quote_plus(ENCODED['login_token']) + ' and '
+                                           + quote(ENCODED['b64_token'], safe='').lower()), tag)
+    folder = out / 'F004'
+    folder.mkdir(parents=True)
+    index = capture.write(folder, 1, lambda n: quick.describe_step(steps[n - 1]), {}, '145.0')
+    (folder / 'timeline.json').write_text('[]')
+    report = {'status': 'pass', 'mode': 'local', 'recorded_at': '2026-01-02T03:04:05+00:00', 'configured_flows': 1,
+              'capture': {'network': 'HAR 1.2', 'note': quick.CAPTURE_NOTE},
+              'flows': [{'id': 'F004', 'title': 'journey F004', 'status': 'pass', 'steps': steps, 'captures': index,
+                         'timeline': [], 'step_log': [{'step': 1, 'actor': 'user', 'action': 'goto', 'status': 'done',
+                                                       'description': quick.describe_step(steps[0])}],
+                         'artifacts': {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                       for p in sorted(folder.iterdir())}}]}
+    (out / 'summary.json').write_text(json.dumps(report, indent=2))
+    return out
+
+
+class EncodedKnownValueTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.out = encoded_result(self.root)
+        self.har = json.loads((self.out / 'F004/step-1.har').read_text())
+
+    def leaks(self, text):
+        return [name for name, value in ENCODED.items() if CORES.get(name, value) in text]
+
+    def test_the_stored_files_hold_the_secrets_so_the_test_means_something(self):
+        stored = ''.join(p.read_text() for p in (self.out / 'F004').iterdir())
+        self.assertEqual(self.leaks(stored), list(ENCODED))
+        self.assertIn(quote_plus(ENCODED['b64_token']), stored)
+
+    def test_known_values_are_removed_also_percent_encoded_in_queries_form_bodies_and_the_console(self):
+        known = ct_core.har_secret_values(self.har)
+        for name in ('cookie', 'login_token', 'b64_token'):
+            self.assertIn(ENCODED[name], known, name)
+        pattern = ['|'.join(f'(?:{quick.encoded_forms(v)})' for v in sorted(known, key=len, reverse=True))]
+        shared = json.dumps(ct_core.redact_har(self.har, (), pattern))
+        console = json.loads((self.out / 'F004/step-1.console.json').read_text())
+        shared += json.dumps(ct_core.redact_console(console, (), pattern))
+        self.assertEqual([name for name, core in CORES.items() if core in shared], [])
+        # ct.py export builds its known-values pattern the same way: test_no_size_of_the_export_holds_any_of_them.
+
+    def test_secret_fields_in_body_text_that_does_not_parse_are_redacted_and_known(self):
+        shared = json.dumps(ct_core.redact_har(self.har))     # without the known values: the field rules alone
+        for name in ('cut_json', 'xssi', 'inline_script', 'unquoted_key', 'meta_csrf', 'jwt_field'):
+            self.assertNotIn(ENCODED[name], shared, name)
+        self.assertIn('Author: Ann', shared)                    # an ordinary word is kept
+        self.assertIn('\\"name\\": \\"plain\\"', shared)
+        known = ct_core.har_secret_values(self.har)
+        for name in ('cut_json', 'xssi', 'inline_script', 'unquoted_key', 'meta_csrf', 'jwt_field'):
+            self.assertIn(ENCODED[name], known, name)
+
+    def test_url_valued_headers_have_their_query_redacted(self):
+        shared = json.dumps(ct_core.redact_har(self.har))
+        for name in ('location_sid', 'referer_sid', 'link_sid'):
+            self.assertNotIn(ENCODED[name], shared, name)
+        self.assertIn('/home?sid=<redacted>', shared)
+        self.assertIn('<http://127.0.0.1:4391/next?sid=<redacted>>; rel=\\"preload\\"', shared)
+
+    def test_no_size_of_the_export_holds_any_of_them(self):
+        for size in ('full', 'standard', 'compact', 'minimal'):
+            with self.subTest(size=size):
+                text, _ = export(self.root, size)
+                self.assertEqual(self.leaks(text), [])
+        text, _ = export(self.root, 'full', 'again.md')
+        self.assertIn('/api/me?a=<redacted>&t=<redacted>', text)
+        self.assertIn('<meta name="csrf-token" content="<redacted>">', text)
+
+    def test_encoded_forms_finds_an_apostrophe_written_as_either_html_entity(self):
+        pattern = re.compile(quick.encoded_forms("it's-a-secret"))
+        for form in ('it&#x27;s-a-secret', 'it&#39;s-a-secret', "it%27s-a-secret"):
+            self.assertTrue(pattern.search(form), form)
+
+
 def free_port():
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))

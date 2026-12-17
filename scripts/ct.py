@@ -962,8 +962,9 @@ def export_browser_run(root, args):
                     har = None
             captured[(flow.get('id'), entry['step'])] = (entry, har, console)
     if known:
-        # Every cookie value, credential header and secret field the run sent or received, wherever else it appears.
-        patterns.append('|'.join(re.escape(v) for v in sorted(known, key=len, reverse=True)))
+        # Every cookie value, credential header and secret field the run sent or received, wherever else it appears:
+        # also percent-encoded (in another request's query or a form body), JSON-escaped and HTML-escaped.
+        patterns.append('|'.join(f'(?:{encoded_forms(v)})' for v in sorted(known, key=len, reverse=True)))
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)

@@ -113,16 +113,24 @@ redaction in `ct_core` (`redact_har`, `redact_console`, `redact`):
   `Set-Cookie`, anything with auth, token, secret, password, API key, session,
   CSRF or XSRF in its name, such as `X-Auth-Key`) and every cookie value;
 - query, form, multipart and JSON fields with secret names (`password`,
-  `passwd`, `token`, `api_key`, names with session, CSRF, XSRF or auth in them,
-  `sid`, `pin`, `pwd`, `pass`, `passcode`), in request and response bodies; the
-  value of an HTML `<input>` with such a name (a hidden `csrf_token`); user
-  names and passwords in URLs; and known secret signatures (`Bearer ...`,
+  `passwd`, `token`, `api_key`, names with session, CSRF, XSRF, auth or JWT in
+  them, `sid`, `pin`, `pwd`, `pass`, `passcode`), in request and response
+  bodies, also in body text that does not parse as a whole (a JSON body stored
+  cut at 1 MiB, an XSSI-prefixed JSON response, an inline script in a page:
+  `"name": value`, `name: "value"`, `name=value`); the value of an HTML
+  `<input>` with such a name (a hidden `csrf_token`) and the content of a
+  `<meta>` with such a name (`csrf-token`); user names and passwords in URLs,
+  and secret-named query fields also in URL-valued headers (`Location`,
+  `Referer`, `Content-Location`, `Origin`, `Link`); and known secret
+  signatures (`Bearer ...`,
   `sk-...`, `ghp_...`, `AKIA...`, private keys) and `password=...`-style text
   in any text;
 - every value found that way (of 8 characters or more) wherever else it
   appears: a session ID a page echoes in its body, or a token a login API
-  returned that the page prints to the console, is removed there too; a cookie
-  value counts also without its quotes and URL-decoded;
+  returned that the page prints to the console, is removed there too, as
+  written and also percent-encoded (in another request's query string or a
+  form body), JSON-escaped or HTML-escaped; a cookie value counts also without
+  its quotes and URL-decoded;
 - text typed into the page (`fill` values of 3 characters or more), also where
   a request or a page echoes it, as typed or percent-encoded (a form POST sends
   `Typed+Person+Name`), shown as `<entered text>`;
@@ -158,7 +166,11 @@ value, can be missed. Review the report before sharing it, more so at `full`.
   JSON `sessionId`, a hidden `csrf_token` input, `passwd=` text, `value_env`
   values with special characters in an ordinarily named form field and a JSON
   body (stored files and every report size), and entered text sent
-  percent-encoded or falling at the cut of a body or a console message.
+  percent-encoded or falling at the cut of a body or a console message. And:
+  a cookie and login tokens with `+`, `/` and `=` echoed percent-encoded in
+  other requests' queries, a form body and the console; session fields in a
+  JSON body stored cut, an XSSI-prefixed response and inline scripts; a
+  `<meta name="csrf-token">`; `sid` in `Location`, `Referer` and `Link`.
 - `ct.py note` (accepted and refused targets, symlinks, redaction, the
   unchanged `summary.json`), the `add_note` MCP tool over stdio, and the
   dashboard's timeline.
