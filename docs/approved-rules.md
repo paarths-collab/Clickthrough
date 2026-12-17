@@ -320,7 +320,10 @@ reconciled `.clickthrough/inventory.json` (its scan limits, the runtime and the
 docs) as `inventory_review` in flows.yaml. It pins the entry points the reviewer
 saw (`items_sha256`, `items_count`), so the review stays current across product
 edits that change no entry point, and the gate asks for a new one when an entry
-point is added, removed or renamed.
+point is added, removed or renamed. The inventory records the version of
+`ct-inventory.py` that wrote it (`scanner_sha256`): after an upgrade the gate and
+`ct-approve.py` read an inventory from the older scanner as out of date, so routes
+the new scanner discovers make the review stale once the inventory is regenerated.
 
 ## What this does not protect against
 

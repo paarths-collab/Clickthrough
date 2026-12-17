@@ -28,6 +28,19 @@ inventory review now sees one more entry point or scan limit of the same name in
 a file. A recorded inventory review can read as stale once for that reason:
 review the new list and record it again.
 
+JavaScript and TypeScript comments are found by a lexer, so a regular expression,
+a template literal, JSX text such as `<code>/*</code>` or a TypeScript type
+assertion no longer hides the routes after it, and a commented-out route stays out
+even when its comment shows a "/*" example. What the lexer cannot read is reported
+as could not determine and the rest of the file is still read. As in JavaScript,
+a `//` comment ends at a carriage return, U+2028 or U+2029 as well as at a line
+feed, so a route after one is listed; line numbers still count `\n` only. Routes found this
+way make a recorded inventory review stale: reconcile them and record it again.
+The inventory now records the scanner that wrote it (`scanner_sha256`), and
+ct-check and ct-approve read one written by another version of ct-inventory.py,
+including any written before this release, as out of date: regenerate it after
+upgrading, so routes the new scanner finds reach the review.
+
 Service doubles support required fields, route overrides, response sequences,
 delays, disconnections and recursive credential redaction. CI includes Linux and
 macOS lifecycle/regression coverage. Optional behavioral evaluations use separate

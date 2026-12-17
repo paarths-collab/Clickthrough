@@ -109,7 +109,10 @@ menus/docs. Then record the review with `ct-approve.py inventory --by WHO --note
 WHAT`: it writes `inventory_review` in flows.yaml with the reviewer, date, notes
 and the reviewed entry points' `items_sha256` and `items_count`. The gate keeps
 it current while the entry points stay the same and asks for a new review
-("inventory review is stale") when one is added, removed or renamed. This is a
+("inventory review is stale") when one is added, removed or renamed. An
+inventory written by another version of `ct-inventory.py` (its `scanner_sha256`
+differs, or an older one has none) is out of date until it is regenerated, so
+routes a newer scanner finds reach the review. This is a
 recorded review assertion, not an automatically proven claim of completeness. Catch-all coverage globs are refused.
 
 ## Execute one flow
