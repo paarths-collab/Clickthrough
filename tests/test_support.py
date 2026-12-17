@@ -73,6 +73,35 @@ class SupportTest(unittest.TestCase):
         self.assertFalse(_support.pid_alive(pid))
         self.assertFalse(_support.group_alive(pid))
 
+    def test_remove_tree_skips_an_entry_another_process_removed_and_raises_other_errors(self):
+        # macOS CI: a background `git maintenance` removed .git/objects/maintenance.lock while a test deleted .git.
+        real_unlink = os.unlink
+
+        def raced(path, *args, **kwargs):
+            if str(path).endswith('maintenance.lock'):
+                real_unlink(path, *args, **kwargs)      # the other process got there first
+            return real_unlink(path, *args, **kwargs)
+
+        def refused(path, *args, **kwargs):
+            if str(path).endswith('kept'):
+                raise PermissionError(13, 'Permission denied', str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            git = Path(tmp) / '.git'
+            (git / 'objects/ab').mkdir(parents=True)
+            (git / 'objects/maintenance.lock').write_text('')
+            (git / 'objects/ab/cdef').write_text('object')
+            (git / 'objects/ab/cdef').chmod(0o444)
+            with mock.patch('os.unlink', raced):
+                _support.remove_tree(git)
+            self.assertFalse(git.exists())
+            (git / 'objects').mkdir(parents=True)
+            (git / 'objects/kept').write_text('')
+            with mock.patch('os.unlink', refused), self.assertRaises(PermissionError):
+                _support.remove_tree(git)
+            self.assertTrue((git / 'objects/kept').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

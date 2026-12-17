@@ -21,7 +21,7 @@ RUNNER = base.ROOT / 'scripts/ct_quick.py'
 
 # The real server: answers /health, writes its pid, and on SIGTERM either takes a moment to shut down or ignores it.
 SERVER = textwrap.dedent('''
-    import http.server, os, signal, sys, time
+    import http.server, os, signal, socketserver, sys, time
     port, pid_file, on_term = int(sys.argv[1]), sys.argv[2], sys.argv[3]
     def term(*a):
         if on_term == 'slow':
@@ -35,7 +35,11 @@ SERVER = textwrap.dedent('''
             self.wfile.write(b'ok')
         def log_message(self, *a):
             pass
-    server = http.server.HTTPServer(('127.0.0.1', port), Health)
+    class Server(http.server.HTTPServer):
+        def server_bind(self):          # without HTTPServer's socket.getfqdn, which can take seconds on macOS
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+    server = Server(('127.0.0.1', port), Health)
     open(pid_file, 'w').write(str(os.getpid()))
     server.serve_forever()
 ''')

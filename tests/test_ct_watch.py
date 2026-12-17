@@ -16,7 +16,7 @@ from unittest import mock
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _support import group_alive, read_ints, scaled, wait_for  # noqa: E402
+from _support import group_alive, read_ints, remove_tree, scaled, wait_for  # noqa: E402
 from watch_fixture import SCRIPTS, command, git, make_project, receipts, run_all_by_hand, tool  # noqa: E402
 import test_ct_affected_gate  # noqa: E402  (its READY project; a module, so its tests are not collected here)
 
@@ -167,7 +167,7 @@ class ReportModeTest(ProjectCase):
 
     def test_report_mode_outside_git_sees_and_names_each_edit(self):
         # The user report "ct-watch does not work outside a Git repository": report mode, no .git anywhere above.
-        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        remove_tree(self.root / '.git')
         self.assertNotEqual(subprocess.run(['git', '-C', str(self.root), 'rev-parse', '--git-dir'],
                                            capture_output=True).returncode, 0)
         watch = Watch(self, self.root, run=False)
@@ -352,7 +352,7 @@ class RunModeTest(ProjectCase):
         self.assertIn('even unchanged', second['advice'])
 
     def test_saving_an_untested_file_again_tests_it_outside_git(self):
-        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        remove_tree(self.root / '.git')
         watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',
                       env={'CT_FIXTURE_WRITE': '1'})
         second = watch.wait_lines(2, timeout=90)[1]
@@ -444,7 +444,7 @@ class RunModeTest(ProjectCase):
         self.assertIn('vanished.js', record['error'])
 
     def test_test_writing_into_the_project_does_not_loop_outside_git(self):
-        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        remove_tree(self.root / '.git')
         watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',
                       env={'CT_FIXTURE_WRITE': '1'})
         first, second = watch.wait_lines(2, timeout=90)[:2]
