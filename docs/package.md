@@ -1,0 +1,85 @@
+# The clickthrough package
+
+Clickthrough is also a Python package (MIT; the bundled axe-core in
+`scripts/vendor/` is MPL-2.0). It gives one command, `clickthrough`, and carries
+the same files `install.sh` installs from: `install.sh`, `scripts/`, `skills/`,
+`templates/`, `hooks/`, `sandbox/`, `integrations/` and the two docs the
+installer copies. Tests, evals, the experiment and the sample apps are not in
+it. `install.sh` keeps working as before; the package is another way to get
+the same install.
+
+Version 2.1.0.dev0 is a development version: it is not on PyPI. Build it from
+a clone, as below, and install the file you built.
+
+## Install
+
+Python 3.11 to 3.15. PyYAML is installed with it.
+
+```bash
+# from a Clickthrough clone: build the wheel (no download needed)
+python3 -m pip wheel --no-deps -w dist .
+# then one of:
+pipx install dist/clickthrough-2.1.0.dev0-py3-none-any.whl
+uv tool install dist/clickthrough-2.1.0.dev0-py3-none-any.whl
+python3 -m pip install dist/clickthrough-2.1.0.dev0-py3-none-any.whl   # inside a virtual environment
+```
+
+Or run it without installing: `uvx --from dist/clickthrough-2.1.0.dev0-py3-none-any.whl clickthrough version`.
+Add the `browser` extra for the browser quick check (`ct.py check`):
+`python3 -m pip install 'dist/clickthrough-2.1.0.dev0-py3-none-any.whl[browser]'`, then
+`python3 -m playwright install chromium`. The extra pins the same Playwright as
+`templates/browser-requirements.txt`.
+
+`uv build` and `python3 -m build` also work: the build backend
+(`build_backend/clickthrough_build.py`) uses only the standard library, so the
+build downloads nothing. It writes the wheel and the source distribution. In a
+git checkout it leaves out files git ignores, and it always leaves out
+`__pycache__/` and `.pyc` files.
+
+## Commands
+
+| Command | Runs |
+|---|---|
+| `clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp]` | `scripts/ct-install.py`, the path `install.sh` takes; MODE is `claude`, `codex`, `cursor`, `both` or `plugin` (default `both`), PROJECT defaults to the current folder |
+| `clickthrough mcp [--project DIR]` | the read-only MCP server over stdio (`scripts/ct-mcp.py`, [MCP server](mcp.md)) |
+| `clickthrough doctor` | `ct.py doctor` for the project in the current folder |
+| `clickthrough check ...` | the readiness gate, `scripts/ct-check.py` |
+| `clickthrough run ...` | `ct.py run`; `status`, `resume`, `recheck`, `record` and `export` work the same way |
+| `clickthrough ct ...` | any `ct.py` command, for example `clickthrough ct check` (the browser quick check) |
+| `clickthrough <tool> ...` | the matching tool script, `ct-<tool>.py`: `clickthrough history`, `clickthrough risk`, `clickthrough watch` and every other tool |
+| `clickthrough version` | the package version |
+
+`clickthrough help` lists every tool. Each command takes the options of the
+script it runs, and runs it with the Python that runs `clickthrough`.
+
+`clickthrough init` installs the same files as `bash install.sh` with the same
+mode, and has the same safety rules: it backs up the paths it replaces,
+restores them if a step fails, and refuses to write through a symlink (a
+`.clickthrough/bin` or `.claude/skills` that links elsewhere stops the install
+before any change). The installed project then works without the package: its
+tools are in `.clickthrough/bin/`, as after `install.sh`.
+
+## MCP clients
+
+`clickthrough mcp` serves the project in the current folder; `--project DIR`
+names another. For a client that starts it through uvx:
+
+```json
+{"mcpServers": {"clickthrough": {"command": "uvx", "args": ["--from", "/path/to/clickthrough-2.1.0.dev0-py3-none-any.whl", "clickthrough", "mcp", "--project", "."]}}}
+```
+
+`install.sh … --with-mcp` and `clickthrough init … --with-mcp` still register
+the copy in `.clickthrough/bin/`, which needs no package.
+
+## What is tested
+
+`tests/test_package.py` builds the wheel and the source distribution offline,
+installs each into a new virtual environment and checks that `clickthrough
+version`, `clickthrough doctor` and `clickthrough init` work, that `init`
+installs the same files (content and mode) as `install.sh`, that it refuses a
+symlinked target, that `clickthrough mcp` answers an MCP `initialize` over
+stdio, and that the wheel holds exactly the pack files: no tests, no ignored
+files and no path of the machine that built it. pipx installs a wheel the same
+way (a virtual environment and its console command), so the test does not run
+pipx itself. The uvx check needs to download PyYAML, so it runs only with
+`CT_TEST_NETWORK=1` and is reported as skipped otherwise.

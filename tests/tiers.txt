@@ -108,3 +108,4 @@ slow test_ct_quick_docker_real
 slow test_ct_risk
 slow test_ci_risk_template
 slow test_ct_budget
+slow test_package

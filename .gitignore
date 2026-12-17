@@ -11,3 +11,4 @@ evals/results/
 __pycache__/
 
 .venv/
+/dist/

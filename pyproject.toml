@@ -1,0 +1,39 @@
+# The clickthrough package: the `clickthrough` command plus the files install.sh installs (docs/package.md).
+# Built by the standard-library backend in build_backend/, so building needs no download.
+[build-system]
+requires = []
+build-backend = "clickthrough_build"
+backend-path = ["build_backend"]
+
+[project]
+name = "clickthrough"
+version = "2.1.0.dev0"
+description = "Skill pack and tools that make AI coding agents test a product the way a real user would, with evidence"
+readme = "README.md"
+requires-python = ">=3.11,<3.16"
+# Clickthrough is MIT; the bundled axe-core (scripts/vendor/axe.min.js) is MPL-2.0.
+license = "MIT AND MPL-2.0"
+license-files = ["LICENSE", "scripts/vendor/axe-core.LICENSE"]
+# The same pin as requirements-dev.txt and templates/browser-requirements.txt (tests/test_package.py).
+dependencies = ["PyYAML>=6.0,<7"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+# The browser quick check (`ct.py check`): the Playwright pin of templates/browser-requirements.txt.
+browser = ["playwright==1.58.0"]
+
+[project.scripts]
+clickthrough = "clickthrough.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/paarths-collab/Clickthrough"
+Changelog = "https://github.com/paarths-collab/Clickthrough/blob/main/CHANGELOG.md"
