@@ -1,7 +1,6 @@
 """scripts/ct_changes.py: the cheap scan and the exact state that ct-watch and --stop-on-change compare."""
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import time
@@ -13,6 +12,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
 import ct_changes  # noqa: E402
+from _support import remove_tree  # noqa: E402
 from watch_fixture import git, make_project  # noqa: E402
 
 
@@ -87,7 +87,7 @@ class QuickScanTest(unittest.TestCase):
         self.assertEqual(self.changed(), (True, ['vendor/lib/x.js']))
 
     def test_a_file_scan_names_the_changed_files_without_git(self):
-        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        remove_tree(self.root / '.git')
         before = ct_changes.file_scan(self.root)
         bump(self.root / 'src/a.js', 'edited\n')
         (self.root / 'out.txt').write_text('x\n')
@@ -131,7 +131,7 @@ class SubfolderTest(unittest.TestCase):
         self.top = Path(tmp.name) / 'mono'
         (self.top / 'app').mkdir(parents=True)
         self.root = make_project(self.top / 'app')
-        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        remove_tree(self.root / '.git')
         (self.top / 'outside.txt').write_text('one\n')
         git(self.top, 'init', '-q')
         git(self.top, 'add', '-A')

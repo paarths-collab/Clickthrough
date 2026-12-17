@@ -20,17 +20,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import default_sigint, read_ints, scaled, wait_for  # noqa: E402
 from test_ct_run_quick_binding import CT, ROOT, free_port, make_project  # noqa: E402
 
+# A server that starts without looking up the host's name: http.server.HTTPServer asks socket.getfqdn while it binds,
+# which on macOS CI runners can take longer than the quick check's 20 s health check (and the --timeout 5 below).
+NAMELESS_SERVER = '''
+import socketserver
+from http.server import HTTPServer
+
+class NamelessServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+'''
 APP = '''
 import os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
+from http.server import BaseHTTPRequestHandler
+''' + NAMELESS_SERVER + '''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *args):
         pass
 
-server = HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+server = NamelessServer(("127.0.0.1", int(sys.argv[1])), Handler)
 with open(sys.argv[2], "w") as stream:
     stream.write(str(os.getpid()))
 server.serve_forever()
@@ -339,6 +350,27 @@ class StopWhatTheTestLeftTest(LifecycleCase):
         [attempt] = self.attempts()
         self.assertIn('left 1 process(es) it started running outside its process group; they were stopped',
                       (attempt / 'output.txt').read_text())
+
+
+class FixtureServerTest(unittest.TestCase):
+    """The fixture app is up at once where a host name lookup hangs, as it can on macOS CI runners: there
+    HTTPServer's socket.getfqdn kept the app from answering within the quick check's health check, and every test
+    above ended before the browser was reached."""
+
+    def test_the_app_starts_while_name_lookups_hang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            side = Path(tmp).resolve()
+            (side / 'sitecustomize.py').write_text(
+                'import socket, time\n'
+                'def _hang(*args, **kwargs):\n    time.sleep(600)\n'
+                'socket.getfqdn = socket.gethostbyaddr = _hang\n')
+            (side / 'app.py').write_text(APP)
+            pid_file = side / 'app.pid'
+            env = {**os.environ, 'PYTHONPATH': str(side)}
+            app = subprocess.Popen([sys.executable, str(side / 'app.py'), str(free_port()), str(pid_file)], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (app.kill(), app.wait()))
+            wait_for(lambda: read_ints(pid_file), 'the app to listen although name lookups hang', 10)
 
 
 if __name__ == '__main__':

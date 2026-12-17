@@ -501,9 +501,10 @@ class MutateTests(unittest.TestCase):
         self.assertIn('loads code from the original project', result.stderr)
         self.assert_original_unchanged()
 
-    def write_outside_venv_with_editable_install(self, finder=False):
+    def write_outside_venv_with_editable_install(self, finder=False, spelled=None):
         """A virtualenv OUTSIDE the project whose editable install puts the ORIGINAL project's src on the import
-        path, and a test that imports the product the way an installed package is imported."""
+        path, and a test that imports the product the way an installed package is imported. spelled: the project
+        folder as the finder names it (by default the path the test made it at)."""
         venv = Path(self.tmp.name) / 'outside-venv'
         subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True)
         python = venv / 'bin' / 'python'
@@ -517,7 +518,7 @@ class MutateTests(unittest.TestCase):
             # whose MAPPING names the original source.
             (site / '__editable___product_0_finder.py').write_text(
                 'import importlib.util, sys\n'
-                f'MAPPING = {{"app": {str(self.project / "src" / "app.py")!r}}}\n'
+                f'MAPPING = {{"app": {str((spelled or self.project) / "src" / "app.py")!r}}}\n'
                 'class Finder:\n'
                 '    @staticmethod\n'
                 '    def find_spec(name, path=None, target=None):\n'
@@ -564,6 +565,17 @@ class MutateTests(unittest.TestCase):
 
     def test_outside_virtualenv_editable_finder_is_refused(self):
         venv, faults = self.write_outside_venv_with_editable_install(finder=True)
+        result, report = self.run_tool(faults, ['F001'], command=[str(venv / 'bin' / 'python'), '{test_file}'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('__editable___product_0_finder.py -> src/app.py', result.stderr)
+        self.assert_original_unchanged()
+
+    def test_editable_finder_naming_the_project_through_a_link_is_refused(self):
+        # macOS: the temporary folder is /var/folders/..., a link to /private/var/folders/..., so an editable
+        # install made there names the project by a path that is not its resolved one. It loads the same files.
+        alias = Path(self.tmp.name) / 'linked-project'
+        alias.symlink_to(self.project, target_is_directory=True)
+        venv, faults = self.write_outside_venv_with_editable_install(finder=True, spelled=alias)
         result, report = self.run_tool(faults, ['F001'], command=[str(venv / 'bin' / 'python'), '{test_file}'])
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('__editable___product_0_finder.py -> src/app.py', result.stderr)

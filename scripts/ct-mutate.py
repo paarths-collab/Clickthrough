@@ -196,7 +196,7 @@ def walk(top):
             continue
 
 
-def leak_target(entry, real, prefixes, ignore):
+def leak_target(entry, real, ignore):
     """Where in the original project (resolved) a link, .pth or .egg-link file or editable-install finder
     makes Python or Node load code from, other than places ignore(target) accepts, or None."""
     path, candidates = Path(entry.path), []
@@ -207,29 +207,35 @@ def leak_target(entry, real, prefixes, ignore):
             text = path.read_text(errors='replace')
         except OSError:
             return None
-        candidates = re.findall(f'(?:{prefixes})' + r'[^\'"\s,;)\]]*', text)
+        # Every absolute path written in it, however it is spelled: a path through a link (/var/... on macOS,
+        # where the project resolves to /private/var/...) loads the same files, so each is resolved before it is
+        # compared with the project.
+        candidates = [found for found in ABSOLUTE_PATH.findall(text) if os.path.isabs(found)]
         if not entry.name.endswith('.py'):
             candidates += [str(path.parent / line.strip()) for line in text.splitlines()
                            if line.strip() and not line.lstrip().startswith(('#', 'import'))]
     for candidate in candidates:
-        target = Path(candidate).resolve()
+        try:
+            target = Path(candidate).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue    # a link loop or a string no path can be: it loads nothing
         if inside(target, real) and not ignore(target):
             return target
     return None
 
 
-def path_prefixes(root):
-    return '|'.join(re.escape(str(r)) for r in {root, root.resolve()})
+# An absolute path in a .pth file or an editable-install finder (a POSIX path, or a Windows one with a drive), up to
+# a quote, space or separator of the code around it. Not inside a longer word, so a relative path is not cut short.
+ABSOLUTE_PATH = re.compile(r'(?<![\w.~/\\-])(?:[A-Za-z]:[\\/]|/)[^\'"\s,;)\]]*')
 
 
 def dependency_leaks(root, folder):
     """Links, .pth files and editable-install finders in a dependency folder that load code
     from the original project, where a planted fault does not exist."""
     real, top = root.resolve(), (root / folder).resolve()
-    prefixes = path_prefixes(root)
     found = []
     for entry in walk(top):
-        target = leak_target(entry, real, prefixes, lambda t: inside(t, top))
+        target = leak_target(entry, real, lambda t: inside(t, top))
         if target is not None:
             found.append(f'{folder}/{Path(entry.path).relative_to(top)} -> {target.relative_to(real)}')
     return found
@@ -309,7 +315,7 @@ def interpreter_leaks(root, dirs):
     """Editable installs (.pth, .egg-link, __editable__ finders), links and import-path entries of the
     test interpreter that load code from the original project. Folders inside the project are the
     project's own dependency folders, checked by dependency_leaks when the test can reach them."""
-    real, prefixes = root.resolve(), path_prefixes(root)
+    real = root.resolve()
     found, seen = [], set()
     def dependency(path):
         parts = path.relative_to(real).parts[:1]
@@ -324,7 +330,7 @@ def interpreter_leaks(root, dirs):
         except OSError:
             continue
         for entry in listed:
-            target = leak_target(entry, real, prefixes, dependency)
+            target = leak_target(entry, real, dependency)
             if target is not None and target not in seen:
                 seen.add(target)
                 found.append(f'{entry.path} -> {target.relative_to(real)}')
