@@ -3,7 +3,8 @@
 Runs accumulate under `.clickthrough/runs/<run-id>/`. They hold screenshots,
 video, traces and logs that can contain personal or other sensitive data, and
 nothing expires them by itself. Sensitive fields are blurred in the browser
-quick check's videos and masked in its screenshots ([video](video.md)), but the
+quick check's videos and in those of Playwright tests `ct.py run` starts, and
+masked in the quick check's screenshots ([video](video.md)), but the
 rest of each page, the traces and the logs are kept as recorded. `scripts/ct-prune.py` lists and removes old runs.
 
 ## Usage

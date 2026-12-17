@@ -2,8 +2,11 @@
 
 Every journey the browser quick check runs (`ct.py check`, also when
 `ct.py run` starts it as a flow's test) is recorded on video by Playwright,
-one video per actor. Since v2.1 each journey also gets a step timeline, and
-sensitive elements are blurred while the video is recorded.
+one video per actor. So is every browser context of a Playwright test that
+`ct.py run` starts (`npx playwright test FILE`, `playwright test FILE`, and an
+adopted test that runs one): see [Playwright tests](#playwright-tests). Since
+v2.1 each video also gets a step timeline, and sensitive elements are blurred
+while the video is recorded.
 
 The video is private evidence. It shows what the browser showed; it never
 decides a result. A video cannot turn a failed step or a failed receipt into a
@@ -41,12 +44,15 @@ by a few frames. A window runs from just before the step to just after it, befor
 its screenshot. Windows follow step order. A step that did not run has no
 window. The timeline holds no typed text: actions only, never values.
 
-`blurred` is `true` when the blur style was in every actor's page and every
-sensitive element found there was blurred, checked just before and just after
-the step. `sensitive_elements` is how many were found after the step. If a step
-cannot be confirmed (the page could not be asked, or an element was not
-blurred), the journey gets a warning and its video is never put in a shared
-export.
+`blurred` is `true` when, checked just before and just after the step, the
+blur style was in every actor's page and in its shadow roots without having to
+be put back, every sensitive element found there (shadow roots included) was
+blurred, and no page reported a lapse since the check before (see [Blur while
+recording](#blur-while-recording)). `sensitive_elements` is how many were found
+after the step. If a step cannot be confirmed (the page could not be asked, the
+style had been removed, or an element was not blurred), the journey gets a
+warning and its video is never put in a shared export. `blur.lapses` in the
+timeline counts the lapses the pages reported.
 
 The timeline and the video are listed with the other evidence in
 `summary.json` with their SHA-256, so `ct.py verify` reports an edited or
@@ -64,12 +70,68 @@ Editing or deleting the video or the timeline makes the receipt invalid
 file outside the receipt's hashed artifacts is refused the same way.
 
 `ct.py run` links a video for any test that writes a `timeline.json` in this
-form under `CT_EVIDENCE_DIR`, with the videos it names in the same folder. A
-Python Playwright test of your own can use the quick check's helpers from
-`.clickthrough/bin/ct_quick.py`: `blur_init_script(selectors)` for
+form under `CT_EVIDENCE_DIR`, with the videos it names in the same folder. For a
+Playwright test it does this itself ([Playwright tests](#playwright-tests)). A
+Python Playwright test of your own (pytest with Playwright) gets nothing
+automatically; it can use the quick check's helpers from
+`.clickthrough/bin/ct_quick.py`: `context.expose_binding(BLUR_REPORT, ...)`
+with `VideoTimeline.report`, then `blur_init_script(selectors)` for
 `context.add_init_script`, `apply_blur(page, selectors)` before and after each
 step, `masked_screenshot(page, path, selectors)`, and `VideoTimeline` to write
 the file. `sensitive_selectors(sensitive_config(root))` gives the selectors.
+Until it does, the videos it records itself are not blurred: they stay private
+evidence, hashed in the receipt, and no export copies them.
+
+## Playwright tests
+
+When the command `ct.py run` starts runs Playwright Test (`playwright test`,
+also through `npx`, `pnpm exec`, `yarn` or `bunx`, or a wrapper `ct-adopt.py`
+wrote that runs it), `ct.py run` writes a small hook,
+`playwright-video-hook.cjs`, into the attempt folder and adds
+`--require` for it to `NODE_OPTIONS` of the test. The receipt's binding is
+decided before that, from the shell's own environment, as before. The hook does
+nothing until Playwright's own library is loaded; then, through the hooks
+Playwright Test itself uses for its fixtures, for every browser context the test
+opens (the `page` and `context` fixtures and `browser.newContext()`):
+
+- the context records a video into
+  `CT_EVIDENCE_DIR/playwright-video/context-XXXX/`, whatever the test's own
+  `video` option says (a video your configuration asks for is saved there too,
+  and is the same blurred recording);
+- the same blur script as the quick check is added before the context's first
+  page, with the same selectors (defaults and `.clickthrough/config.yaml`; a
+  bad file stops the run before anything runs);
+- when the context closes, every open page is checked once more and
+  `timeline.json` is written next to its videos.
+
+```
+.clickthrough/runs/RUN/evidence/ATTEMPT/playwright-video/context-XXXX/
+  page@<id>.webm     one video per page (actors page-1, page-2, ...)
+  timeline.json
+```
+
+Each step of that timeline is one browser action the test made, named as
+Playwright names it (`page.goto`, `locator.fill`, `Expect "toHaveText"`), never
+with its arguments, with `"result": "done"` or `"failed"` and its window in each
+page's video. `"blurred"` is `true` only when the blur script was added to the
+context, reported from its pages, reported no lapse at any time, and the check
+when the context closed found every sensitive element blurred. With several
+contexts open at once, each action is placed in every open context's timeline.
+The run's result comes from the test and its exit code, as before.
+
+What it does not do for a Playwright test:
+
+- Screenshots the test takes (`page.screenshot`, `toHaveScreenshot`, the
+  `screenshot` option) are not given a `mask`; they show the blur, because the
+  style is in the page. A `toHaveScreenshot` baseline approved outside
+  `ct.py run` differs at the blurred fields: add those fields to the
+  assertion's own `mask`, or approve the baseline under `ct.py run`.
+- A context that is never closed (the worker was killed) gets no timeline; its
+  video is still hashed in the receipt, without a link.
+- Contexts that are not made through Playwright's library loaded by Node (a
+  browser driven over CDP by other code, Python Playwright) are not reached.
+- These videos are never put in a shared export: `ct.py export
+  --from-browser-run` reads quick-check folders only.
 
 ## Blur while recording
 
@@ -81,8 +143,20 @@ element the browser found:
   sheet to every document it opens (frames too) as soon as the document starts.
   The sheet is a constructed style sheet, so a page's Content Security Policy
   does not block it.
-- Before and after each step the sheet is put back if the page replaced it, and
-  every sensitive element is checked to be blurred.
+- The script keeps the sheet in place: a page that sets
+  `document.adoptedStyleSheets` (as Lit and theme code do) keeps the blur sheet
+  in the list; every shadow root the page attaches (open or closed) gets the
+  sheet, and so does every open shadow root found in the page; and before every
+  frame the sheet is put back if it was removed some other way. A put-back is a
+  lapse: the page reports it to the runner, and the step is not confirmed.
+- A field that was a password field and stops being one (a show-password
+  button sets `type="text"`) is marked `data-ct-was-password` and stays
+  blurred and masked.
+- The script also looks at the sensitive elements about five times a second and
+  reports one it finds unblurred as a lapse.
+- Before and after each step the sheet is put back if it is missing, and every
+  sensitive element, in the document and its shadow roots, is checked to be
+  blurred.
 - Every screenshot (`step-N.png`, `failure.png`) uses Playwright's `mask` with the
   same selectors, so those elements are painted over.
 
@@ -94,7 +168,8 @@ Blurred by default:
 | `input[type="email" i]`, `[autocomplete~="email" i]` | email fields |
 | `[autocomplete*="cc-" i]` | card number, name, expiry and code fields (`cc-number`, `cc-csc`, ...) |
 | `[autocomplete~="one-time-code" i]` | one-time codes |
-| `[data-ct-sensitive]` | anything your markup marks, with what is inside it |
+| `[data-ct-sensitive]`, `[data-ct-sensitive] *` | anything your markup marks, with what is inside it (also when the marked element has no box of its own, `display: contents`) |
+| `[data-ct-was-password]` | a field that was a password field (set by the blur script) |
 
 Add your own CSS selectors in `.clickthrough/config.yaml`:
 
@@ -109,18 +184,26 @@ At most 50 selectors, each a CSS selector the browser can read; `{`, `}`, `;`,
 browser cannot read stops the run before any step, with exit 2. The file's hash
 is recorded in `summary.json` under `source_files`, and the selectors used are in
 `summary.json` under `blur` and in each timeline. In Docker mode the selectors
-are read on the host and passed to the run in the container.
+are read on the host and passed to the run in the container; the host's hash of
+the file is put in the final `summary.json` under `source_files`, and the host
+checks that the file did not change during the run.
 
 What it cannot do:
 
-- Elements inside a shadow root are not reached by a document style sheet (the
-  screenshot mask does reach open shadow roots). Mark the host element with
-  `data-ct-sensitive` instead.
+- A closed shadow root that the page's HTML declares (`<template
+  shadowrootmode="closed">`) is not reached: no script can see into it. Mark
+  its host element with `data-ct-sensitive`. Every other shadow root is
+  reached. The screenshot mask reaches open shadow roots only; a closed one
+  still shows the blur in the screenshot, since the style is in the page.
+- A show-password button that replaces the field with a new text field
+  (instead of changing its `type`) is not followed: the new field is a plain
+  text field. Mark it with `data-ct-sensitive`.
 - Text that is not in an element the selectors match, such as an email address
   shown in a paragraph, is not blurred. Mark it with `data-ct-sensitive` or list
   a selector for it.
 - The check before and after each step reads the top document; frames get the
-  style sheet from the init script but are not checked.
+  style sheet and the guard from the init script but are not checked, and the
+  screenshot mask does not reach into frames.
 - A page that sets `filter` on such an element with an inline `!important`
   style overrides the blur. The check after the step then finds it unblurred,
   the step is recorded as `"blurred": false`, and the video is never exported.
@@ -144,7 +227,12 @@ when all of these hold, otherwise the Markdown says why it was withheld:
   step that ran;
 - the video is listed in `summary.json` and still matches its hash.
 
-So a run from before v2.1, an edited video or timeline, or a run where the blur
-could not be confirmed is never shared. The folder must not exist yet; nothing is
-overwritten. A blurred video still shows the rest of the page: review it before
-sharing.
+So a run from before v2.1 or from before the defaults above, an edited video or
+timeline, or a run where the blur could not be confirmed is never shared. The
+folder must not exist yet; nothing is overwritten. A blurred video still shows
+the rest of the page: review it before sharing.
+
+These checks compare the files of the run folder with the hashes in its own
+`summary.json`, which the same person can edit. They stop a mistake, not someone
+who rewrites both the timeline and `summary.json` of their own run; under
+`ct.py run` the receipt and the registry bind the hashes as well.

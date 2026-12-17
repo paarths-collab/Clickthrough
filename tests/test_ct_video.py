@@ -4,7 +4,8 @@ unless asked, and then only blurred ones.
 
 Most tests drive the quick check with the fake browser of test_ct_quick. RealBrowserTests run Chromium through
 Playwright and decode video frames with ffmpeg; they are skipped where Playwright, its Chromium, node or ffmpeg is
-missing (each skip says which).
+missing (each skip says which). PlaywrightTestRunTests run a Playwright test through `ct.py run` with Node's
+Playwright (skipped where it, its Chromium, npx or ffmpeg is missing).
 """
 import hashlib
 import json
@@ -66,7 +67,8 @@ class BlurWhileRecordingTests(unittest.TestCase):
         script = quick.blur_init_script(['#a', '.b c'])
         self.assertTrue(script.startswith('(' + quick.BLUR_SCRIPT + ')('))
         args = json.loads(script[len('(' + quick.BLUR_SCRIPT + ')('):-2])
-        self.assertEqual(args, {'selectors': ['#a', '.b c'], 'style': quick.BLUR_STYLE, 'check': False})
+        self.assertEqual(args, {'selectors': ['#a', '.b c'], 'style': quick.BLUR_STYLE, 'check': False,
+                                'report': quick.BLUR_REPORT})
         self.assertIn('blur(', quick.BLUR_STYLE)
         self.assertIn('adoptedStyleSheets', quick.BLUR_SCRIPT)   # a style sheet a page's CSP does not block
 
@@ -469,6 +471,75 @@ http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
 ''' % (FIELDS,)
 
 
+# A server for one page written by the test (page.html in its working folder).
+PAGE_APP = """
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'ok' if self.path == '/health' else open('page.html', 'rb').read()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain' if self.path == '/health' else 'text/html')
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+"""
+ROW = 'width:520px;height:48px;font:32px monospace;border:0;margin:0;padding:0'
+# What pages do that a document style sheet alone does not survive (repair round 1 of v21/x-video): the page replaces
+# its own style sheets 300 ms after load and after the click, as Lit's adoptStyles(document) or theme code does; web components hold an email
+# field in an open and a password field in a closed shadow root (one replaces the shadow root's sheets too); a
+# show-password button makes the password field a text field; a marked element has no box (display: contents).
+# Rows sit at 60 + 80 n; the plain field is the sharp control. #late appears 1.8 s after the click, so the last step
+# waits, and the page replaces its sheets again inside that step (700 ms after the click).
+TRICKS = {'plain': 60, 'email': 140, 'open': 220, 'closed': 300, 'pw': 380, 'contents': 460}
+TRICKS_PAGE = f"""<!doctype html><html><head><style>.row{{position:absolute;left:40px;{ROW}}}</style></head>
+<body style="margin:0;background:#fff">
+<h1 style="position:absolute;left:40px;top:0;margin:0;font:24px sans-serif">Tricks</h1>
+<input id="plain" class="row" style="top:60px" value="PLAIN 4111 1111 1111">
+<input id="email" class="row" type="email" style="top:140px" value="ada@example.test">
+<x-open class="row" style="top:220px;display:block"></x-open>
+<x-closed class="row" style="top:300px;display:block"></x-closed>
+<input id="pw" class="row" type="password" style="top:380px" value="hunter2hunter2">
+<div data-ct-sensitive style="display:contents"><div class="row" style="top:460px">SSN 123-45-6789</div></div>
+<button id="show" style="position:absolute;left:700px;top:380px">show</button>
+<script>
+customElements.define('x-open', class extends HTMLElement {{
+  connectedCallback() {{
+    const root = this.attachShadow({{mode: 'open'}});
+    const own = new CSSStyleSheet();
+    own.replaceSync('input {{ color: #000 }}');
+    root.adoptedStyleSheets = [own];
+    root.innerHTML = '<input type="email" style="{ROW}" value="shadow@example.test">';
+  }}
+}});
+customElements.define('x-closed', class extends HTMLElement {{
+  connectedCallback() {{
+    const root = this.attachShadow({{mode: 'closed'}});
+    root.innerHTML = '<input type="password" style="{ROW}" value="closedsecret99">';
+  }}
+}});
+const replace = () => {{
+  const own = new CSSStyleSheet();
+  own.replaceSync('h1 {{ color: #000 }}');
+  document.adoptedStyleSheets = [own];
+}};
+const late = () => {{
+  const element = document.createElement('p');
+  element.id = 'late';
+  element.textContent = 'Late';
+  element.style = 'position:absolute;left:700px;top:60px';
+  document.body.appendChild(element);
+}};
+setTimeout(replace, 300);
+document.getElementById('show').onclick = () => {{
+  document.getElementById('pw').type = 'text';
+  setTimeout(replace, 700);
+  setTimeout(late, 1800);
+}};
+</script></body></html>"""
+
+
 REAL_BROWSER_MISSING = missing_for_real_browser()
 
 
@@ -543,6 +614,73 @@ class RealBrowserTests(unittest.TestCase):
                 else:
                     self.assertEqual(rgb, (255, 0, 255))
 
+    def page_project(self, page, steps):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        port = free_port()
+        (root / 'app.py').write_text(PAGE_APP)
+        (root / 'page.html').write_text(page)
+        (root / 'clickthrough.json').write_text(json.dumps(
+            {'version': 1, 'base_url': f'http://127.0.0.1:{port}', 'start': [sys.executable, 'app.py', str(port)],
+             'flows': [{'id': 'F001', 'title': 'tricks', 'steps': steps}]}))
+        return root
+
+    def test_replaced_sheets_shadow_roots_a_shown_password_and_a_boxless_mark_stay_blurred(self):
+        # Before this repair each of these was sharp in the video while the timeline said blurred: true.
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'click', 'selector': '#show'},
+                 {'action': 'text', 'selector': '#late', 'value': 'Late'}]
+        root = self.page_project(TRICKS_PAGE, steps)
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        folder = root / 'out/F001'
+        timeline = json.loads((folder / 'timeline.json').read_text())
+        self.assertEqual([s['blurred'] for s in timeline['steps']], [True, True, True])
+        self.assertEqual(timeline['blur']['lapses'], 0)
+        video = folder / timeline['videos']['user']
+        # Inside the last step's window, which holds the page's second replacement of its sheets (700 ms after the
+        # click that showed the password).
+        last = timeline['steps'][-1]['video']['user']
+        self.assertGreater(last['end_ms'] - last['start_ms'], 1000)
+        for seconds in (last['start_ms'] / 1000 + 0.1, last['end_ms'] / 1000 - 0.6, last['end_ms'] / 1000 - 0.1):
+            raw = self.frame(video, seconds)
+            sharp = self.detail(raw, TRICKS['plain'])
+            self.assertGreater(sharp, 5, f'the plain field should be readable at {seconds:.2f}s')
+            for name, top in TRICKS.items():
+                if name != 'plain':
+                    with self.subTest(field=name, seconds=seconds):
+                        self.assertLess(self.detail(raw, top), sharp / 4)
+        # The screenshots mask what a locator reaches: the open shadow root, the shown password, the boxless mark.
+        shot = root / 'shot.raw'
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', str(folder / 'step-3.png'), '-vf', 'crop=1280:800:0:0',
+                        '-f', 'rawvideo', '-pix_fmt', 'rgb24', str(shot)], check=True, timeout=60)
+        pixels = shot.read_bytes()
+        for name in ('email', 'open', 'pw', 'contents'):
+            y, x = TRICKS[name] + 24, 300
+            with self.subTest(mask=name):
+                self.assertEqual(tuple(pixels[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3]), (255, 0, 255))
+
+    def test_a_sheet_the_page_removes_is_put_back_and_the_step_is_not_confirmed(self):
+        # Emptying the list in place does not go through the setter the blur script keeps the sheet with: the
+        # sheet is put back before the next frame, and the lapse is reported, so the video is never exported.
+        page = TRICKS_PAGE.replace('document.adoptedStyleSheets = [own];', 'document.adoptedStyleSheets.length = 0;')
+        self.assertNotEqual(page, TRICKS_PAGE)
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'click', 'selector': '#show'},
+                 {'action': 'text', 'selector': '#late', 'value': 'Late'}]
+        root = self.page_project(page, steps)
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)      # the video never changes a result
+        timeline = json.loads((root / 'out/F001/timeline.json').read_text())
+        self.assertGreaterEqual(timeline['blur']['lapses'], 1)
+        self.assertFalse(timeline['steps'][-1]['blurred'])
+        summary = json.loads((root / 'out/summary.json').read_text())
+        self.assertIn('could not be confirmed', ' '.join(summary['flows'][0].get('warnings', [])))
+        shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out', 'shared.md',
+                                 '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertFalse((root / 'shared-videos').exists())
+        self.assertIn('Video withheld', (root / 'shared.md').read_text())
+
     def test_a_run_on_sample_app_under_ct_py_run_has_a_video_and_a_timeline_in_step_order(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -601,6 +739,142 @@ class RealBrowserTests(unittest.TestCase):
         numerator, denominator = (int(n) for n in stream['r_frame_rate'].split('/'))
         seconds = int(stream['nb_read_frames']) * denominator / numerator
         self.assertGreaterEqual(seconds + 0.5, windows[-1]['end_ms'] / 1000)
+
+
+
+def playwright_modules():
+    """(the node_modules folder that holds Node's Playwright, None) or (None, why it cannot run here)."""
+    cli = shutil.which('playwright')
+    for tool in ('node', 'npx', 'ffmpeg'):
+        if not shutil.which(tool):
+            return None, f'{tool} is not installed'
+    if not cli or Path(cli).resolve().name != 'cli.js':
+        return None, 'Playwright for Node is not installed (no playwright command)'
+    modules = Path(cli).resolve().parent.parent
+    probe = subprocess.run(['node', '-e', 'require(process.argv[1]).chromium.launch().then(b => b.close())',
+                            str(modules / 'playwright')], capture_output=True, text=True, timeout=120)
+    if probe.returncode:
+        return None, 'Chromium for Node Playwright cannot start: ' + (probe.stderr.strip().splitlines() or ['?'])[-1]
+    return modules, None
+
+
+PLAYWRIGHT_TEST = r"""const { test, expect } = require('playwright/test');
+const fs = require('fs');
+const ROW = 'position:absolute;left:40px;width:520px;height:48px;font:32px monospace;border:0;margin:0;padding:0';
+test('fields', async ({ page }) => {
+  await page.setContent(`<body style="margin:0;background:#fff">
+    <input id="plain" style="top:60px;${ROW}" value="PLAIN 4111 1111 1111">
+    <input id="email" type="email" style="top:140px;${ROW}">
+    <input id="pw" type="password" style="top:220px;${ROW}" value="hunter2hunter2">
+    <div data-ct-sensitive style="top:300px;${ROW}">SSN 123-45-6789</div>
+    <button id="show" style="position:absolute;left:700px;top:220px"
+            onclick="document.getElementById('pw').type = 'text'">show</button></body>`);
+  await page.locator('#email').fill('ada@example.test');
+  await page.locator('#show').click();
+  await page.waitForTimeout(800);
+  await expect(page.locator('#pw')).toHaveValue('hunter2hunter2');
+  fs.writeFileSync(process.env.CT_ASSERTIONS_FILE,
+                   JSON.stringify([{expected: 'fields kept', observed: 'fields kept', passed: true}]));
+});
+"""
+NODE_MODULES, NODE_PLAYWRIGHT_MISSING = playwright_modules()
+
+
+class PlaywrightTestDetectionTests(unittest.TestCase):
+    def test_the_hook_is_loaded_for_playwright_test_runs_only(self):
+        import importlib.util
+        if str(ROOT / 'scripts') not in sys.path:     # ct.py finds ct_core and ct_quick next to itself
+            sys.path.insert(0, str(ROOT / 'scripts'))
+            self.addCleanup(sys.path.remove, str(ROOT / 'scripts'))
+        spec = importlib.util.spec_from_file_location('ct_under_video_test', ROOT / 'scripts/ct.py')
+        ct = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ct)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for command in (['npx', 'playwright', 'test', 'a.spec.js'], ['pnpm', 'exec', 'playwright', 'test', 'a.spec.js'],
+                        ['node_modules/.bin/playwright', 'test', 'a.spec.js', '--project', 'x']):
+            self.assertTrue(ct.runs_playwright_test(root, command, 'a.spec.js'), command)
+        for command in (['python3', 'a.py'], ['npx', 'jest', 'a.spec.js'], ['npx', 'playwright', 'show-report']):
+            self.assertFalse(ct.runs_playwright_test(root, command, 'a.py'), command)
+            self.assertIsNone(ct.playwright_video_hook(root, command, 'a.py'))
+        # An adopted Playwright test: the wrapper ct-adopt.py wrap writes runs `npx playwright test FILE`.
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_video', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        (root / 'tests').mkdir()
+        (root / 'tests/a.spec.js').write_text('// test\n')
+        (root / 'F1.sh').write_text(adopt.wrapper_script({'runner': 'playwright', 'path': 'tests/a.spec.js'}, None,
+                                                         'F1', [], []))
+        self.assertTrue(ct.runs_playwright_test(root, ['bash', 'F1.sh'], 'F1.sh'))
+        (root / 'F2.sh').write_text(adopt.wrapper_script({'runner': 'jest', 'path': 'tests/a.spec.js'}, None,
+                                                         'F2', [], []))
+        self.assertFalse(ct.runs_playwright_test(root, ['bash', 'F2.sh'], 'F2.sh'))
+        hook = ct.playwright_video_hook(root, ['npx', 'playwright', 'test', 'a.spec.js'], 'a.spec.js')
+        self.assertIn(json.dumps(quick.blur_init_script(quick.SENSITIVE_DEFAULTS)), hook)
+        self.assertIn('runBeforeCreateBrowserContext', hook)
+        # The project's own selectors, and a bad config.yaml stops the run before anything runs.
+        (root / '.clickthrough').mkdir()
+        (root / '.clickthrough/config.yaml').write_text('sensitive_selectors: ["#account"]\n')
+        hook = ct.playwright_video_hook(root, ['npx', 'playwright', 'test', 'a.spec.js'], 'a.spec.js')
+        self.assertIn(json.dumps(quick.blur_init_script([*quick.SENSITIVE_DEFAULTS, '#account'])), hook)
+        (root / '.clickthrough/config.yaml').write_text('sensitive_selectors: ["a{b}"]\n')
+        with self.assertRaises(ValueError):
+            ct.playwright_video_hook(root, ['npx', 'playwright', 'test', 'a.spec.js'], 'a.spec.js')
+
+
+@unittest.skipIf(NODE_PLAYWRIGHT_MISSING, NODE_PLAYWRIGHT_MISSING)
+class PlaywrightTestRunTests(unittest.TestCase):
+    """A Playwright test that ct.py run starts (`npx playwright test FILE`) is recorded on video with sensitive
+    elements blurred, and gets a timeline the receipt links."""
+
+    def test_a_playwright_test_run_has_a_blurred_video_and_a_linked_timeline(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / 'node_modules').symlink_to(NODE_MODULES)
+        (root / 'clickthrough-tests').mkdir()
+        (root / 'clickthrough-tests/fields.spec.js').write_text(PLAYWRIGHT_TEST)
+        (root / '.clickthrough').mkdir()
+        registry = {'version': 2, 'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+                    'flows': [{'id': 'F1', 'status': 'untested', 'test_file': 'clickthrough-tests/fields.spec.js'}]}
+        (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry, sort_keys=False))
+        new = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(root)],
+                             cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(new.returncode, 0, new.stderr)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('CT_') and k not in ('NODE_OPTIONS', 'NODE_PATH')}
+        out = subprocess.run([sys.executable, CT, 'run', '--flow', 'F1', '--run-id', Path(new.stdout.strip()).name,
+                              '--target', 'local', '--environment', 'fixture', '--', 'npx', 'playwright', 'test',
+                              'clickthrough-tests/fields.spec.js'],
+                             cwd=root, text=True, capture_output=True, env=env, timeout=300)
+        receipts = list((root / '.clickthrough/runs').glob('*/evidence/*/result.json'))
+        self.assertEqual(len(receipts), 1, out.stdout + out.stderr)
+        receipt = json.loads(receipts[0].read_text())
+        self.assertEqual(receipt['status'], 'pass', out.stdout + out.stderr)
+        [link] = receipt['videos']
+        hashed = {a['path'] for a in receipt['artifacts']}
+        self.assertTrue({link['video'], link['timeline']} <= hashed)
+        timeline = json.loads((root / link['timeline']).read_text())
+        self.assertEqual(timeline['runner'], 'playwright-test')
+        self.assertEqual([s['action'] for s in timeline['steps']],
+                         ['page.setContent', 'locator.fill', 'locator.click', 'page.waitForTimeout',
+                          'Expect "toHaveValue"'])
+        self.assertEqual({(s['result'], s['blurred']) for s in timeline['steps']}, {('done', True)})
+        windows = [s['video']['page-1'] for s in timeline['steps']]
+        for before, after in zip(windows, windows[1:]):
+            self.assertLessEqual(before['start_ms'], before['end_ms'])
+            self.assertLessEqual(before['end_ms'], after['start_ms'])
+        self.assertNotIn('ada@example.test', (root / link['timeline']).read_text())
+        # Frames inside the wait, after the email was typed and the password shown: blurred, the control sharp.
+        wait = windows[3]
+        video = root / link['video']
+        for seconds in (wait['start_ms'] / 1000 + 0.2, wait['end_ms'] / 1000 - 0.2):
+            raw = RealBrowserTests.frame(self, video, seconds, 1280, 720)
+            sharp = RealBrowserTests.detail(raw, 60)
+            self.assertGreater(sharp, 5, f'the plain field should be readable at {seconds:.2f}s')
+            for top in (140, 220, 300):
+                with self.subTest(top=top, seconds=seconds):
+                    self.assertLess(RealBrowserTests.detail(raw, top), sharp / 4)
 
 
 if __name__ == '__main__':

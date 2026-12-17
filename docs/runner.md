@@ -161,6 +161,12 @@ The test must write a nonempty JSON array to `CT_ASSERTIONS_FILE`:
 Generate these observations in the test from actual assertions, never from a
 prewritten success fixture. Use `CT_EVIDENCE_DIR` for screenshots, transcripts,
 traces or video. The runner captures command output and hashes the artifacts.
+When the command runs Playwright Test (`npx playwright test FILE` and the other
+forms below), `ct.py run` also adds a hook to the test's `NODE_OPTIONS` that
+records every browser context on video, with sensitive fields blurred while it
+is recorded, and writes a step timeline next to it in `CT_EVIDENCE_DIR`; the
+receipt hashes and links both ([video](video.md)). Whether the command is bound
+is decided from your shell's environment before the hook is added.
 
 ```bash
 python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \

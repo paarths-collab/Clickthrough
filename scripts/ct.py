@@ -56,7 +56,7 @@ try:
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
-                         explore_problem, video_links)
+                         explore_problem, video_links, adopted_wrapper)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -619,6 +619,8 @@ def main():
         binding_problem, names_test = text_problem, False
         print(f'Clickthrough: warning: {text_problem}, so a pass will not count toward READY. Change '
                   f'{binding_change(text_problem)} as that says ({BINDING_DOC})', file=sys.stderr)
+    # Read before the attempt exists, so a bad .clickthrough/config.yaml stops the run before anything runs.
+    video_hook = playwright_video_hook(root, command, flow.get('test_file'))
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
@@ -640,6 +642,14 @@ def main():
     owner, env = owner_env(env)
     # Under isolation the test gets only the listed variables, and a sandbox profile checked before it starts.
     argv, env = isolation.start(attempt, env, command) if isolation else (command, env)
+    if video_hook is not None:
+        # A Playwright test records each browser context on video with sensitive elements blurred, and a timeline
+        # (docs/video.md): the hook is loaded into its Node processes. Added after isolation chose the variables,
+        # so an isolated test gets it too; the shell's own NODE_OPTIONS still decides the binding, as recorded above.
+        hook = attempt / VIDEO_HOOK
+        hook.write_text(video_hook, encoding='utf-8')
+        env = {**env, 'NODE_OPTIONS': (env.get('NODE_OPTIONS', '') + ' --require '
+                                       + json.dumps(str(hook), ensure_ascii=False)).strip()}
     try:
         # Before the test: each probe's expected state must be absent, or it proves nothing.
         before = ct_probe.run_phase(root, probes, 'before') if probes else {}
@@ -894,6 +904,32 @@ URL_WITH_HOST = re.compile(r'[A-Za-z][\w+.-]*://[^/\s]+')
 # (<local path>[tenant]/page.tsx), or spaced words that go on with a / ((acme-merger)/client/app.js).
 PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)')
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
+
+
+VIDEO_HOOK = 'playwright-video-hook.cjs'
+
+
+def runs_playwright_test(root, command, test_file):
+    """Whether the command runs Playwright Test (`playwright test`, also through npx and the like, or a wrapper
+    ct-adopt.py wrote that runs it)."""
+    def runs(words):
+        names = [Path(str(w)).name for w in words]
+        return any(a == 'playwright' and b == 'test' for a, b in zip(names, names[1:]))
+    if runs(command):
+        return True
+    if test_file and any(Path(str(w)).name == Path(test_file).name for w in command):
+        wrapped = adopted_wrapper(root / test_file)
+        return bool(wrapped) and runs(wrapped[0])
+    return False
+
+
+def playwright_video_hook(root, command, test_file):
+    """The text of the hook that records a Playwright test run on video with sensitive elements blurred
+    (docs/video.md), or None when the command does not run Playwright Test."""
+    if not runs_playwright_test(root, command, test_file):
+        return None
+    from ct_quick import playwright_hook, sensitive_config, sensitive_selectors
+    return playwright_hook(sensitive_selectors(sensitive_config(root)))
 
 
 def blurred_videos(folder, flow):

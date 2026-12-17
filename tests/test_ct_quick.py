@@ -97,8 +97,9 @@ class QuickTests(unittest.TestCase):
             with self.assertRaises(ValueError):       # a project file cannot take the runner's place
                 quick.stage_runner(Path(tmp))
 
-    def docker_main(self, inner_summary, inspect_code=0, docker_missing=False):
-        """main in Docker mode with the docker binary replaced. inner_summary(staged runner path) -> dict or None."""
+    def docker_main(self, inner_summary, inspect_code=0, docker_missing=False, files=None):
+        """main in Docker mode with the docker binary replaced. inner_summary(staged runner path) -> dict or None.
+        files: {project-relative name: text} written into the project first."""
         import os
         calls = []
 
@@ -121,6 +122,9 @@ class QuickTests(unittest.TestCase):
         root = Path(tmp.name).resolve()
         (root / 'clickthrough.json').write_text(json.dumps(config_with(
             [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'x'}])))
+        for name, text in (files or {}).items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
         original, cwd = quick.subprocess.run, Path.cwd()
         quick.subprocess.run = fake_run
         stderr = io.StringIO()
@@ -144,6 +148,18 @@ class QuickTests(unittest.TestCase):
         run = next(c for c in calls if c[:2] == ['docker', 'run'])
         self.assertIn('/project/.clickthrough-runner/ct_quick.py', run)
         self.assertIn('--network=none', run)
+
+    def test_docker_summary_keeps_the_hash_of_the_hosts_sensitive_selectors_file(self):
+        # The container is given the selectors, not the file, so its own summary does not list the file; the host's
+        # hash of .clickthrough/config.yaml is carried over (docs/video.md), as it is for a local run.
+        text = 'sensitive_selectors: ["#account"]\n'
+        current = lambda runner: {'status': 'fail', 'mode': 'local', 'flows': [], 'source_files': {'clickthrough.json': 'x'},
+                                  'runner_sha256': hashlib.sha256(runner.read_bytes()).hexdigest()}
+        code, report, calls = self.docker_main(current, files={quick.SENSITIVE_CONFIG: text})
+        self.assertEqual(report['source_files'][quick.SENSITIVE_CONFIG], hashlib.sha256(text.encode()).hexdigest())
+        self.assertEqual(report['source_files']['clickthrough.json'], 'x')       # the container's own entries stay
+        run = next(c for c in calls if c[:2] == ['docker', 'run'])
+        self.assertEqual(run[-2:], ['--sensitive-selectors', '["#account"]'])
 
     def test_results_from_a_stale_runner_in_the_image_are_refused(self):
         # An image built before a pack update answers with its own older runner: no hash, or another one.
@@ -1143,7 +1159,7 @@ class FakePage:
             self.context.blur_checks.append(arg)
             if self.app.blur_answer is not None:
                 return self.app.blur_answer(self, arg)
-            return {'invalid': [], 'found': 0, 'unblurred': 0}
+            return {'invalid': [], 'found': 0, 'unblurred': 0, 'restored': 0}
         assert expression == quick.FITS_SCRIPT, expression
         if self.app.content_width is None:
             raise RuntimeError('Execution context was destroyed')
@@ -1224,6 +1240,9 @@ class FakeContext:
 
     def add_init_script(self, script):
         self.init_scripts.append(script)
+
+    def expose_binding(self, name, callback):
+        self.bindings = {**getattr(self, 'bindings', {}), name: callback}
 
     def cookies(self):
         return [dict(c) for c in self.jar]
