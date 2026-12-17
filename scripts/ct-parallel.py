@@ -84,7 +84,7 @@ import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import RUNNER_STOP_SECONDS, flow_digest, owner_env, read_registry, stop_owned  # noqa: E402
+from ct_core import RUNNER_STOP_SECONDS, flow_digest, owner_env, poll_held, read_registry, stop_owned  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RANK = {'pass': 0, 'fail': 1, 'error': 2, 'not_run': 2}
@@ -560,7 +560,8 @@ def main():
                     busy.add(job['flow']['serial_group'])
             time.sleep(0.05)
             for job in list(running):
-                if job['process'].poll() is not None:
+                # poll_held: an interrupt inside Popen.poll would leave stop_all waiting on that runner forever.
+                if poll_held(job['process']) is not None:
                     running.remove(job)
                     finish(job, root)
     except BaseException as exc:  # Ctrl-C, SIGTERM, SIGHUP or a bug here: never leave runners behind.

@@ -54,7 +54,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
+                         registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
                          explore_problem)
     CORE_ERROR = None
@@ -655,7 +655,8 @@ def main():
                 process = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=stream,
                                            stderr=subprocess.STDOUT,
                                            start_new_session=True, preexec_fn=unblock_interrupts)
-            code = process.wait(timeout=args.timeout)
+            # Not process.wait: a stop that lands inside Popen's bookkeeping would hang the stop below (wait_held).
+            code = wait_held(process, args.timeout)
             # Processes the test started in its group and left running would outlive the receipt.
             with interrupts_held():
                 if stop_process_group(process.pid):
