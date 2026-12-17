@@ -63,9 +63,10 @@ def _ct_env():
 # One list for the variables every child gets: the one ct-env gives the stack.
 BASE_ENV = _ct_env().BASE_ENV
 # Set by ct.py run itself; always passed. PYTHONPYCACHEPREFIX is the run's own empty bytecode cache: without it
-# an isolated test would read __pycache__ folders, which no receipt hashes.
+# an isolated test would read __pycache__ folders, which no receipt hashes. CT_OWNER_TOKENS marks what the test
+# starts as the run's, so the runner can stop it when the test is stopped (ct_core.OWNER_ENV).
 RUNNER_ENV = ('CT_ASSERTIONS_FILE', 'CT_EVIDENCE_DIR', 'CT_RECORD', 'CT_FLOW_ID', 'CT_TARGET', 'CT_BASE_URL',
-              'PYTHONPYCACHEPREFIX')
+              'PYTHONPYCACHEPREFIX', 'CT_OWNER_TOKENS')
 # Added inside the process by macOS (__CF_USER_TEXT_ENCODING) and by Python's locale handling (LC_CTYPE).
 PLATFORM_ENV = ('__CF_USER_TEXT_ENCODING', 'LC_CTYPE')
 VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')

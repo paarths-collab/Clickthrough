@@ -160,7 +160,11 @@ The test command needs `{test_file}` or `{flow_id}`, checked at start.
   pidfile daemon, install a launchd, systemd or Task Scheduler unit, start at
   login, or start from `install.sh` or any hook. It runs only while someone
   keeps it running, and stops on Ctrl-C, SIGTERM or a closed terminal. Stopping
-  it stops its batch: no runner or test process is left behind.
+  it stops its batch, and a superseded batch is stopped the same way: no
+  runner, test, or process a test started (an app server in a session of its
+  own) is left behind (`docs/parallel.md`, "Ctrl-C"). A batch still running
+  33 seconds after SIGTERM is killed, and the watcher then stops whatever
+  still carries its `CT_OWNER_TOKENS` token; nothing else is signalled.
 - The target is always `local`. Run `ct-parallel.py` by hand for staging or
   production.
 - It never starts, seeds or resets the stack. If the stack is down, flows fail

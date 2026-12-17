@@ -2392,6 +2392,109 @@ def stop_process_group(pgid, rounds=250):
     return found
 
 
+# How long a stopped test (or a runner, or a batch) is given to stop what it started before it is killed. The
+# quick check needs up to 2 x 3 s to stop its app's process group, so the test gets more than that.
+TEST_STOP_SECONDS = 10
+# How long a process the run started and something left behind gets after SIGTERM before SIGKILL.
+OWNED_STOP_SECONDS = 3
+# A runner (ct.py run) stopping its test and then what that test left behind: the most ct-parallel waits for one.
+RUNNER_STOP_SECONDS = TEST_STOP_SECONDS + OWNED_STOP_SECONDS + 10
+# Lists the owner token of every Clickthrough tool between a process and the terminal, separated by commas. Each
+# process inherits it, so a process that left its parent's process group (a server the quick check starts in a
+# session of its own, a daemon) is still known to belong to the run; a process that does not carry the token is
+# never stopped by the sweep.
+OWNER_ENV = 'CT_OWNER_TOKENS'
+
+
+def owner_env(env):
+    """(token, env with a new owner token added to OWNER_ENV) for the children a tool starts."""
+    import uuid
+    token = 'ct-' + uuid.uuid4().hex
+    inherited = [t for t in (env.get(OWNER_ENV) or '').split(',') if t]
+    return token, {**env, OWNER_ENV: ','.join([*inherited, token])}
+
+
+def _environ_lists(token, entries):
+    prefix = OWNER_ENV.encode() + b'='
+    return any(entry.startswith(prefix) and token.encode() in entry[len(prefix):].split(b',') for entry in entries)
+
+
+def owned_processes(token):
+    """The pids of the running processes whose environment carries `token` in OWNER_ENV, this process excluded.
+    Linux reads /proc/PID/environ; elsewhere `ps -E` (macOS shows the environment after the command). A process
+    whose environment cannot be read is not listed: when in doubt nothing is stopped."""
+    found = []
+    me = os.getpid()
+    proc = Path('/proc')
+    if (proc / 'self/environ').exists():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit() or int(entry.name) == me:
+                continue
+            try:
+                entries = (entry / 'environ').read_bytes().split(b'\0')
+            except OSError:
+                continue
+            if _environ_lists(token, entries):
+                found.append(int(entry.name))
+        return found
+    try:
+        listing = subprocess.run(['ps', '-axwwE', '-o', 'pid=,command='], capture_output=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return found
+    for line in listing.splitlines():
+        pid, _, rest = line.strip().partition(b' ')
+        if pid.isdigit() and int(pid) != me and _environ_lists(token, rest.split(b' ')):
+            found.append(int(pid))
+    return found
+
+
+def stop_owned(token, seconds=OWNED_STOP_SECONDS):
+    """Stop every process that carries this owner token (see owned_processes): SIGTERM, then SIGKILL whatever is
+    still running after `seconds`. Returns the pids that were found running. Nothing else is signalled."""
+    import signal
+    import time
+    found = owned_processes(token)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        left = owned_processes(token)
+        if not left:
+            break
+        for pid in left:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + seconds
+        while owned_processes(token) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    return found
+
+
+def stop_group_gracefully(process, seconds=TEST_STOP_SECONDS):
+    """Stop a child that leads its own process group: SIGTERM to the group, so whatever it started can be stopped
+    by it, then SIGKILL to whatever is left after `seconds` (until the group is empty). Waits for the leader."""
+    import signal
+    import time
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            try:
+                os.killpg(process.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+        time.sleep(0.05)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    process.wait()
+    # Repeated: a child forked while the first signal landed can survive it.
+    stop_process_group(process.pid)
+
+
 class UnsafeEdit(ValueError):
     pass
 

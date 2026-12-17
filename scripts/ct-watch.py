@@ -61,7 +61,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import atomic_json, read_registry  # noqa: E402
+from ct_core import RUNNER_STOP_SECONDS, atomic_json, owner_env, read_registry, stop_owned  # noqa: E402
 import ct_changes  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -177,6 +177,8 @@ class Watcher:
         self.previous_during = set()
         self.process = None
         self.stopped_batch = False
+        # Marks every process a batch starts, at any depth, so stop_batch can find what a forced batch left behind.
+        self.owner, self.env = owner_env(dict(os.environ))
 
     # -- output ---------------------------------------------------------
     def emit(self, record):
@@ -263,7 +265,7 @@ class Watcher:
             + (': ' + ', '.join(map(str, flows)) if flows else '') + f' in run {run_id}')
         with open(folder / 'batch.out', 'w') as out, open(folder / 'batch.err', 'w') as err:
             self.process = subprocess.Popen(argv, cwd=self.root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                            stdout=out, stderr=err, text=True, start_new_session=True)
+                                            stdout=out, stderr=err, text=True, start_new_session=True, env=self.env)
         atomic_json(self.status_path, {'version': 1, 'cycle': self.cycle + 1, 'started_at': started,
                                        'trigger': trigger, 'mode': self.mode, 'outcome': 'running',
                                        'batch': {'pid': self.process.pid, 'run_id': run_id, 'flows': flows,
@@ -303,7 +305,8 @@ class Watcher:
                            run_id=run_id, batch=batch, gate=gate), code
 
     def stop_batch(self):
-        """Stop a running ct-parallel (it stops its runners), then force its process group."""
+        """Stop a running ct-parallel (it stops its runners), then force its process group, then stop what a forced
+        batch left behind: only processes carrying this watcher's owner token."""
         process = self.process
         if process is None or process.poll() is not None:
             return
@@ -313,13 +316,14 @@ class Watcher:
         except (ProcessLookupError, PermissionError):
             pass
         try:
-            process.wait(timeout=25)
+            process.wait(timeout=RUNNER_STOP_SECONDS + 10)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
             process.wait()
+        stop_owned(self.owner)
 
     # -- the loop -------------------------------------------------------
     def after_batch(self, record, trigger_scan):
