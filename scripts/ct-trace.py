@@ -58,11 +58,18 @@ class AssertionsFileError(InputError):
 
 
 def load_trace(path):
-    events = []
     try:
-        lines = Path(path).read_text(encoding='utf-8').splitlines()
+        data = Path(path).read_bytes()
     except OSError as exc:
         raise InputError(f'cannot read trace: {exc.strerror}')
+    return parse_trace(data)
+
+
+def parse_trace(data):
+    """The events of a trace given as its bytes (so a caller can check exactly the bytes it hashed)."""
+    events = []
+    try:
+        lines = data.decode('utf-8').splitlines()
     except UnicodeDecodeError:
         raise InputError('trace is not UTF-8 text')
     for number, line in enumerate(lines, 1):

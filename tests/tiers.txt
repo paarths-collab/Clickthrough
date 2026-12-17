@@ -77,6 +77,7 @@ slow test_ct_mcp
 slow test_ct_mutate
 slow test_ct_parallel
 slow test_ct_probe
+slow test_ct_receipt_fail_closed
 slow test_ct_record
 slow test_ct_redaction_corpus
 slow test_ct_redaction_never_worse
@@ -86,6 +87,7 @@ slow test_ct_review_gate
 slow test_ct_run_all
 slow test_ct_run_receipt
 slow test_ct_trace
+slow test_ct_trace_file_after_run
 slow test_integrations
 slow test_run_cohort
 slow test_score_run

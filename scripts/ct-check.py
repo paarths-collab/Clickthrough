@@ -350,7 +350,9 @@ def probe_outcome(root, flow):
         return "its receipt cannot be read", []
     if not isinstance(receipt, dict):
         return "its receipt cannot be read", []
-    if receipt.get("evidence_source", "executed") == AGENT_REPORTED:
+    if "evidence_source" not in receipt:
+        return "its receipt has no evidence_source; rerun the flow with ct.py run", []
+    if receipt.get("evidence_source") != EXECUTED:
         return "agent-reported pass: no runner probe ran", []
     checks = receipt.get("outcome_checks")
     if not isinstance(checks, dict) or checks.get("checked_by") != "runner" or not isinstance(checks.get("probes"), list):

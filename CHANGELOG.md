@@ -319,6 +319,60 @@ An agent-reported receipt (`ct.py record`) is compared the same way with the
 or status differ from those observations is invalid evidence, so a failing walk
 edited into a pass is no longer READY under `--accept-agent-reported`.
 
+Receipt evidence fails closed. A receipt with no `evidence_source` is invalid
+("rerun the flow"), not read as executed. Deleting a kept file together with
+its artifact entry no longer skips the comparison: a receipt `ct.py run` wrote
+must keep `output.txt`, and `assertions.json` unless it records that the test
+wrote none, and an agent-reported receipt must keep `observations.json`. The
+exit code in `output.txt` is compared before anything else.
+Every field of the test's own assertions is compared, so `case_ids`,
+`check_ids` or `flag` edited in `result.json` make it invalid; the runner's probe
+assertions and `outcome_checks` are compared with the hashed `probes.json`, and
+its trace-rule assertions and `trace_checks` with the rules rerun against the
+trace in the receipt folder. A receipt whose `assertions.json` is missing must
+record exactly the one failed assertion `ct.py run` writes then (no `outcome`),
+and the exit-code assertion may carry nothing but `expected`, `observed` and
+`passed`. An `exit_code` that is not a whole number (`0.0`, `false`) is invalid
+rather than read as 0, and `loosened_by` edits are caught like `flag`; runner
+probe assertions dropped together with `outcome_checks` are still compared with
+the `probes.json` the runner kept, and runner assertions appended with nothing
+recorded behind them are invalid. `ct.py run` writes the trace rules (with the
+rules hash) and probes it checks into `output.txt` before the test starts, so
+trace-rule or probe results dropped from `result.json` (with `probes.json` and
+its listing deleted too), or a forged rules hash that would skip the
+recompute, make the receipt invalid in the history as well as at the gate.
+Runner trace-rule or probe results (with `trace_checks`, `outcome_checks` or a
+runner `probes.json`) in a receipt whose `output.txt` does not record that the
+runner checked them are invalid too, so appending them to a flow without
+`trace_rules` or probes no longer adds `case_ids` nobody observed. Those
+lines end with one `ct.py run` always writes, `Clickthrough: the test output
+follows`, and count only before it, so a test that prints a runner line itself
+does not back appended runner results. The test's output is appended to
+`output.txt`, and a test that rewrites the runner lines anyway (seeking its
+stdout or opening the file by path) gets them written again and its run
+recorded as a failure that `result.json` must keep; and the gate refuses runner trace-rule
+or probe results for a flow that declares no `trace_rules`, or no probes or
+claims, even with `output.txt` rewritten and rehashed. Receipts recorded before
+`output.txt` carried those lines and that hold runner results are therefore
+invalid evidence: rerun those flows. After checking trace rules, `ct.py run` ends
+`output.txt` with the sha256 of the trace bytes it checked them against (read
+once, so a trace swapped during the check cannot be hashed in place of the one
+checked; `null` when there was no regular file to read) and whether it checked
+the rules at all, and keeps both as `trace_checks.trace_sha256` and
+`trace_checks.checked`. Where the rules were not checked (the rules file
+changed, went missing or was refused during the run), the runner's one "no
+trace rule was checked" failure is the only trace result a receipt may hold,
+even with the rules file put back. A trace file written after a run that wrote none,
+removed, changed or swapped for another file, a folder or a link makes the
+receipt invalid, so a run whose test wrote no trace can no longer be edited
+into a recomputed pass; this also binds a trace whose extension is not hashed
+among the artifacts (`.ndjson`). A trace the test writes as a link is not read:
+it is a failed trace-rule check. Receipts with trace rules recorded before this
+line was written are invalid evidence: rerun those flows.
+A timed-out run's "test command completes within --timeout" failure, which
+`ct.py run` appends first among its own assertions, is accepted only with exit
+code 124.
+
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A
 flow's own test, or a helper it imports, that labels a failure `not_checked`

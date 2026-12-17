@@ -166,12 +166,13 @@ class RecordTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def write(self, name, receipt, files=()):
-        """A receipt in its own folder; files: {name in that folder: JSON}, each listed among the artifacts."""
+        """A receipt in its own folder; files: {name in that folder: JSON, or text when a str}, each listed among
+        the artifacts."""
         folder = Path('.clickthrough/runs/run-1/evidence') / name
         (self.root / folder).mkdir(parents=True)
         receipt = dict(receipt, artifacts=[])
         for fname, data in dict(files).items():
-            (self.root / folder / fname).write_text(json.dumps(data))
+            (self.root / folder / fname).write_text(data if isinstance(data, str) else json.dumps(data))
             receipt['artifacts'].append({'path': str(folder / fname), 'sha256': '0' * 64})
         (self.root / folder / 'result.json').write_text(json.dumps(receipt))
         return str(folder / 'result.json')
@@ -203,10 +204,12 @@ class RecordTest(unittest.TestCase):
 
     def test_an_executed_receipt_that_disagrees_with_its_assertions_json_is_refused(self):
         wrote = [self.said('saved value is correct', 'correct')]
-        receipt = {'evidence_source': 'executed', 'exit_code': 0, 'assertions': wrote}
-        self.assertEqual(self.record('att1', receipt, {'assertions.json': wrote})['assertions'], wrote)
+        # Next to the receipt, what ct.py run keeps: the test's assertions.json and output.txt with the exit code.
+        kept = {'assertions.json': wrote, 'output.txt': 'Clickthrough: the command exited with code 0\n'}
+        receipt = {'evidence_source': 'executed', 'exit_code': 0, 'status': 'pass', 'assertions': wrote}
+        self.assertEqual(self.record('att1', receipt, kept)['assertions'], wrote)
         edited = dict(receipt, assertions=[self.said('saved value is correct', 'edited afterwards')])
-        found, why = ct_compare.recorded(self.root, self.write('att2', edited, {'assertions.json': wrote}))
+        found, why = ct_compare.recorded(self.root, self.write('att2', edited, kept))
         self.assertIsNone(found)
         self.assertIn('its result.json does not match what its run recorded', why)
         self.assertIn('assertion 1 in result.json is not the one the test wrote', why)

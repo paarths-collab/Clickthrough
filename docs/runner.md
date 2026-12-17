@@ -588,22 +588,120 @@ The assertions the test wrote stay next to the receipt in `assertions.json`,
 hashed among its artifacts, and `output.txt` ends with the command's exit
 code. The gate and `ct-history.py` compare `result.json` with both: the runner
 only copies the test's assertions (dropping a `not_checked` outcome the quick
-check did not report), replaces an unusable file with one failed assertion, and
-appends assertions with `source: "runner"` and the failed exit-code assertion.
-Any other difference in count, expectation, observation, outcome or pass, or
-an exit code other than the one `output.txt` records, makes the receipt
-invalid evidence: an error for the flow's current receipt, and never a pass in
-the history. A failing receipt edited this way still counts as a failure,
-because its `assertions.json` says so. A receipt folder with no
-`assertions.json` (agent-reported walks) is not compared; deleting that file
-together with its artifact entry is a consistent forgery, which only the
-ledger and the guard catch.
+check did not report), replaces an unusable file with one failed assertion
+that has only `expected`, `observed` and `passed`, and appends assertions with
+`source: "runner"` and, when every assertion passed but the command did not
+exit 0, the failed exit-code assertion (again with only those three fields).
+Every field of the test's own assertions is compared, so `case_ids`,
+`check_ids`, `flag` and `outcome` edited in `result.json` show as well. The
+runner's own assertions are compared with what the runner recorded: probe
+results with the hashed `probes.json`, which `outcome_checks` must equal
+(`docs/outcome-checks.md`), and trace-rule results with the rules recomputed
+against the trace file in the receipt folder, which `trace_checks` must sum up.
+The status must be the one the exit code and assertions make. Any other
+difference, or an exit code other than the one `output.txt` records, makes the
+receipt invalid evidence: an error for the flow's current receipt, and never a
+pass in the history. A failing receipt edited this way still counts as a
+failure, because its `assertions.json` says so. Deleting a file does not skip
+the comparison: `ct.py run` always hashes `output.txt`, always keeps
+`assertions.json` unless the test wrote none (which it records as exactly one
+failed assertion, with no `outcome`), and keeps `probes.json` with every
+receipt that has probe results, so a receipt whose folder lacks one of them,
+or whose artifacts do not list it, is invalid evidence too. Dropping the probe
+assertions together with `outcome_checks` does not skip the probe comparison
+either: a `probes.json` the runner wrote (`checked_by: runner`) in the receipt
+folder is compared whatever `result.json` says, so a test should not write a
+file of that name and shape itself. `ct.py run` also writes what it checks
+itself into `output.txt`, right after the `Command:` line and before the test
+writes anything: one line with the trace rules file, trace file and rules hash
+when the flow declares `trace_rules`, one line when probes run, and always a
+last line, `Clickthrough: the test output follows`, after which the test's own
+output starts. Runner lines count only when that last line follows them, so a
+test that prints a runner line itself (its output comes after the end line)
+does not make its run look checked. The test's output is appended to
+`output.txt`, so seeking its stdout back to the start writes after the runner's
+lines too; and after the test exits `ct.py run` checks that the file still
+starts with exactly the lines it wrote. A test that rewrote them (by opening
+`output.txt` by path, for instance) gets them written again, with
+`Clickthrough: the test rewrote the runner lines above; ct.py run wrote them
+again` before the end line and everything the file held kept after it, and its
+run is recorded as a failure (`the runner lines in output.txt stay as ct.py run
+wrote them`), which `result.json` must keep: dropping it, or adding it to a run
+whose `output.txt` does not say so, makes the receipt invalid evidence. A file
+the runner sees changed again while it hashes it is not accepted as a result.
+When the flow declares `trace_rules`, the last line `ct.py run` writes to
+`output.txt`, after the trace-rule check, records the sha256 of the trace
+bytes it checked the rules against (the trace is read once, so the bytes
+checked are the bytes hashed), or `null` when there was no regular file to
+read (none written, a folder, a link), and whether it checked the rules at
+all: `Clickthrough: the runner checked the trace file {"checked": ...,
+"file": ..., "sha256": ...}`. `trace_checks.trace_sha256` and
+`trace_checks.checked` must say the same, and the trace file in the receipt
+folder must still have that hash (or still be no regular file). Where the
+rules were not checked (no trace, a rules file that changed, went missing or
+was refused during the run), the one failed "no trace rule was checked" result
+is the only trace-rule result the receipt may hold, even if the rules file is
+put back afterwards. A trace written after a run whose test
+wrote none, or one removed, changed or swapped for another file, a folder or a
+link after the run, makes the receipt invalid evidence, whatever its extension;
+so does a receipt with trace rules whose `output.txt` lacks that last line
+(recorded before it was written): rerun the flow. A run whose `output.txt` no
+longer ends with that line when `ct.py run` hashes it is not accepted as a
+result.
+Those results must then be in
+`result.json`: a receipt whose `trace_checks` were
+dropped or name another rules hash, or whose probe results were dropped with
+`probes.json` deleted and unlisted too, is invalid evidence. Runner results
+need those lines as well: runner trace-rule results or `trace_checks` in a
+receipt whose `output.txt` names no trace rules, or runner probe results,
+`outcome_checks` or a runner `probes.json` in one whose `output.txt` names no
+probes, are invalid evidence, whatever rules, trace or `probes.json` sit in
+the receipt folder (listed among the artifacts or not). So a flow without
+`trace_rules` or probes cannot gain runner results, or the `case_ids` they
+carry, after the run. The gate also checks them against the flow the receipt is
+bound to (`flow_sha256` pins `trace_rules`, `probes`, `persisted` and
+`side_effects`): runner trace-rule results or `trace_checks` for a flow without
+`trace_rules`, or for other rules or trace files than it declares, and runner
+probe results or `outcome_checks` for a flow with no probes or claims, are
+invalid evidence even with `output.txt` rewritten and rehashed to match. Trace-rule results
+are recomputed from the copy of the rules file `ct.py run` keeps in the receipt
+folder (`runner-trace-rules.txt`, hashed among the artifacts) when it has the
+recorded rules hash, so editing or deleting the project's rules file after the
+run does not skip the comparison. A receipt without such a copy (recorded before
+it was kept, or with the copy removed) is recomputed from the project's rules
+file while that still has the recorded hash; otherwise passing trace-rule
+results cannot be recomputed and the receipt is invalid evidence (failing ones
+stay as recorded). The exit code is compared before anything
+else, and must be the whole number `ct.py run` records: `0.0` or `false` is an
+edited receipt, not exit 0. A receipt with no `evidence_source` is invalid
+rather than read as executed: rerun the flow. Agent-reported walks are compared
+with their `observations.json` instead (`docs/native-evidence.md`).
+What is not detected: a consistent forgery, where `result.json` and the files
+it is compared with (`assertions.json`, `output.txt`, `probes.json`, the trace)
+are rewritten together with recomputed hashes, which only the ledger, review
+and the guard catch (the gate still refuses runner results of a kind the flow
+does not declare, as above, but `ct-history.py` and the run comparison (`ct.py status --compare`)
+read receipts without the flow they ran against and do not); a genuine
+`output.txt` from another run of the same flow put in place of the receipt's
+own, with its rules copy and trace, and rehashed (nothing compares its
+`Command:` line with the receipt's `command`); a process the test left running
+outside its process group that rewrites `output.txt` after `ct.py run` has
+hashed it (the receipt is then invalid, not a forged pass, so a failure can
+drop out of the history that way); and, in receipts
+recorded before `output.txt` named the runner's own checks (and ended them
+with the end line), trace-rule results
+dropped together with `trace_checks`, and probe results dropped together with
+`probes.json` and its listing, which only the gate's `trace_rules` and
+`probes` checks of the flow's current receipt refuse. Such a receipt whose
+runner results are still there is invalid evidence (nothing the run hashed
+says the runner checked them): rerun the flow.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test, exits 130 and
 records no result. The runner sends SIGTERM to the test's whole process group
 first, so a test can stop what it started (the quick check stops its app),
 and SIGKILL to whatever is left after 10 seconds. `--timeout` stops the test
 the same way; the receipt then records exit 124 and a failing assertion "test
-command completes within --timeout" with `source: "runner"`. Every process
+command completes within --timeout" with `source: "runner"`, first among the
+runner's own assertions; the comparison accepts it only with exit code 124. Every process
 the test starts carries this run's token in `CT_OWNER_TOKENS`, also one in a session of its own (the
 quick check's app, a daemon): when the test ends or is stopped, whatever still
 carries the token gets SIGTERM, then SIGKILL after 3 seconds, and `output.txt`
@@ -630,9 +728,14 @@ FILE, file: NAME}`: a `ct-trace.py` rules file in the project, and the name of
 the trace file the test writes to `CT_EVIDENCE_DIR`. After the test, `ct.py run`
 checks the rules against that trace itself and adds one assertion per rule with
 `source: "runner"`, so a test that stops calling `ct-trace.py check` cannot drop
-them. A missing or invalid trace, a rules file that changed while the test ran,
-or a rule not exercised is a failed assertion. The receipt records
-`trace_checks` with the hash of the rules file, and `trace_rules` is part of the
+them. A missing or invalid trace, a trace written as a link (only a regular
+file is read), a rules file that changed while the test ran, or a rule not
+exercised is a failed assertion. The receipt records `trace_checks` with the
+hash of the rules file and of the trace file checked (`trace_sha256`) and
+whether the rules were checked (`checked`), both also on the last line of
+`output.txt` (see above), the rules checked are kept as
+`runner-trace-rules.txt` in the receipt folder (so the trace file may not have
+that name), and `trace_rules` is part of the
 flow digest (only when declared). (`trace` is a different field: the note on a
 flow traced in code.)
 

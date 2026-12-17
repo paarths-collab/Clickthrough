@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import stat
 import subprocess
 import tempfile
 import unicodedata
@@ -69,9 +70,11 @@ ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov', '.zi
 # pack those without looking. They are still accepted as supporting artifacts.
 CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov'}
 _MP4_BOXES = (b'ftyp', b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot')
-# Every receipt says where its observations came from. Receipts without the
-# label were written by `ct.py run` and are read as executed.
+# Every receipt says where its observations came from. A receipt without the label (one from before it
+# existed, or one edited since) is invalid, never read as executed: nothing says the runner ran it.
 EXECUTED, AGENT_REPORTED = 'executed', 'agent_reported'
+MISSING_SOURCE = ('result has no evidence_source, so nothing says whether ct.py run executed it or an agent '
+                  'reported it; rerun the flow with ct.py run (or record the walk again with ct.py record)')
 # The targets ct.py run and record accept; a receipt names one of them.
 RUN_TARGETS = ('local', 'staging', 'production')
 SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[-_]?key', re.I)
@@ -1689,34 +1692,241 @@ def trace_rules_problem(flow):
     name = spec.get('file') if isinstance(spec, dict) else None
     if not isinstance(spec, dict) or set(spec) - {'rules', 'file'} or not isinstance(spec.get('rules'), str) \
             or not spec['rules'].strip() or not isinstance(name, str) or not name.strip() \
-            or '/' in name or '\\' in name or name in ('.', '..'):
+            or '/' in name or '\\' in name or name in ('.', '..', TRACE_RULES_COPY):
         return (f"flow {flow.get('id')}: trace_rules must be {{rules: <ct-trace rules file in the project>, "
-                "file: <name of the trace file the test writes in CT_EVIDENCE_DIR>}")
+                f"file: <name of the trace file the test writes in CT_EVIDENCE_DIR, not {TRACE_RULES_COPY}>}}")
     return None
 
 
-def run_trace_rules(root, spec, evidence_dir, rules_sha256):
+# ct.py run keeps the rules file it checked in the attempt folder under this name (a .txt, so hashed among the
+# artifacts), and a receipt's trace-rule results are recomputed from that copy: editing or deleting the rules file
+# in the project afterwards does not stop the comparison.
+TRACE_RULES_COPY = 'runner-trace-rules.txt'
+
+
+def run_trace_rules(root, spec, evidence_dir, rules_sha256, rules_path=None, keep_copy=True):
     """Check a flow's trace rules against the trace its test wrote. Returns (assertions, trace_checks).
 
     The assertions carry source "runner". A missing or invalid trace or rules file, or a rules file
-    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion."""
+    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion.
+    With keep_copy, the rules checked are kept as evidence_dir/TRACE_RULES_COPY (removed when they cannot be
+    read). rules_path, when given, is read instead of the project's rules file (a kept copy).
+
+    The trace is read once (read_trace_file): the rules are checked against exactly the bytes whose sha256
+    trace_checks records as trace_sha256 (None when there was no regular file to read), so a process that swaps
+    the file during the check cannot leave one trace checked and another hashed. trace_checks.checked records
+    whether the rules were checked at all: when not, the one failed assertion is all there is."""
     import importlib.util
     spec_ = importlib.util.spec_from_file_location('ct_trace', Path(__file__).resolve().parent / 'ct-trace.py')
     tool = importlib.util.module_from_spec(spec_)
     spec_.loader.exec_module(tool)
     expected = (f"[trace rules {spec['rules']}] the test writes the trace {spec['file']} to CT_EVIDENCE_DIR "
                 'and every rule is checked')
+    copy = Path(evidence_dir) / TRACE_RULES_COPY
+    data_, trace_error = read_trace_file(Path(evidence_dir) / spec['file'])
+    trace_sha256 = hashlib.sha256(data_).hexdigest() if data_ is not None else None
+    checked = False
     try:
-        rules_path = local_file(root, spec['rules'])
-        if digest(rules_path) != rules_sha256:
+        if keep_copy and os.path.lexists(copy):
+            copy.unlink()  # a file of this name the test wrote is not the runner's copy
+        source = Path(rules_path) if rules_path is not None else local_file(root, spec['rules'])
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != rules_sha256:
             raise tool.InputError('the rules file changed while the test ran')
-        results = tool.evaluate(tool.load_rules(str(rules_path)), tool.load_trace(str(Path(evidence_dir) / spec['file'])))
+        if data_ is None:
+            raise tool.InputError(trace_error)
+        if keep_copy:
+            copy.write_bytes(data)
+        results = tool.evaluate(tool.load_rules(str(copy if keep_copy else source)), tool.parse_trace(data_))
+        checked = True
     except (tool.InputError, ValueError, OSError) as exc:
         results = [{'expected': expected, 'observed': f'{exc}; no trace rule was checked', 'passed': False}]
     assertions = [{**r, 'source': 'runner'} for r in results]
     return assertions, {'checked_by': 'runner', 'rules': spec['rules'], 'rules_sha256': rules_sha256,
                         'file': spec['file'], 'rules_checked': sum(1 for r in results if 'rule' in r),
-                        'passed': all(a['passed'] for a in assertions)}
+                        'passed': all(a['passed'] for a in assertions), 'checked': checked,
+                        'trace_sha256': trace_sha256}
+
+
+def read_trace_file(path):
+    """(bytes, None) for the regular file at path, read once and not through a link; else (None, why not)."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as exc:
+        return None, f'cannot read trace: {exc.strerror}'
+    if stat.S_ISLNK(mode):
+        return None, f'the trace {os.path.basename(path)} is a link, not a file the test wrote'
+    if not stat.S_ISREG(mode):
+        return None, 'cannot read trace: not a regular file'
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except OSError as exc:
+        return None, f'cannot read trace: {exc.strerror}'
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, 'cannot read trace: not a regular file'
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b''.join(chunks), None
+    except OSError as exc:
+        return None, f'cannot read trace: {exc.strerror}'
+    finally:
+        os.close(fd)
+
+
+# ct.py run writes what it checks itself after the test into output.txt, right after the Command line and before
+# the test writes anything: the trace rules with the hash of the rules file, and whether probes run. output.txt is
+# hashed among the artifacts, so a receipt cannot drop these results, or claim another rules hash, by editing
+# result.json alone (recorded_assertions_problem), nor add runner results the runner never recorded checking.
+# Receipts recorded before this have no such lines, so runner results in them are not taken as evidence.
+TRACE_HEADER = 'Clickthrough: the runner checks trace rules '
+PROBES_HEADER = 'Clickthrough: the runner checks probes and keeps their results in probes.json'
+# Always the last runner line, even when the runner checks nothing itself: the test's output starts after it, so a
+# test that prints TRACE_HEADER or PROBES_HEADER cannot pass its line off as the runner's (runner_checks_declared).
+RUNNER_END = 'Clickthrough: the test output follows'
+# The test's stdout is output.txt, which it can also open by path or seek back in: ct.py run compares the file's
+# start with what it wrote once the test is done and, when the test rewrote it, writes its own lines again with this
+# one before RUNNER_END, keeps what the file held after them, and records REWRITTEN_ASSERTION as a failure.
+RUNNER_LINES_REWRITTEN = 'Clickthrough: the test rewrote the runner lines above; ct.py run wrote them again'
+# The failure ct.py run appends first among its own when it stopped the command at --timeout (exit code 124).
+TIMEOUT_ASSERTION = re.compile(r'test command completes within --timeout \S+ s')
+TIMEOUT_OBSERVED = 'timed out; the command was stopped'
+
+
+def timeout_assertion(assertion):
+    """Whether this is exactly the failure ct.py run records when it stopped the command at --timeout."""
+    return isinstance(assertion, dict) and TIMEOUT_ASSERTION.fullmatch(str(assertion.get('expected'))) is not None \
+        and assertion == {'expected': assertion['expected'], 'observed': TIMEOUT_OBSERVED, 'passed': False,
+                          'source': 'runner'}
+
+
+REWRITTEN_ASSERTION = {'expected': 'the runner lines in output.txt stay as ct.py run wrote them',
+                       'observed': 'the test rewrote them', 'passed': False}
+
+
+# After the test and the trace-rule check, ct.py run ends output.txt with the hash of the trace bytes it checked the
+# rules against (null when there was no regular file to read: none written, a folder, a link) and whether it checked
+# the rules at all, and keeps the same in trace_checks (trace_sha256, checked). The gate requires the receipt folder's
+# trace file to still have that hash (or still be no regular file): a trace written, removed or swapped after the run
+# cannot back a recomputed pass. This also covers a trace file whose extension is not hashed among the artifacts
+# (.ndjson). Where the rules were not checked (no trace, the rules file changed, missing or refused), the runner's one
+# 'no trace rule was checked' failure is the only trace result the gate accepts, even if what stopped the check was
+# undone afterwards.
+TRACE_READ = 'Clickthrough: the runner checked the trace file '
+
+
+def trace_file_sha256(path):
+    """The sha256 of the regular file at path (not followed through a link), or None when there is none to read."""
+    data, _ = read_trace_file(path)
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def trace_read_line(name, sha256, checked):
+    return TRACE_READ + json.dumps({'checked': checked, 'file': name, 'sha256': sha256}, sort_keys=True) + '\n'
+
+
+def runner_trace_read(text):
+    """The {file, sha256} ct.py run recorded on the last line of output.txt for the trace it checked, or None."""
+    last = text.rstrip('\n').rsplit('\n', 1)[-1]
+    if not last.startswith(TRACE_READ):
+        return None
+    try:
+        record = json.loads(last[len(TRACE_READ):])
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or set(record) != {'checked', 'file', 'sha256'} or not isinstance(record['file'], str) \
+            or not isinstance(record['checked'], bool) or (record['checked'] and record['sha256'] is None) \
+            or not (record['sha256'] is None or (isinstance(record['sha256'], str)
+                                                 and re.fullmatch(r'[0-9a-f]{64}', record['sha256']))):
+        return None
+    return record
+
+
+def runner_probes_planned(probes):
+    return bool(probes and (probes['probes'] or probes['claims']))
+
+
+def runner_checks_header(trace_spec, rules_sha256, probes, rewritten=False):
+    lines = ''
+    if trace_spec is not None:
+        lines += TRACE_HEADER + json.dumps({'rules': trace_spec['rules'], 'file': trace_spec['file'],
+                                            'rules_sha256': rules_sha256}, sort_keys=True) + '\n'
+    if runner_probes_planned(probes):
+        lines += PROBES_HEADER + '\n'
+    if rewritten:
+        lines += RUNNER_LINES_REWRITTEN + '\n'
+    return lines + RUNNER_END + '\n'
+
+
+def runner_checks_declared(text):
+    """(trace, probes, rewritten) from the lines ct.py run wrote after the Command line of output.txt: trace is the
+    {rules, file, rules_sha256} it checked (None when none), probes whether it ran probes, rewritten whether the
+    test rewrote those lines (RUNNER_LINES_REWRITTEN). Those lines count only when RUNNER_END follows them: without
+    it (a receipt from before it, or lines the test printed itself) the runner recorded no checks, so
+    (None, False, False)."""
+    lines = text.split('\n')[1:5]
+    trace = None
+    if lines and lines[0].startswith(TRACE_HEADER):
+        try:
+            trace = json.loads(lines.pop(0)[len(TRACE_HEADER):])
+        except ValueError:
+            trace = {}
+        if not isinstance(trace, dict):
+            trace = {}
+    probes = bool(lines) and lines[0] == PROBES_HEADER
+    if probes:
+        lines.pop(0)
+    rewritten = bool(lines) and lines[0] == RUNNER_LINES_REWRITTEN
+    if rewritten:
+        lines.pop(0)
+    if not lines or lines[0] != RUNNER_END:
+        return None, False, False
+    return trace, probes, rewritten
+
+
+def keep_runner_lines(path, runner_lines, rewritten_lines):
+    """After the test: the runner lines (`runner_lines`, the Command line and runner_checks_header) that output.txt
+    at `path` must still start with. When the test rewrote them (its stdout is that file, which it can seek in or
+    open by path), output.txt is replaced by `rewritten_lines` (the same with RUNNER_LINES_REWRITTEN) followed by
+    everything the file held. Returns (rewritten, the bytes output.txt must now start with)."""
+    data = Path(path).read_bytes()
+    if data.startswith(runner_lines.encode('utf-8')):
+        return False, runner_lines.encode('utf-8')
+    # A new file in place of the old one: a process still holding the old one open cannot write into it.
+    temporary = Path(str(path) + '.runner')
+    temporary.write_bytes(rewritten_lines.encode('utf-8') + data)
+    os.replace(temporary, path)
+    return True, rewritten_lines.encode('utf-8')
+
+
+def runner_results_flow_problem(flow, receipt):
+    """Why an executed receipt's runner results are not ones its flow makes ct.py run check, or None.
+
+    The gate has already pinned the flow as the run saw it (flow_sha256 covers trace_rules, probes, persisted and
+    side_effects). ct.py run checks trace rules only for a flow that declares trace_rules, with that rules file and
+    trace file, and runs probes only for a flow with probes or claims, so runner results of a kind the flow does not
+    declare were added after the run."""
+    if not isinstance(receipt, dict) or receipt.get('evidence_source') != EXECUTED:
+        return None
+    assertions = receipt.get('assertions') if isinstance(receipt.get('assertions'), list) else []
+    # The timeout failure is the runner's for every flow (it is no trace-rule or probe result).
+    runner = [a for a in assertions if isinstance(a, dict) and a.get('source') == 'runner' and not timeout_assertion(a)]
+    spec = flow.get(TRACE_RULES)
+    if any('probe_id' not in a for a in runner) or receipt.get('trace_checks') is not None:
+        if not isinstance(spec, dict):
+            return 'it has runner trace-rule results, but the flow declares no trace_rules for ct.py run to check'
+        checks = receipt.get('trace_checks')
+        if not isinstance(checks, dict) or (checks.get('rules'), checks.get('file')) != (spec.get('rules'), spec.get('file')):
+            return "its trace_checks are not the flow's trace_rules (rules file and trace file)"
+    if any('probe_id' in a for a in runner) or receipt.get('outcome_checks') is not None:
+        # ct_probe.plan: the flow's probes, and its persisted and side_effects claims.
+        if not any(flow.get(k) for k in ('probes', 'persisted', 'side_effects')):
+            return 'it has runner probe results, but the flow declares no probes or claims for ct.py run to check'
+    return None
 
 
 def trace_rules_outcome(root, flow, receipt):
@@ -1728,7 +1938,9 @@ def trace_rules_outcome(root, flow, receipt):
         return trace_rules_problem(flow)
     if not isinstance(receipt, dict):
         return 'its receipt cannot be read'
-    if receipt.get('evidence_source', EXECUTED) != EXECUTED:
+    if 'evidence_source' not in receipt:
+        return MISSING_SOURCE
+    if receipt.get('evidence_source') != EXECUTED:
         return 'agent-reported pass: the runner did not check its trace rules'
     checks = receipt.get('trace_checks')
     if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' or checks.get('passed') is not True:
@@ -2799,7 +3011,7 @@ def not_checked_reasons(receipt):
     and only the quick check's own report of a step that could not run (kept by ct.py run) says nothing
     was observed."""
     assertions = receipt.get('assertions') if isinstance(receipt, dict) else None
-    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED:
+    if not isinstance(receipt, dict) or receipt.get('evidence_source') != EXECUTED:
         return None
     if not isinstance(assertions, list) or any(not isinstance(a, dict) for a in assertions):
         return None
@@ -2813,6 +3025,7 @@ def not_checked_reasons(receipt):
 ASSERTIONS_FILE = 'assertions.json'
 NO_ASSERTIONS = 'test records its observed assertions'
 EXIT_ASSERTION = 'test command completes successfully'
+NO_ASSERTIONS_FILE = 'test wrote no observed assertions to CT_ASSERTIONS_FILE'
 EXIT_LINE = re.compile(r'^Clickthrough: the command exited with code (-?\d+)$', re.M)
 
 
@@ -2823,63 +3036,257 @@ def _listed(receipt, relative):
 
 
 def recorded_assertions_problem(root, receipt, result_path):
-    """Why an executed receipt disagrees with what its own run wrote next to it, or None.
+    """Why a receipt disagrees with what its own run wrote next to it, or None.
 
     ct.py run keeps the test's assertions.json (hashed among the artifacts) and copies it into result.json: it
     may drop an outcome "not_checked" the quick check did not report, replaces an unusable file with one failed
-    assertion, and appends only assertions with source "runner" and the failed exit-code assertion. Any other
-    difference in count, expectation, observation, outcome or pass, or an exit code other than the one output.txt
-    records, means result.json was changed after the run: the receipt is invalid, never a pass. A receipt folder
-    with no assertions.json (receipts written by other tools) is not compared. An agent-reported receipt is
+    assertion, and appends only assertions with source "runner" (compared with probes.json and the trace rules by
+    runner_assertions_problem) and the failed exit-code assertion. Any other difference in count or in any field
+    (case_ids, check_ids and flag included), a status the exit code and assertions do not give, or an exit code
+    other than the one output.txt records, means result.json was changed after the run: the receipt is invalid,
+    never a pass. Every receipt that
+    is not agent-reported is compared this way: ct.py run always hashes output.txt, and always keeps assertions.json
+    unless the test wrote none, which it records as one failed assertion. A missing or unlisted assertions.json or
+    output.txt is therefore an invalid receipt, not a receipt that cannot be compared. An agent-reported receipt is
     compared with its observations.json instead (recorded_observations_problem)."""
-    if isinstance(receipt, dict) and receipt.get('evidence_source') == AGENT_REPORTED \
-            and isinstance(result_path, str) and result_path:
-        return recorded_observations_problem(root, receipt, result_path)
-    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED \
-            or not isinstance(result_path, str) or not result_path:
+    if not isinstance(receipt, dict) or not isinstance(result_path, str) or not result_path:
         return None
+    if receipt.get('evidence_source') == AGENT_REPORTED:
+        return recorded_observations_problem(root, receipt, result_path)
     folder = os.path.dirname(os.path.normpath(result_path))
+    # The exit code first, so no later return can skip it. ct.py run records a whole number: 0.0 or false equal 0
+    # in Python and would pass the comparison with output.txt, so any other type is an edited receipt.
+    code = receipt.get('exit_code')
+    if type(code) is not int:
+        return f'its exit_code {code!r} is not the whole number ct.py run records'
+    output = os.path.join(folder, 'output.txt')
+    if not _listed(receipt, output):
+        return f'{output} (the command transcript ct.py run hashes with every receipt) is not among its artifacts'
+    try:
+        transcript = local_file(root, output, nonempty=False).read_text(encoding='utf-8', errors='replace')
+    except (OSError, ValueError):
+        return 'output.txt is listed among the artifacts but cannot be read'
+    found = EXIT_LINE.findall(transcript)
+    if found and code != int(found[-1]):
+        return f'result.json records exit code {code!r}, output.txt records {found[-1]}'
     relative = os.path.join(folder, ASSERTIONS_FILE)
     path = Path(root) / relative
     listed = _listed(receipt, relative)
-    if not os.path.lexists(path):
-        return f'{ASSERTIONS_FILE} is listed among the artifacts but is gone' if listed else None
-    if not listed:
-        return f'{relative} is in the receipt folder but not among its hashed artifacts'
     result = receipt.get('assertions')
     if not isinstance(result, list) or any(not isinstance(a, dict) for a in result):
         return None  # reported by the shape checks
-    try:
-        written = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        written = None
-    if assertion_problem(written) or any(a.get('source') == 'runner' for a in written):
-        # The runner recorded one failed assertion in place of an unusable file.
-        if not result or result[0].get('passed') is not False or result[0].get('expected') != NO_ASSERTIONS:
-            return f'the test wrote no usable {ASSERTIONS_FILE}, but result.json does not record that as a failure'
+    if receipt.get('status') != ('pass' if code == 0 and all(a.get('passed') is True for a in result) else 'fail'):
+        return f'its status {receipt.get("status")!r} is not what its exit code and assertions make it'
+    if not os.path.lexists(path):
+        if listed:
+            return f'{ASSERTIONS_FILE} is listed among the artifacts but is gone'
+        # ct.py run keeps no assertions.json only when the test wrote none, and records exactly that, with no
+        # other field (an added outcome "not_checked" would turn the failure into "nothing observed").
+        if not result or result[0] != {'expected': NO_ASSERTIONS, 'observed': f'{NO_ASSERTIONS_FILE}; exit {code}',
+                                       'passed': False}:
+            return (f'{ASSERTIONS_FILE} is missing from the receipt folder, and result.json does not record that the '
+                    'test wrote none (ct.py run keeps the file the test wrote, hashed among the artifacts)')
         extra = result[1:]
+    elif not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
     else:
-        if len(result) < len(written):
-            return f'result.json lists {len(result)} assertion(s), the test wrote {len(written)} in {ASSERTIONS_FILE}'
-        for number, (mine, kept) in enumerate(zip(written, result), 1):
-            if any(kept.get(k) != mine.get(k) for k in ('expected', 'observed', 'passed')):
-                return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
-            if kept.get('outcome') != mine.get('outcome') and not (mine.get('outcome') == NOT_CHECKED
-                                                                   and 'outcome' not in kept):
-                return f'assertion {number} in result.json has another outcome than in {ASSERTIONS_FILE}'
-        extra = result[len(written):]
-    if any(a.get('source') != 'runner' and not (a.get('expected') == EXIT_ASSERTION and a.get('passed') is False)
-           for a in extra):
-        return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
-    output = os.path.join(folder, 'output.txt')
-    if _listed(receipt, output):
         try:
-            found = EXIT_LINE.findall(local_file(root, output, nonempty=False).read_text(encoding='utf-8',
-                                                                                         errors='replace'))
+            written = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            found = []
-        if found and receipt.get('exit_code') != int(found[-1]):
-            return f'result.json records exit code {receipt.get("exit_code")!r}, output.txt records {found[-1]}'
+            written = None
+        if assertion_problem(written) or any(a.get('source') == 'runner' for a in written):
+            # The runner recorded one failed assertion in place of an unusable file, with no other field.
+            first = result[0] if result else {}
+            if set(first) != {'expected', 'observed', 'passed'} or first.get('passed') is not False \
+                    or first.get('expected') != NO_ASSERTIONS or not str(first.get('observed')).endswith(f'; exit {code}'):
+                return f'the test wrote no usable {ASSERTIONS_FILE}, but result.json does not record that as a failure'
+            extra = result[1:]
+        else:
+            if len(result) < len(written):
+                return f'result.json lists {len(result)} assertion(s), the test wrote {len(written)} in {ASSERTIONS_FILE}'
+            for number, (mine, kept) in enumerate(zip(written, result), 1):
+                # Every field, not only expected/observed/passed: the gate also reads case_ids, check_ids, flag
+                # and outcome. ct.py run copies the test's assertion unchanged, but may drop outcome "not_checked".
+                if kept != mine and kept != {k: v for k, v in mine.items()
+                                             if not (k == 'outcome' and v == NOT_CHECKED)}:
+                    return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
+            extra = result[len(written):]
+    return runner_assertions_problem(root, receipt, folder, result, extra, runner_checks_declared(transcript),
+                                     runner_trace_read(transcript))
+
+
+def runner_assertions_problem(root, receipt, folder, result, extra, declared=(None, False, False), trace_read=None):
+    """Why the assertions ct.py run appended after the test's own disagree with what it recorded, or None.
+
+    In order: the timeout failure when ct.py run stopped the command at --timeout (exit code 124), the trace-rule
+    results (source "runner", recomputed from the trace file in the receipt folder and the
+    rules file, and summed up in trace_checks), the probe results (source "runner" with a probe_id, one per probe
+    in probes.json that ran, which must equal outcome_checks), and, only when every assertion passed but the command
+    did not exit 0, the failed exit-code assertion with nothing but expected, observed and passed. declared is what
+    output.txt says the runner checked (runner_checks_declared): those results must be there, with the rules hash
+    it names, and no runner result (trace_checks, outcome_checks, a runner probes.json) it does not name. When it
+    says the test rewrote the runner lines, REWRITTEN_ASSERTION takes the exit-code assertion's place, and must be
+    there. trace_read is what the last line of output.txt records about the trace file the runner checked
+    (runner_trace_read): when trace rules were checked it must be there, trace_checks must name the same hash, and the
+    trace file in the receipt folder must still have it."""
+    code = receipt.get('exit_code')
+    declared_trace, declared_probes, rewritten = (tuple(declared) + (False,))[:3]
+    trace, probes, rest = [], [], list(extra)
+    if rest and timeout_assertion(rest[0]):
+        # ct.py run stopped the command at --timeout and recorded that first, before any trace or probe result; it
+        # is a failure, so it cannot make anything pass, but it must agree with the exit code the runner gives it.
+        if code != 124:
+            return f'it records that the command timed out, but its exit code is {code!r}, not 124'
+        rest.pop(0)
+    while rest and rest[0].get('source') == 'runner' and 'probe_id' not in rest[0]:
+        trace.append(rest.pop(0))
+    while rest and rest[0].get('source') == 'runner' and 'probe_id' in rest[0]:
+        probes.append(rest.pop(0))
+    if rewritten:
+        if rest != [REWRITTEN_ASSERTION]:
+            return ('output.txt records that the test rewrote the runner lines, but result.json does not record that '
+                    'as the failure ct.py run records')
+    elif rest and (rest != [{'expected': EXIT_ASSERTION, 'observed': f'exit {code}', 'passed': False}] or code == 0
+                   or not all(a.get('passed') is True for a in result[:-1])):
+        return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
+    # Runner results exist only where output.txt (hashed) records, from before the test started, that the runner
+    # checks them. Without that line nothing the receipt folder holds can back them: a rules file, trace or
+    # probes.json added afterwards (or a runner result appended in result.json) would add coverage nobody observed.
+    if declared_trace is None and (trace or receipt.get('trace_checks') is not None):
+        return ('it has runner trace-rule results, but output.txt records no trace rules the runner checked (ct.py '
+                'run records them before the test starts)')
+    if not declared_probes and (probes or receipt.get('outcome_checks') is not None
+                                or _runner_probes_kept(root, receipt, folder)):
+        return ('it has runner probe results, but output.txt records no probes the runner ran (ct.py run records '
+                'them before the test starts)')
+    if declared_trace is not None:
+        checks = receipt.get('trace_checks')
+        if not isinstance(checks, dict) or {k: checks.get(k) for k in ('rules', 'file', 'rules_sha256')} != declared_trace:
+            return ('its trace_checks are not the trace rules output.txt records the runner checked (rules file, trace '
+                    'file and rules hash)')
+    if declared_trace is not None:
+        name = declared_trace.get('file')
+        if not isinstance(name, str) or not isinstance(trace_read, dict) or trace_read.get('file') != name:
+            return ('output.txt does not end with the record of the trace file the runner checked its trace rules '
+                    'against (ct.py run writes it after the check)')
+        if not isinstance(checks.get('trace_sha256', ''), (str, type(None))) \
+                or checks.get('trace_sha256', '') != trace_read['sha256']:
+            return 'its trace_checks do not name the trace file hash output.txt records the runner checked'
+        if checks.get('checked') is not trace_read['checked']:
+            return 'its trace_checks do not say what output.txt records about whether the runner checked the rules'
+        trace_file = os.path.join(folder, name)
+        if '/' in name or '\\' in name or name in ('', '.', '..') \
+                or trace_file_sha256(Path(root) / trace_file) != trace_read['sha256']:
+            return (f'{trace_file} is not the trace file the runner checked (output.txt records '
+                    + (f'sha256 {trace_read["sha256"]}' if trace_read['sha256'] else 'that there was none')
+                    + '): it was written, removed or changed after the run')
+        problem = _trace_checks_problem(root, receipt, folder, trace, trace_read['sha256'], trace_read['checked'])
+        if problem:
+            return problem
+    # output.txt saying the runner ran probes means the run had probe results, even with probes.json gone from the
+    # folder and the list.
+    if declared_probes:
+        return _probe_checks_problem(root, receipt, folder, probes)
+    return None
+
+
+PROBES_FILE = 'probes.json'
+UNCHECKED_TRACE = '; no trace rule was checked'
+
+
+def _trace_checks_problem(root, receipt, folder, trace, trace_sha256=None, checked=False):
+    checks = receipt.get('trace_checks')
+    if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' \
+            or not all(isinstance(checks.get(k), str) and checks[k] for k in ('rules', 'file', 'rules_sha256')) \
+            or '/' in checks['file'] or '\\' in checks['file'] or checks['file'] in ('.', '..'):
+        return 'its runner trace-rule results have no trace_checks record as ct.py run writes it'
+    if checks.get('passed') is not all(a.get('passed') is True for a in trace) \
+            or checks.get('rules_checked') != sum(1 for a in trace if 'rule' in a):
+        return 'its trace_checks do not sum up its runner trace-rule results'
+    trace_file = os.path.join(folder, checks['file'])
+    exists = os.path.lexists(Path(root) / trace_file)
+    if exists and os.path.isdir(Path(root) / trace_file) and not os.path.islink(Path(root) / trace_file):
+        exists = False  # a folder in its place: nothing was read, and nothing to hash
+    if exists and Path(trace_file).suffix.lower() in ARTIFACT_TYPES and not _listed(receipt, trace_file):
+        return f'{trace_file} (the trace its rules were checked against) is not among its hashed artifacts'
+    # A failure the runner recorded because it could not check (no trace, or the rules file changed during the
+    # run) cannot make anything pass; and where output.txt records that it did not check, it is all there can be,
+    # whatever the trace hash and even if what stopped the check was undone since.
+    unchecked = len(trace) == 1 and set(trace[0]) == {'expected', 'observed', 'passed', 'source'} \
+        and trace[0]['passed'] is False and str(trace[0]['observed']).endswith(UNCHECKED_TRACE)
+    if not checked or trace_sha256 is None:
+        if unchecked:
+            return None
+        return (f'output.txt records that the runner did not check the trace rules against {trace_file}, but '
+                'result.json has trace-rule results other than its one failure saying so')
+    if unchecked:
+        return ('output.txt records that the runner checked the trace rules, but result.json has its failure saying '
+                'no trace rule was checked')
+    # Recomputed from the copy of the rules ct.py run kept in the receipt folder, whatever happened to the project's
+    # rules file since; the copy must have the hash trace_checks names, which is the one output.txt records when it
+    # records one (checked above). Receipts recorded before the copy was kept fall back to the project's rules file.
+    rules_path = None
+    for candidate in (os.path.join(folder, TRACE_RULES_COPY), checks['rules']):
+        try:
+            path = local_file(root, candidate)
+            if digest(path) == checks['rules_sha256']:
+                rules_path = path
+                break
+        except (OSError, ValueError):
+            continue
+    if rules_path is None:
+        # Nothing to recompute from. Failed results cannot make anything pass, but a passing result is not taken
+        # on result.json's word: the receipt is invalid (it is stale for its trace rules anyway).
+        if checks['passed'] is not False:  # it equals whether every trace result passed (checked above)
+            return (f'its runner trace-rule results cannot be recomputed: neither {TRACE_RULES_COPY} in the receipt '
+                    f'folder nor {checks["rules"]} has the rules hash they were checked with')
+        return None
+    recomputed, again = run_trace_rules(root, {'rules': checks['rules'], 'file': checks['file']}, Path(root) / folder,
+                                        checks['rules_sha256'], rules_path=rules_path, keep_copy=False)
+    if recomputed != trace or again['trace_sha256'] != trace_sha256:
+        return (f'its runner trace-rule results are not what the rules in {checks["rules"]} give for the trace '
+                f'{trace_file}')
+    return None
+
+
+def _runner_probes_kept(root, receipt, folder):
+    relative = os.path.join(folder, PROBES_FILE)
+    if not os.path.lexists(Path(root) / relative):
+        return _listed(receipt, relative)
+    try:
+        kept = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return _listed(receipt, relative)
+    return isinstance(kept, dict) and kept.get('checked_by') == 'runner'
+
+
+def _probe_checks_problem(root, receipt, folder, probes):
+    relative = os.path.join(folder, PROBES_FILE)
+    listed = _listed(receipt, relative)
+    if not os.path.lexists(Path(root) / relative):
+        return (f'{PROBES_FILE} is listed among the artifacts but is gone' if listed else
+                f'{PROBES_FILE} is missing from the receipt folder (ct.py run keeps the probe results, hashed among '
+                'the artifacts, with every receipt that has runner probe results)')
+    if not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
+    try:
+        kept = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        kept = None
+    if not isinstance(kept, dict) or not isinstance(kept.get('probes'), list) \
+            or any(not isinstance(r, dict) for r in kept['probes']):
+        return f'{PROBES_FILE} cannot be read as the probe results the run recorded'
+    if receipt.get('outcome_checks') != kept:
+        return f'its outcome_checks are not the probe results recorded in {PROBES_FILE}'
+    ran = [r for r in kept['probes'] if r.get('verdict') != 'skipped']
+    if len(ran) != len(probes):
+        return f'result.json lists {len(probes)} runner probe assertion(s), {PROBES_FILE} records {len(ran)} probe(s) run'
+    for r, a in zip(ran, probes):
+        if set(a) != {'expected', 'observed', 'passed', 'source', 'probe_id'} or a['probe_id'] != r.get('id') \
+                or a['passed'] is not (r.get('verdict') == 'pass') \
+                or not str(a['observed']).startswith(f'{r.get("verdict")}: ') \
+                or not str(a['expected']).startswith(f'runner probe {r.get("id")} ({r.get("kind")}) backs: '):
+            return f'its runner probe assertion for {a.get("probe_id")!r} is not the result recorded in {PROBES_FILE}'
     return None
 
 
@@ -2891,14 +3298,17 @@ def recorded_observations_problem(root, receipt, result_path):
 
     ct.py record copies the (redacted) observations into observations.json, hashed among the artifacts, and writes
     their steps and assertions into result.json unchanged, with status fail when an assertion did not pass. Any
-    other difference means result.json was changed after it was recorded: the receipt is invalid, never a pass. A
-    receipt folder with no observations.json (receipts written by other tools) is not compared."""
+    other difference means result.json was changed after it was recorded: the receipt is invalid, never a pass. An
+    agent-reported receipt is only ever written by ct.py record, so one whose folder has no observations.json, or
+    whose artifacts do not list it, is invalid as well: deleting the copy must not make an edited walk pass."""
     folder = os.path.dirname(os.path.normpath(result_path))
     relative = os.path.join(folder, OBSERVATIONS_FILE)
     path = Path(root) / relative
     listed = _listed(receipt, relative)
     if not os.path.lexists(path):
-        return f'{OBSERVATIONS_FILE} is listed among the artifacts but is gone' if listed else None
+        return (f'{OBSERVATIONS_FILE} is listed among the artifacts but is gone' if listed else
+                f'{OBSERVATIONS_FILE} is missing from the receipt folder (ct.py record keeps a hashed copy of the '
+                'observations with every agent-reported receipt)')
     if not listed:
         return f'{relative} is in the receipt folder but not among its hashed artifacts'
     try:
@@ -3401,7 +3811,7 @@ def receipt_source(root, flow):
         receipt = json.loads(local_file(root, (flow.get('last_run') or {}).get('result')).read_text())
     except (OSError, ValueError, TypeError, AttributeError):
         return None
-    return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
+    return receipt.get('evidence_source') if isinstance(receipt, dict) else None
 
 
 def _reads_as_executed_failure(receipt, root=None, path=None):
@@ -3521,7 +3931,9 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         receipt = json.loads(local_file(root, last.get('result')).read_text())
         if not isinstance(receipt, dict) or receipt.get('version') != 1:
             raise ValueError('result must be a version 1 execution receipt')
-        source = receipt.get('evidence_source', EXECUTED)
+        if 'evidence_source' not in receipt:
+            raise ValueError(MISSING_SOURCE)
+        source = receipt.get('evidence_source')
         if source not in (EXECUTED, AGENT_REPORTED):
             raise ValueError(f'unknown evidence_source {source!r}')
         executed = source == EXECUTED
@@ -3550,6 +3962,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if executed:
             if not receipt.get('command') or not receipt.get('recorded_at'):
                 errors.append(f'{fid}: result needs command and recorded_at')
+            if type(receipt.get('exit_code')) is not int:
+                errors.append(f'{fid}: result needs the exit_code ct.py run records, a whole number')
             if receipt.get('test_sha256') not in content_digests(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
             # ct.py run records the helpers next to the tests; a receipt without them cannot show
@@ -3574,7 +3988,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: passing result contains failed assertions or command')
         if flow['status'] == 'fail' and all(a['passed'] for a in assertions):
             errors.append(f'{fid}: failed result needs a failed assertion')
-        changed = recorded_assertions_problem(root, receipt, last.get('result'))
+        changed = recorded_assertions_problem(root, receipt, last.get('result')) \
+            or runner_results_flow_problem(flow, receipt)
         if changed:
             errors.append(f'{fid}: result.json does not match what its run recorded ({changed}); a receipt edited after '
                           'the run is invalid evidence, rerun the flow')
