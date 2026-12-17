@@ -21,6 +21,7 @@ Server named by --host / GH_HOST. See docs/github-checks.md for what is sent.
 Exit status: 0 printed (dry run) or sent, 1 refused or failed.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -390,6 +391,36 @@ def committed_attributes(project, path):
     return values[2:3 * len(CONVERSION_ATTRIBUTES):3]
 
 
+LFS_POINTER = re.compile(r"version https://git-lfs\.github\.com/spec/v1\n(?:[a-z0-9.-]+ [^\n]*\n)*?"
+                         r"oid sha256:([0-9a-f]{64})\n(?:[a-z0-9.-]+ [^\n]*\n)*?size (0|[1-9][0-9]*)\n"
+                         r"(?:[a-z0-9.-]+ [^\n]*\n)*")
+
+
+def matches_lfs_pointer(project, name, blob):
+    """Whether `blob` is a Git LFS pointer and the file `name` holds the content it points to (its SHA-256 and
+    size): None when the blob is not a pointer. Read without any filter driver, so no local program vouches."""
+    code, size = git(project, "cat-file", "-s", blob)
+    if code != 0 or not size.strip().isdigit():
+        raise Refusal("`git cat-file` failed, so it is unknown whether the tree matches HEAD.")
+    if int(size) > 1024:   # a pointer is far smaller
+        return None
+    code, text = git(project, "cat-file", "blob", blob)
+    if code != 0:
+        raise Refusal("`git cat-file` failed, so it is unknown whether the tree matches HEAD.")
+    found = LFS_POINTER.fullmatch(text)
+    if not found:
+        return None
+    digest, size = hashlib.sha256(), 0
+    try:
+        with open(os.path.join(project, name), "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+                size += len(chunk)
+    except OSError:
+        return False
+    return digest.hexdigest() == found.group(1) and size == int(found.group(2))
+
+
 def same_as_head(project, name, blob, product=False):
     """Whether the file `name` on disk, whose raw bytes are not the blob HEAD records (`blob`: differs_from_head
     hashes them with `git hash-object --no-filters`), holds it all the same: its bytes are what a checkout of HEAD
@@ -399,15 +430,17 @@ def same_as_head(project, name, blob, product=False):
     verdict rests on (not `product`) they count only as HEAD's committed `.gitattributes` give them: when this
     machine's attributes (working-tree `.gitattributes`, `.git/info/attributes`, `core.attributesFile`) give the
     file other conversion attributes, it does not match. A `filter` driver is a program the local configuration
-    names: its output is not taken as the committed content, except for a product file (`product`), compared as
-    `git status` does."""
+    names, so for such a file its output alone is not taken as the committed content: a Git LFS file (committed
+    `filter=lfs`, the blob a pointer) matches when its bytes are what the pointer names (SHA-256 and size); any
+    other matches only both ways round, when the clean filter turns its bytes into the blob (as `git status`
+    compares) and the smudge filter turns the blob into its bytes (what a checkout writes), so a clean filter
+    that hides an edit does not vouch for it. A product file (`product`) is compared as `git status` does."""
     code, attrs = git(project, "check-attr", "-z", *CONVERSION_ATTRIBUTES, "--", name)
     values = attrs.split("\0")
     if code != 0 or len(values) < 3 * len(CONVERSION_ATTRIBUTES):
         raise Refusal("`git check-attr` failed, so it is unknown whether the tree matches HEAD.")
-    if values[2] not in ("unspecified", "unset"):
-        if not product:
-            return False
+    filtered = values[2] not in ("unspecified", "unset")
+    if filtered and product:
         code, out = git(project, "hash-object", "--", name)
         if code != 0 or len(out.split()) != 1:
             raise Refusal("`git hash-object` failed, so it is unknown whether the tree matches HEAD.")
@@ -418,8 +451,20 @@ def same_as_head(project, name, blob, product=False):
     prefix = prefix[:-1] if prefix.endswith("\n") else prefix
     if not product and values[2:3 * len(CONVERSION_ATTRIBUTES):3] != committed_attributes(project, prefix + name):
         return False
+    if filtered:
+        if values[2] == "lfs":
+            pointer = matches_lfs_pointer(project, name, blob)
+            if pointer is not None:
+                return pointer
+        code, out = git(project, "hash-object", "--path=" + prefix + name, "--", name)
+        if code != 0 or len(out.split()) != 1:
+            raise Refusal("`git hash-object` failed, so it is unknown whether the tree matches HEAD.")
+        if out.split()[0] != blob:
+            return False
     code, checkout = git(project, "cat-file", "--filters", "--path=" + prefix + name, blob)
     if code != 0:
+        if filtered:   # the smudge filter failed: what a checkout writes is unknown, so it does not match
+            return False
         raise Refusal("`git cat-file` failed, so it is unknown whether the tree matches HEAD.")
     try:
         with open(os.path.join(project, name), "rb") as handle:
@@ -435,8 +480,9 @@ def differs_from_head(project, names, product=frozenset()):
     when they are the committed blob, or what a checkout of HEAD writes with Git's built-in conversions (line
     endings, `ident`, `working-tree-encoding`; for an audit file only as HEAD's committed `.gitattributes` give
     them), never through a clean filter, which could hide an edit (`ident` cleans any text inside
-    `$Id: ... $` to `$Id$`). A file with a `filter` driver differs unless its bytes are the blob, except one of
-    `product` (a product file, which Git LFS keeps as a pointer): that is compared through its filter.
+    `$Id: ... $` to `$Id$`). A file with a `filter` driver matches only as same_as_head says (a Git LFS file by
+    its pointer, any other both through its clean and its smudge filter), except one of `product` (a product
+    file): that is compared through its clean filter, as `git status` does.
     A path that is, or lies under, a link also differs when what the link leads to differs from HEAD (the file,
     or any file in the folder, read through the link), or when it leads outside the project."""
     names = sorted(set(names))

@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -1390,6 +1391,120 @@ class TreeBindingTests(Fixture):
                 self.assertEqual(handle.read(), b"a\r\nb\r\n")
             self.assertEqual(GH.uncommitted_product_changes(self.project), [])
             self.assertEqual(self.run_main("status")[0], 0)
+
+    FAKE_LFS = """import hashlib, os, sys
+mode, store = sys.argv[1], sys.argv[2]
+data = sys.stdin.buffer.read()
+if mode == "clean":
+    oid = hashlib.sha256(data).hexdigest()
+    os.makedirs(store, exist_ok=True)
+    with open(os.path.join(store, oid), "wb") as handle:
+        handle.write(data)
+    sys.stdout.buffer.write(b"version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize %d\\n" % (oid.encode(), len(data)))
+else:
+    oid = data.split(b"oid sha256:")[1][:64].decode()
+    with open(os.path.join(store, oid), "rb") as handle:
+        sys.stdout.buffer.write(handle.read())
+"""
+
+    def lfs_driver(self, clean=None):
+        """Configure a stand-in for Git LFS (pointers in the commit, the content on disk) in the project; with
+        `clean`, a dishonest clean filter that always gives that pointer instead."""
+        import shlex
+        # Only this project's configuration: a machine's own Git LFS setup (filter.lfs.process) would win.
+        os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")   # (restored after the test)
+        script = os.path.join(self.tmp.name, "fake-lfs.py")
+        with open(script, "w") as handle:
+            handle.write(self.FAKE_LFS)
+        store = os.path.join(self.tmp.name, "lfs-store")
+        run = "%s %s %%s %s" % (shlex.quote(sys.executable), shlex.quote(script), shlex.quote(store))
+        git(self.project, "config", "filter.lfs.clean", ("printf '%s'" % clean) if clean else run % "clean")
+        git(self.project, "config", "filter.lfs.smudge", run % "smudge")
+        git(self.project, "config", "filter.lfs.required", "true")
+
+    def test_an_honest_git_lfs_file_in_the_tests_folder_still_posts(self):
+        # N6 final round: 169f3d7 compared every tracked file in the tests folders by its raw bytes and refused any
+        # with a `filter` attribute, so an honest Playwright snapshot kept in Git LFS (the commit holds a pointer,
+        # the disk the image) stopped every post. A committed `filter=lfs` file now matches when its bytes are
+        # what the pointer names; an edit to it still counts, even when a local clean filter hides it.
+        snapshot = "clickthrough-tests/f001.spec.js-snapshots/home.png"
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n  status: pass\n")
+        self.write("clickthrough-tests/f001.spec.js", "expect(page).toHaveScreenshot('home.png');\n")
+        self.write(".gitattributes", "*.png filter=lfs diff=lfs merge=lfs -text\n")
+        self.lfs_driver()
+        self.write(snapshot, "PNG image bytes\n")
+        self.commit_all()
+        pointer = git(self.project, "cat-file", "blob", "HEAD:" + snapshot)
+        self.assertTrue(pointer.startswith("version https://git-lfs.github.com/spec/v1\noid sha256:"), pointer)
+        os.remove(os.path.join(self.project, snapshot))
+        git(self.project, "checkout", "--", snapshot)   # an honest checkout: the smudge filter writes the image
+        with open(os.path.join(self.project, snapshot)) as handle:
+            self.assertEqual(handle.read(), "PNG image bytes\n")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertEqual(GH.hidden_changes(self.project), [])
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+        self.assertEqual(self.run_main("status")[0], 0)
+        with self.subTest("an edit, hidden from `git status` by a clean filter that gives the committed pointer"):
+            self.lfs_driver(clean=pointer.replace("%", "%%") + "\n")
+            self.write(snapshot, "PNG image bytes of another page\n")
+            git(self.project, "add", "-A")
+            self.assertEqual(git(self.project, "status", "--porcelain"), "")
+            self.assertIn(snapshot, GH.hidden_changes(self.project))
+            self.assert_policy_refusal(snapshot)
+            self.lfs_driver()
+            self.reset()
+        with self.subTest("the pointer itself on disk (LFS not installed) is the committed blob"):
+            with open(os.path.join(self.project, snapshot), "wb") as handle:
+                subprocess.run(["git", "-C", self.project, "cat-file", "blob", "HEAD:" + snapshot], stdout=handle, check=True)
+            self.assertEqual(GH.hidden_changes(self.project), [])
+
+    @unittest.skipUnless(shutil.which("git-lfs"), "git-lfs is not installed")
+    def test_an_honest_snapshot_in_real_git_lfs_still_posts(self):
+        # N6 final round: the reviewer's repro with real Git LFS.
+        snapshot = "clickthrough-tests/f001.spec.js-snapshots/home.png"
+        os.environ["HOME"] = os.path.join(self.tmp.name, "home")   # (os.environ is restored after the test)
+        os.makedirs(os.environ["HOME"])
+        git(self.project, "lfs", "install", "--local")
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n  status: pass\n")
+        self.write("clickthrough-tests/f001.spec.js", "expect(page).toHaveScreenshot('home.png');\n")
+        self.write(".gitattributes", "*.png filter=lfs diff=lfs merge=lfs -text\n")
+        self.write(snapshot, "PNGDATA\n")
+        self.commit_all()
+        self.assertTrue(git(self.project, "show", "HEAD:" + snapshot).startswith("version https://git-lfs"))
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+        self.assertEqual(self.run_main("status")[0], 0)
+        self.write(snapshot, "OTHER\n")
+        self.assert_policy_refusal(snapshot)
+
+    def test_a_committed_filter_driver_in_the_tests_folder_is_compared_both_ways(self):
+        # N6 final round: a file with a committed filter (not LFS) matches when the clean filter turns its bytes
+        # into the blob and the smudge filter turns the blob into its bytes. A clean filter that hides an edit
+        # (the smudge filter does not write the edit back) does not vouch for it.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/t.spec.js\n  status: pass\n")
+        self.write("clickthrough-tests/t.spec.js", "expect(read('data/d.bin')).toBe(value);\n")
+        self.write(".gitattributes", "clickthrough-tests/data/*.bin filter=up\n")
+        git(self.project, "config", "filter.up.clean", "tr a-z A-Z")
+        git(self.project, "config", "filter.up.smudge", "tr A-Z a-z")
+        name = "clickthrough-tests/data/d.bin"
+        self.write(name, "correct\n")
+        self.commit_all()
+        self.assertEqual(git(self.project, "cat-file", "blob", "HEAD:" + name), "CORRECT")
+        os.remove(os.path.join(self.project, name))
+        git(self.project, "checkout", "--", name)
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+        self.assertEqual(self.run_main("status")[0], 0)
+        # A clean filter that hides an edit: `git status` sees nothing, the smudged blob is not the disk.
+        git(self.project, "config", "filter.up.clean", "sed s/wrong/correct/ | tr a-z A-Z")
+        self.write(name, "wrong\n")
+        git(self.project, "add", "-A")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertIn(name, GH.hidden_changes(self.project))
+        self.assert_policy_refusal(name)
+        # A smudge filter that fails: what a checkout writes is unknown.
+        git(self.project, "config", "filter.up.clean", "tr a-z A-Z")
+        git(self.project, "config", "filter.up.smudge", "false")
+        self.write(name, "correct\n")
+        self.assertIn(name, GH.hidden_changes(self.project))
 
     def test_a_named_path_that_leads_into_git_is_never_posted_as_a_pass(self):
         # N6 final repair 2, blocking 1 (helpers): a committed link into .git leads to a file no commit holds.

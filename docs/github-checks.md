@@ -480,8 +480,14 @@ posted on. The script refuses (exit 1, nothing sent) when:
   because of `.git/info/attributes`, `core.attributesFile` or an uncommitted
   edit to a `.gitattributes` counts, even when it is what that checkout
   writes. A file with a `filter` driver (a program the local Git
-  configuration names) counts unless its bytes are the committed blob, since
-  the driver's output is not taken as the committed content;
+  configuration names) is not matched by the driver's clean output alone: a
+  Git LFS file (`filter=lfs` in HEAD's `.gitattributes`, a pointer in the
+  commit, such as a Playwright snapshot under `clickthrough-tests/`) matches
+  when its bytes are the content the pointer names (its SHA-256 and size),
+  without running any driver; a file with another filter matches only when
+  the clean filter turns its bytes into the committed blob and the smudge
+  filter turns that blob into its bytes, so a clean filter that hides an
+  edit does not vouch for it;
 
   Commit these with the code they judge. Run output (`.clickthrough/runs/` and
   other files under `.clickthrough/`) still does not count, nor do
@@ -498,6 +504,11 @@ Limits of these checks:
 - A product file (not one of the audit's files above) with a `filter`
   driver, such as Git LFS, is compared through that driver, as `git status`
   compares it: a local driver that rewrites content can hide an edit there.
+- An audit file with a committed `filter` other than Git LFS is compared
+  through the drivers this machine's Git configuration names for it: a local
+  clean and smudge pair that agree on rewriting its content (the smudge
+  filter writes the edit, the clean filter takes it away) can hide an edit.
+  `git status` compares such a file the same way.
 - Git's line ending conversions (`text`, `eol`, `core.autocrlf`) are taken
   as Git takes them: a product file that differs from HEAD only by them does
   not count, and an audit file matches when it is what a checkout writes
