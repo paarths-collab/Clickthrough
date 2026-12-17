@@ -466,8 +466,16 @@ posted on. The script refuses (exit 1, nothing sent) when:
   Each of these files is compared with HEAD by its bytes on disk, never through
   a clean filter: it matches when its bytes are the committed blob, or what a
   checkout of HEAD writes with Git's built-in conversions (line endings,
-  `ident`). An edit inside `$Id: ... $` that `ident` would clean away
-  therefore counts. A file with a `filter` driver (a program the local Git
+  `ident`, `working-tree-encoding`). An edit inside `$Id: ... $` that `ident`
+  would clean away therefore counts. These conversions can turn one content
+  into another (a local `ident` writes `$Id: <blob> $` where the commit holds
+  `$Id$`; a local `working-tree-encoding` writes other bytes, even other
+  characters), so they are taken only as HEAD's committed `.gitattributes`
+  files give them: a file whose conversion attributes (`ident`,
+  `working-tree-encoding`, `eol`, `text`, `crlf`, `filter`) differ there
+  because of `.git/info/attributes`, `core.attributesFile` or an uncommitted
+  edit to a `.gitattributes` counts, even when it is what that checkout
+  writes. A file with a `filter` driver (a program the local Git
   configuration names) counts unless its bytes are the committed blob, since
   the driver's output is not taken as the committed content;
 
@@ -488,7 +496,13 @@ Limits of these checks:
   compares it: a local driver that rewrites content can hide an edit there.
 - Git's line ending conversions (`text`, `eol`, `core.autocrlf`) are taken
   as Git takes them: a product file that differs from HEAD only by them does
-  not count, and an audit file matches when it is what a checkout writes.
+  not count, and an audit file matches when it is what a checkout writes
+  (with the attributes HEAD commits; the `core.autocrlf` and `core.eol`
+  settings are local). A line ending change can change what a test reads.
+- A product file is compared as `git status` compares it, with this
+  machine's attributes: a local `working-tree-encoding` (from
+  `.git/info/attributes`) that writes other characters than the commit holds
+  does not count there.
 - The `..`-after-a-link check reads the words of the command and the names
   in the registry. A path a runner reads from elsewhere (its configuration
   file's contents, an environment variable) is not checked this way; such

@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -353,16 +354,56 @@ def resolved_files(project, name):
     return found
 
 
+CONVERSION_ATTRIBUTES = ("filter", "ident", "working-tree-encoding", "eol", "text", "crlf")
+
+
+def committed_attributes(project, path):
+    """The conversion attributes (CONVERSION_ATTRIBUTES) of `path` (from the repository's top) as HEAD's committed
+    `.gitattributes` files alone give them: never the working tree's copies, `.git/info/attributes`,
+    `core.attributesFile` or the system file, which are this machine's settings, not the commit's. Asked of an
+    empty repository that borrows this one's objects (`check-attr --source`, Git 2.40 or later)."""
+    code, tree = git(project, "rev-parse", "--verify", "-q", "HEAD^{tree}")
+    code2, objects = git(project, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    code3, form = git(project, "rev-parse", "--show-object-format")
+    if code or code2 or code3:
+        raise Refusal("`git rev-parse` failed, so it is unknown whether the tree matches HEAD.")
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1")
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                "GIT_ATTR_SOURCE"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory() as scratch:
+        bare = os.path.join(scratch, "r")
+        made = subprocess.run(["git", "init", "-q", "--bare", "--template=", "--object-format=" + form.strip(), bare],
+                              stdin=subprocess.DEVNULL, capture_output=True, env=env)
+        if made.returncode == 0:
+            os.makedirs(os.path.join(bare, "objects", "info"), exist_ok=True)
+            with open(os.path.join(bare, "objects", "info", "alternates"), "wb") as handle:
+                handle.write(os.fsencode(objects.rstrip("\n")) + b"\n")
+            made = subprocess.run(["git", "--git-dir=" + bare, "-c", "core.attributesFile=" + os.devnull, "check-attr",
+                                   "--source=" + tree.strip(), "-z"] + list(CONVERSION_ATTRIBUTES) + ["--", path],
+                                  stdin=subprocess.DEVNULL, capture_output=True, env=env)
+    values = made.stdout.decode("utf-8", "surrogateescape").split("\0")
+    if made.returncode != 0 or len(values) < 3 * len(CONVERSION_ATTRIBUTES):
+        raise Refusal("Cannot read the attributes HEAD's .gitattributes give %s (`git check-attr --source` needs "
+                      "Git 2.40 or later), so it is unknown whether the file matches HEAD." % path)
+    return values[2:3 * len(CONVERSION_ATTRIBUTES):3]
+
+
 def same_as_head(project, name, blob, product=False):
     """Whether the file `name` on disk, whose raw bytes are not the blob HEAD records (`blob`: differs_from_head
-    hashes them with `git hash-object --no-filters`), holds it all the same: when the path has no `filter`
-    driver, its bytes are what a checkout of HEAD writes (`git cat-file --filters`: the built-in line ending
-    and `ident` conversions, which cannot turn one content into another). A `filter` driver is a program the
-    local configuration names: its output is not taken as the committed content, except for a product file
-    (`product`), compared as `git status` does."""
-    code, attrs = git(project, "check-attr", "-z", "filter", "--", name)
+    hashes them with `git hash-object --no-filters`), holds it all the same: its bytes are what a checkout of HEAD
+    writes (`git cat-file --filters`: the built-in line ending, `ident` and `working-tree-encoding` conversions).
+    Those conversions can turn one content into another (a local `ident` writes `$Id: <blob> $` where the commit
+    holds `$Id$`; a local `working-tree-encoding` writes other bytes, even other characters), so for a file a
+    verdict rests on (not `product`) they count only as HEAD's committed `.gitattributes` give them: when this
+    machine's attributes (working-tree `.gitattributes`, `.git/info/attributes`, `core.attributesFile`) give the
+    file other conversion attributes, it does not match. A `filter` driver is a program the local configuration
+    names: its output is not taken as the committed content, except for a product file (`product`), compared as
+    `git status` does."""
+    code, attrs = git(project, "check-attr", "-z", *CONVERSION_ATTRIBUTES, "--", name)
     values = attrs.split("\0")
-    if code != 0 or len(values) < 3:
+    if code != 0 or len(values) < 3 * len(CONVERSION_ATTRIBUTES):
         raise Refusal("`git check-attr` failed, so it is unknown whether the tree matches HEAD.")
     if values[2] not in ("unspecified", "unset"):
         if not product:
@@ -375,6 +416,8 @@ def same_as_head(project, name, blob, product=False):
     if code != 0:
         raise Refusal("`git rev-parse` failed, so it is unknown whether the tree matches HEAD.")
     prefix = prefix[:-1] if prefix.endswith("\n") else prefix
+    if not product and values[2:3 * len(CONVERSION_ATTRIBUTES):3] != committed_attributes(project, prefix + name):
+        return False
     code, checkout = git(project, "cat-file", "--filters", "--path=" + prefix + name, blob)
     if code != 0:
         raise Refusal("`git cat-file` failed, so it is unknown whether the tree matches HEAD.")
@@ -390,7 +433,8 @@ def differs_from_head(project, names, product=frozenset()):
     shows or hides (an ignored file, one marked skip-worktree or assume-unchanged). A file on one side only
     differs; a link is compared by its target. A file is compared by its raw bytes (same_as_head): it matches
     when they are the committed blob, or what a checkout of HEAD writes with Git's built-in conversions (line
-    endings, `ident`), never through a clean filter, which could hide an edit (`ident` cleans any text inside
+    endings, `ident`, `working-tree-encoding`; for an audit file only as HEAD's committed `.gitattributes` give
+    them), never through a clean filter, which could hide an edit (`ident` cleans any text inside
     `$Id: ... $` to `$Id$`). A file with a `filter` driver differs unless its bytes are the blob, except one of
     `product` (a product file, which Git LFS keeps as a pointer): that is compared through its filter.
     A path that is, or lies under, a link also differs when what the link leads to differs from HEAD (the file,

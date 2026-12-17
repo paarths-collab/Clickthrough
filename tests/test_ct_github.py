@@ -1210,6 +1210,9 @@ class TreeBindingTests(Fixture):
                  ("only .git/info/attributes, never committed", ".git/info/attributes", "clickthrough-tests/t.spec.js"))
         for label, attributes, test in cases:
             with self.subTest(label):
+                if attributes.startswith(".git/"):   # only local: the earlier cases' committed one goes
+                    git(self.project, "rm", "-q", "--ignore-unmatch", ".gitattributes")
+                    git(self.project, "commit", "-qm", "drop attributes")
                 self.write(attributes, "*.js ident\n")
                 self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: %s\n  status: pass\n" % test)
                 self.write(test, committed + "// %s\n" % label)
@@ -1219,8 +1222,14 @@ class TreeBindingTests(Fixture):
                 os.remove(os.path.join(self.project, test))
                 git(self.project, "checkout", "--", test)
                 self.assertNotEqual(open(os.path.join(self.project, test)).read(), committed)
-                self.assertEqual(GH.uncommitted_product_changes(self.project), [])
-                self.assertEqual(self.run_main("status")[0], 0)
+                if attributes.startswith(".git/"):
+                    # A local-only `ident` is this machine's setting, not the commit's: what it writes is not
+                    # HEAD's content (N6 last round, repair 1, K1).
+                    self.assertIn(test, GH.uncommitted_product_changes(self.project))
+                    self.assert_policy_refusal(test)
+                else:
+                    self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+                    self.assertEqual(self.run_main("status")[0], 0)
                 self.write(test, edited_here)
                 git(self.project, "add", "-A")   # `git status` itself sees nothing
                 self.assertEqual(git(self.project, "status", "--porcelain"), "")
@@ -1242,6 +1251,82 @@ class TreeBindingTests(Fixture):
             self.assertEqual(git(self.project, "status", "--porcelain"), "")
             self.assertIn("src/app.js", GH.uncommitted_product_changes(self.project))
             self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_a_local_conversion_attribute_does_not_vouch_for_a_test(self):
+        # N6 last round, repair 1: `git cat-file --filters` converts with this machine's attributes too
+        # (.git/info/attributes), so a local `ident` or `working-tree-encoding` made what "a checkout of HEAD
+        # writes" something the commit does not hold, and a test failing on the committed bytes passed on disk.
+        # Conversion attributes now count only as HEAD's committed .gitattributes give them.
+        test = "clickthrough-tests/f001.spec.js"
+        cases = (("K1: a local ident", 'if ("$Id$".length <= 4) process.exit(1);\n', "*.js ident\n", None),
+                 ("K2: a local working-tree-encoding", 'if ("\u00e9" !== "\\u00e9") process.exit(1);\n',
+                  "*.js working-tree-encoding=ISO-8859-1\n", b"\xe9"),
+                 ("a local UTF-7 working-tree-encoding", "expect(total).toBe(30+x);\n",
+                  "*.js working-tree-encoding=UTF-7\n", b"+ADs"))
+        for label, content, local, written in cases:
+            with self.subTest(label):
+                self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: %s\n  status: pass\n" % test)
+                self.write(test, content)
+                self.commit_all()
+                self.assertEqual(self.run_main("status")[0], 0)   # the committed bytes on disk: posted
+                self.write(".git/info/attributes", local)
+                os.remove(os.path.join(self.project, test))
+                git(self.project, "checkout", "--", test)
+                with open(os.path.join(self.project, test), "rb") as handle:
+                    on_disk = handle.read()
+                self.assertNotEqual(on_disk, content.encode("utf-8"))
+                if written:
+                    self.assertIn(written, on_disk)
+                self.assertEqual(git(self.project, "status", "--porcelain"), "")   # `git status` sees nothing
+                self.assertIn(test, GH.uncommitted_product_changes(self.project))
+                self.assertEqual(GH.named_paths(self.project)[1], [])
+                self.assert_policy_refusal(test)
+                os.remove(os.path.join(self.project, ".git", "info", "attributes"))
+                os.remove(os.path.join(self.project, test))
+                self.reset()
+
+    def test_committed_conversion_attributes_still_post(self):
+        # N6 last round, repair 1: an honest checkout with conversions HEAD's .gitattributes ask for still posts.
+        test = "clickthrough-tests/f001.spec.js"
+        cases = (("committed working-tree-encoding", "*.js working-tree-encoding=ISO-8859-1\n", b"// caf\xe9\n"),
+                 ("committed eol=crlf", "*.js text eol=crlf\n", "expect(1).toBe(1);\nexpect(2).toBe(2);\n"),
+                 ("committed ident in a subfolder's .gitattributes", None, "/* $Id$ */ expect(1).toBe(1);\n"))
+        for label, attributes, content in cases:
+            with self.subTest(label):
+                if attributes:
+                    self.write(".gitattributes", attributes)
+                else:
+                    self.write("clickthrough-tests/.gitattributes", "*.js ident\n")
+                self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: %s\n  status: pass\n" % test)
+                if isinstance(content, bytes):   # in the working-tree encoding: Git stores it as UTF-8
+                    os.makedirs(os.path.join(self.project, "clickthrough-tests"), exist_ok=True)
+                    with open(os.path.join(self.project, test), "wb") as handle:
+                        handle.write(content)
+                else:
+                    self.write(test, content)
+                self.commit_all()
+                blob = subprocess.run(["git", "-C", self.project, "cat-file", "blob", "HEAD:" + test],
+                                      capture_output=True).stdout
+                os.remove(os.path.join(self.project, test))
+                git(self.project, "checkout", "--", test)
+                with open(os.path.join(self.project, test), "rb") as handle:
+                    self.assertNotEqual(handle.read(), blob)   # converted on checkout
+                self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+                self.assertEqual(self.run_main("status")[0], 0)
+                # The same attribute changed only in the working tree's .gitattributes is not the commit's.
+                where = ".gitattributes" if attributes else "clickthrough-tests/.gitattributes"
+                with open(os.path.join(self.project, where), "a") as handle:
+                    handle.write("*.js -ident -working-tree-encoding -text\n")
+                git(self.project, "update-index", "--assume-unchanged", where)
+                self.assertIn(test, GH.uncommitted_product_changes(self.project))
+                git(self.project, "update-index", "--no-assume-unchanged", where)
+                for name in (".gitattributes", "clickthrough-tests/.gitattributes", test):
+                    if os.path.exists(os.path.join(self.project, name)):
+                        os.remove(os.path.join(self.project, name))
+                self.reset()
+                git(self.project, "rm", "-q", "--ignore-unmatch", ".gitattributes", "clickthrough-tests/.gitattributes")
+                git(self.project, "commit", "-qm", "drop attributes")
+                self.reset()
 
     def test_a_filter_driver_does_not_vouch_for_a_test(self):
         # N6 last round: a `filter` driver is a program local configuration names; its clean output is not
