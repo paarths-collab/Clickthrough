@@ -108,7 +108,9 @@ flows: []
 # again when that scope changes, with:
 #   python3 .clickthrough/bin/ct-approve.py plan --by "<who, where>"
 # The approval is pinned in .clickthrough/approvals.yaml, not in this file, so
-# it can be protected with ct-guard.py (docs/approved-rules.md).
+# it can be protected with ct-guard.py (docs/approved-rules.md). ct-guard.py
+# protects this file too, except the results runs record here (status pass or
+# fail, last_run, finding).
 
 # Filled after reconciling the generated inventory against runtime/docs.
 inventory_review: {}

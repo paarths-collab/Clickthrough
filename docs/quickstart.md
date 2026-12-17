@@ -907,7 +907,9 @@ protects `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml`,
 `.clickthrough/bugs.yaml`, `.clickthrough/bin`, `.clickthrough/baselines`,
 `clickthrough-tests`, `userflow-tests`, `clickthrough.json` and
 `.github/workflows` by default, and keeps `.clickthrough/history.jsonl`
-append-only; `--path` adds more.
+append-only; `--path` adds more. In `flows.yaml` the results a run records
+(`status` set to `pass` or `fail`, `last_run`, `finding`) are not flagged; any
+other change to it is.
 The `protected-paths` job of the CI template (`.clickthrough/templates/ci-github.yml`) runs the base revision's
 copy on every pull request: see "Protected paths" in
 [pull requests](pull-requests.md).
