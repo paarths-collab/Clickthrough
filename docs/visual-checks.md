@@ -96,7 +96,10 @@ cannot point outside the run or baselines folder. A step is a number of at
 most 9 digits, optionally followed by `-` and an actor (`3`, `3-alice`), as in
 `step-3.png`; a longer number is refused (`--step`, `--image STEP=PATH`, an
 index entry), and a run file `step-<longer number>.png` is not a step
-screenshot.
+screenshot. A flow id, a step (with its actor) and a `--run` id each have at
+most 100 characters, and each number in `--ignore` at most 9 digits; longer
+ones are invalid input (exit 1), so a name the filesystem would refuse is
+never a traceback.
 
 Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
 Git-ignored: baselines are expectations, like approved case cards.
@@ -283,8 +286,12 @@ atomic write, as `ct-trace.py` does. A file that is not a valid list of
 assertions is never overwritten (exit 1). Invalid input is also appended as a
 failing assertion (outcome `invalid_input`), so a test that ignores the exit
 code cannot pass: that includes an invalid command line (an unknown option,
-`--tolerance abc`), which exits 1, not argparse's usual 2. An unexpected crash
-during `compare` is appended too (outcome `error`) before the traceback. When the
+`--tolerance abc`), which exits 1, not argparse's usual 2. An unexpected error
+(an input nobody foresaw, or a bug) in either command prints
+`{"error": "unexpected error: ..."}` and exits 1, never a traceback and never 0;
+for `compare` it is appended too (outcome `error`). Link loops are invalid input
+or a step that cannot be compared on every supported Python, including 3.11 and
+3.12, where `Path.resolve()` of a loop raises `RuntimeError`. When the
 file cannot be written at all (its folder is missing or read-only), the report
 with every verdict is still printed, stderr says
 `cannot write CT_ASSERTIONS_FILE ...; the verdicts above were not recorded`,

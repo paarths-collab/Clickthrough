@@ -1,8 +1,12 @@
 """Tests for scripts/ct-visual.py: approved visual baselines and pixel comparison of journey screenshots."""
+import contextlib
+import errno
 import importlib.util
+import io
 import json
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -434,8 +438,11 @@ class CompareTests(Project):
         os.environ["CT_ASSERTIONS_FILE"] = str(target)
         self.addCleanup(lambda: os.environ.pop("CT_ASSERTIONS_FILE") if old is None
                         else os.environ.__setitem__("CT_ASSERTIONS_FILE", old))
-        with self.assertRaises(RuntimeError):
-            visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):   # a clean error and exit 1, never a traceback or a pass
+            code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        self.assertEqual(code, 1)
+        self.assertIn("RuntimeError: boom", json.loads(err.getvalue().strip().splitlines()[-1])["error"])
         data = json.loads(target.read_text())
         self.assertEqual((data[0]["passed"], data[0]["outcome"]), (False, "error"))
         self.assertIn("RuntimeError: boom", data[0]["observed"])
@@ -1572,6 +1579,236 @@ class LargePageTests(unittest.TestCase):
         self.assertEqual(result["changed_pixels"], 2 * 30 * 200)
         self.assertEqual(one.rows[410], text[10])
         self.assertEqual(len(scanned), 200)   # only the rows the block covers, not all 720
+
+
+# Python 3.11 and 3.12 raise RuntimeError("Symlink loop from ...") from a non-strict Path.resolve() of a link
+# loop; 3.13 returns the path. This wrapper gives the script the 3.11 behaviour on any Python.
+OLD_RESOLVE = r"""
+import errno, os, pathlib, runpy, sys
+real = pathlib.Path.resolve
+def resolve(self, strict=False):
+    p = real(self, strict=strict)
+    try:
+        os.stat(p)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise RuntimeError("Symlink loop from %r" % str(p))
+    return p
+pathlib.Path.resolve = resolve
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def old_resolve(path, strict=False):
+    """In-process twin of OLD_RESOLVE, for patching pathlib.Path.resolve."""
+    p = REAL_RESOLVE(path, strict=strict)
+    try:
+        os.stat(p)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise RuntimeError("Symlink loop from %r" % str(p))
+    return p
+
+
+REAL_RESOLVE = Path.resolve
+
+
+class NoTracebackTests(Project):
+    """Last round: every listed input is a clean error with exit 1, on Python 3.11/3.12 as on 3.13."""
+
+    def interpreters(self):
+        found = [("simulated 3.11", [sys.executable, "-c", OLD_RESOLVE]), ("this python", [sys.executable])]
+        for name in ("python3.11", "python3.12"):
+            exe = shutil.which(name)
+            if exe and subprocess.run([exe, "-c", "import yaml"], capture_output=True).returncode == 0:
+                found.append((name, [exe]))
+        return found
+
+    def cli(self, prefix, args, root=None):
+        target = Path(self.root, "assertions.json")
+        target.unlink(missing_ok=True)
+        env = dict(os.environ, CT_ASSERTIONS_FILE=str(target))
+        p = subprocess.run(prefix + [SCRIPT, "--root", root or self.root] + args, capture_output=True, text=True,
+                           env=env, timeout=120)
+        recorded = json.loads(target.read_text()) if target.exists() else None
+        return p, recorded
+
+    def assert_clean(self, p, recorded, text, compare):
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+        error = json.loads(p.stderr.strip().splitlines()[-1])["error"]
+        self.assertTrue(any(t in error for t in ((text,) if isinstance(text, str) else text)), error)
+        if compare:   # a test that ignores the exit code still sees a failure
+            self.assertEqual(recorded[-1]["passed"], False)
+        else:
+            self.assertIsNone(recorded)
+
+    def test_a_looped_index_is_a_clean_error(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        index.unlink()
+        index.symlink_to(index)
+        for name, prefix in self.interpreters():
+            with self.subTest(name):
+                p, recorded = self.cli(prefix, ["compare", "--flow", "checkout", "--run", "browser-1"])
+                self.assert_clean(p, recorded, "index.yaml", True)
+
+    def test_a_looped_root_or_image_is_never_a_traceback(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        loop = Path(self.root, "loop.png")
+        loop.symlink_to(loop)
+        rootloop = Path(self.root, "rootloop")
+        rootloop.symlink_to(rootloop)
+        for name, prefix in self.interpreters():
+            with self.subTest(name, case="--root"):
+                p, recorded = self.cli(prefix, ["compare", "--flow", "checkout", "--run", "browser-1"],
+                                       root=str(rootloop))
+                # Python 3.13 resolves the loop to itself, and the folders under it are then not found.
+                self.assert_clean(p, recorded, ("--root", "run folder not found"), True)
+                p, recorded = self.cli(prefix, ["baseline", "approve", "--flow", "f", "--step", "1", "--image",
+                                                str(loop), "--by", "me"], root=str(rootloop))
+                self.assert_clean(p, recorded, ("--root", "--image"), False)
+            with self.subTest(name, case="--image"):
+                # An unreadable supplied screenshot is a step that cannot be compared (exit 4), as a missing one
+                # is: a recorded failure, never a pass or a traceback.
+                p, recorded = self.cli(prefix, ["compare", "--flow", "checkout", "--run", "browser-1",
+                                                "--image", f"1={loop}"])
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(p.returncode, 4, p.stderr)
+                self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "cannot_compare"))
+
+    def test_approve_through_a_looped_flow_folder_is_refused(self):
+        folder = Path(self.root, ".clickthrough/baselines/f1")
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(folder)
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        for name, prefix in self.interpreters():
+            with self.subTest(name):
+                p, recorded = self.cli(prefix, ["baseline", "approve", "--flow", "f1", "--step", "1", "--image",
+                                                image, "--by", "owner"])
+                self.assert_clean(p, recorded, "is a link out of", False)
+                self.assertTrue(folder.is_symlink())
+
+    def test_long_numbers_and_names_are_invalid_input(self):
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        approve = ["baseline", "approve", "--image", image, "--by", "me"]
+        cases = [
+            (approve + ["--flow", "f", "--step", "1", "--ignore", "9" * 5000 + ",0,1,1 clock"], "--ignore", False),
+            (approve + ["--flow", "f", "--step", "1", "--ignore", "0,0,1," + "9" * 10 + " clock"], "--ignore", False),
+            (approve + ["--flow", "a" * 300, "--step", "1"], "--flow", False),
+            (approve + ["--flow", "f", "--step", "1-" + "a" * 300], "--step", False),
+            (["compare", "--flow", "a" * 300, "--run", "browser-1"], "--flow", True),
+            (["compare", "--flow", "checkout", "--run", "r" * 300], "--run", True),
+            (["compare", "--flow", "checkout", "--run", "browser-1", "--step", "1-" + "a" * 300], "--step", True),
+            (["compare", "--flow", "checkout", "--run", "browser-1", "--image", "1-" + "a" * 300 + "=x.png"],
+             "--image", True),
+        ]
+        for args, text, compare in cases:
+            with self.subTest(args=[a[:20] for a in args]):
+                p, recorded = self.cli([sys.executable], args)
+                self.assert_clean(p, recorded, text, compare)
+        self.assertFalse(Path(self.root, ".clickthrough/baselines/index.yaml").exists())
+
+    def test_an_id_at_the_length_limit_is_still_accepted(self):
+        flow = "f" * visual.MAX_ID
+        step = "1-" + "a" * (visual.MAX_ID - 2)
+        code, out, err = run(["baseline", "approve", "--flow", flow, "--step", step, "--image",
+                              self.write("shots/s.png", encode(64, 48, page(64, 48))), "--by", "me",
+                              "--ignore", "0,0,1,1 clock"], self.root)
+        self.assertEqual(code, 0, err)
+
+    def test_any_unexpected_error_in_approve_is_a_clean_exit_one(self):
+        real = visual.approve
+        def boom(root, args):
+            raise ValueError("boom")
+        visual.approve = boom
+        self.addCleanup(setattr, visual, "approve", real)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = visual.main(["--root", self.root, "baseline", "approve", "--flow", "f", "--step", "1",
+                                "--image", "x.png", "--by", "me"])
+        self.assertEqual(code, 1)
+        self.assertIn("ValueError: boom", json.loads(err.getvalue().strip())["error"])
+
+    def test_an_error_after_the_comparison_is_never_a_pass(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        target = Path(self.root, "assertions.json")
+        real = visual.append_assertions
+        calls = []
+        def boom(path, items):
+            calls.append(items)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return real(path, items)
+        visual.append_assertions = boom
+        self.addCleanup(setattr, visual, "append_assertions", real)
+        os.environ["CT_ASSERTIONS_FILE"] = str(target)
+        self.addCleanup(os.environ.pop, "CT_ASSERTIONS_FILE", None)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        self.assertEqual(code, 1, err.getvalue())
+        recorded = json.loads(target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "error"))
+        self.assertIn("RuntimeError: boom", recorded[-1]["observed"])
+
+
+class FuzzTests(Project):
+    """No command line, however odd, ends in an uncaught exception: main returns 0, 1 or 4, and a compare
+    that is not a pass leaves a failing assertion."""
+
+    def test_random_command_lines_never_raise(self):
+        image = self.shot(1, page(64, 48))
+        self.assertEqual(self.approve(1, image)[0], 0)
+        base = Path(self.root, ".clickthrough/baselines")
+        for name in ("loopflow", "loop.png"):
+            Path(self.root, name).symlink_to(Path(self.root, name))
+        Path(self.root, "dangling").symlink_to(Path(self.root, "nowhere"))
+        rng = random.Random(20261217)
+        long = lambda c, n: c * n
+        values = ["", "1", "0", "-1", "1-a", "..", "../x", "a/b", "checkout", "browser-1", "1280x800", "0x0",
+                  "nan", "inf", "1e999", "9" * 5000, long("a", 300), long("9", 20), "1-" + long("a", 300),
+                  str(Path(self.root, "loopflow")), str(Path(self.root, "loop.png")), str(Path(self.root, "dangling")),
+                  image, "1=" + str(Path(self.root, "loop.png")), "1=" + image, "x\nchk", "é", "\u202e",
+                  "0,0,1,1 clock", "9" * 5000 + ",0,1,1 c", "0,0,1,1", "a\x00b", str(base), str(base / "index.yaml"),
+                  "--help", "-x"]
+        options = {"compare": ["--flow", "--run", "--step", "--image", "--viewport", "--tolerance", "--max-changed",
+                               "--max-ignored", "--max-regions"],
+                   "approve": ["--flow", "--step", "--image", "--by", "--viewport", "--ignore", "--max-ignored",
+                               "--replace"]}
+        target = Path(self.root, "assertions.json")
+        os.environ["CT_ASSERTIONS_FILE"] = str(target)
+        self.addCleanup(os.environ.pop, "CT_ASSERTIONS_FILE", None)
+        for n in range(400):
+            command = rng.choice(["compare", "approve"])
+            argv = ["--root", rng.choice([self.root, self.root, str(Path(self.root, "loopflow")), "a\x00b"])]
+            argv += ["compare"] if command == "compare" else ["baseline", "approve"]
+            required = (["--flow", "--run"] if command == "compare" else ["--flow", "--step", "--image", "--by"])
+            for opt in required + rng.sample(options[command], rng.randint(0, 4)):
+                if rng.random() < 0.05:
+                    continue   # a missing required option is a usage error
+                argv.append(opt)
+                if opt != "--replace":
+                    argv.append(rng.choice(values))
+            target.unlink(missing_ok=True)
+            patch = n % 2 == 0   # every other run with the Python 3.11/3.12 resolve()
+            if patch:
+                Path.resolve = old_resolve
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        code = visual.main(argv)
+                    except SystemExit as exc:   # --help
+                        code = exc.code
+            except BaseException as exc:
+                self.fail(f"{argv!r} raised {type(exc).__name__}: {exc}")
+            finally:
+                Path.resolve = REAL_RESOLVE
+            self.assertIn(code, (0, 1, 4), argv)
+            if command == "compare" and code not in (0, None) and "--help" not in argv:
+                recorded = json.loads(target.read_text())
+                self.assertFalse(all(r["passed"] for r in recorded), argv)
 
 if __name__ == "__main__":
     unittest.main()

@@ -160,6 +160,10 @@ is a link to its approved baseline is refused like `--image` (checked again on
 the file actually read). A step number has at most 9 digits, and a baselines
 folder that is a file, a dangling link or a loop is invalid input for `compare`
 and `baseline approve`.
+A link loop (index, flow folder, `--root`, `--image`) is no longer a traceback
+on Python 3.11 and 3.12; flow, step and run ids have at most 100 characters and
+`--ignore` numbers at most 9 digits; and any unexpected error exits 1 with a
+JSON error (and, for `compare`, a failing assertion), never a traceback.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
