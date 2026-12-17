@@ -54,6 +54,14 @@ copied gate verdict would never reflect what the watcher ran.
 
 One JSON object per cycle on standard output (JSON Lines), and the last one in
 `.clickthrough/runs/watch/status.json`. Human lines go to standard error.
+The watcher writes only in that folder (`status.json`, `watch.lock`,
+`batch.out`, `batch.err`). It refuses to start, and a cycle to start a batch,
+when the folder, `.clickthrough/runs` or `.clickthrough` is a symlink, or
+`watch.lock`, `batch.out` or `batch.err` is one or has another hard link: it
+never writes through a link. Each write opens the folder again one level at a
+time without following links, so a folder swapped for a link while the watcher
+runs is not written through either: `status.json` is then not written, the
+cycle's line is still printed, and the watcher stops with exit 2.
 
 ```json
 {"version": 1, "cycle": 3, "started_at": "...", "ended_at": "...",
@@ -75,7 +83,7 @@ One JSON object per cycle on standard output (JSON Lines), and the last one in
 | `changed_by_batch` | only files that changed while the last batch ran changed again; no batch was started, `gate` is copied, exit 2 (below) |
 | `waiting_git_operation` | a merge, rebase, cherry-pick, revert or bisect is in progress; the cycle runs when it ends |
 | `stack_busy` | `ct-env` is changing the local stack; retried every interval |
-| `error` | a tool failed; `error` says how |
+| `error` | a tool failed, flows.yaml is not valid YAML (`--select all`), or the project could not be read; `error` says how, exit 2 |
 | `running` | in `status.json` only, while a batch runs: `batch` holds its `pid`, `run_id`, `flows` and `started_at` |
 | `stopped` | the watcher was stopped (Ctrl-C, SIGTERM, a closed terminal); exit 130 |
 
@@ -116,8 +124,8 @@ Have the test write to `CT_EVIDENCE_DIR` instead.
   that one runs too, the next change is `changed_by_batch`: two batches.
 
 The watcher cannot tell who changed a file. If you edited one of those files
-yourself while a batch ran, it may be counted as the batch's: save it again and
-it is tested. `changed_by_batch` exits 2, because nothing was tested for that
+yourself while a batch ran, it may be counted as the batch's: save it again
+(even unchanged) and it is tested. `changed_by_batch` exits 2, because nothing was tested for that
 change. The same goes for `superseded`: the reason names the paths, never who
 changed them.
 

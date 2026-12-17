@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -94,6 +95,26 @@ class QuickScanTest(unittest.TestCase):
         (self.root / '.clickthrough/runs/r1/run.json').write_text('{}\n')
         self.assertEqual(ct_changes.changed_paths(before, ct_changes.file_scan(self.root), self.root),
                          ['out.txt', 'src/a.js'])
+
+    def test_a_file_vanishing_while_the_tree_is_read_is_read_again(self):
+        # sweep N45: a file listed by product_files and gone before it is hashed raised FileNotFoundError.
+        real, calls = ct_changes.identity, []
+
+        def vanishing(root, *args, **kwargs):
+            calls.append(root)
+            if len(calls) == 1:
+                raise FileNotFoundError(2, 'No such file or directory', str(Path(root) / 'src/.a.js.swp'))
+            return real(root, *args, **kwargs)
+        expected = ct_changes.exact_state(self.root)
+        with mock.patch.object(ct_changes, 'identity', vanishing):
+            self.assertEqual(ct_changes.exact_state(self.root), expected)
+        self.assertEqual(len(calls), 2)
+
+    def test_a_tree_that_keeps_failing_to_read_raises(self):
+        with mock.patch.object(ct_changes, 'identity', side_effect=FileNotFoundError(2, 'gone')), \
+                mock.patch.object(ct_changes.time, 'sleep'):
+            with self.assertRaises(FileNotFoundError):
+                ct_changes.exact_state(self.root)
 
     def test_outside_git_there_is_no_quick_scan(self):
         with tempfile.TemporaryDirectory() as tmp:
