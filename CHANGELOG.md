@@ -175,9 +175,25 @@ that sets a `run.env` or host variable other than by `NAME=value` (`read PGHOST
 < file`, `printf -v PGHOST`, `for PGHOST in`) or runs a file in its own shell
 (`source FILE`, `. FILE`) is refused, naming the variable or the form. A command
 that changes `IFS` has its unquoted variables refused as unresolved (quote them),
-a script a shell reads from a here-string or from `echo`/`printf` through a pipe
-is read like a here-document, and another program piped into a shell
-(`./gen | bash`) is refused.
+and a data command that feeds text to a shell or interpreter at run time is
+refused in every form, honest or not, with the form named: a here-document or
+here-string to any command (`psql <<SQL` included), a process substitution
+(`<(...)`, `>(...)`), a pipe into a shell or interpreter (`| bash`, `| tcsh`,
+`| pwsh`, `| python3`, `| node`, `| ssh`, `| xargs`), `echo` or `printf` piped
+into any command, `eval`, `source`, `sudo -s`/`-i`, and `ssh` with a remote
+command or redirected stdin. Put the script or input in a file and run it as a
+command of its own (`bash seed.sh`, `psql -h localhost -f seed.sql`). A
+backslash escape in a libpq host value (`psql "host='db\.example.com'"`, `-h`,
+`--host`, `*HOST`) is refused too, as libpq removes it; SQL Server's
+`Server=host\instance` is unchanged.
+
+This guard is a safety net against mistakes, not a security boundary. It reads
+command text and catches a copied production URL or a wrong `-h`; a command
+written to get past it (a script in another language, a file it runs, an
+obfuscated form) can still reach any host the machine can reach. Real
+protection is network isolation: run data steps in a container, VM or sandbox
+with no route or credentials to production (`docs/environments.md`, "Where data
+commands point", lists the limits).
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old

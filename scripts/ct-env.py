@@ -387,7 +387,30 @@ _EXPANSION = {'known': {}, 'unresolved': None, 'commands': None, 'removed': froz
 # The operands of echo and printf piped into a shell are read as the script; cat prints its files (like bash FILE,
 # which runs a file as a command of its own) or its here-document or here-string, which is read.
 STDIN_SCRIPT = UNREADABLE + 'stdin-script'
-SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'su', 'runuser', 'flock'})
+SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'su', 'runuser', 'flock',
+                    'csh', 'tcsh', 'rbash', 'yash', 'posh', 'pwsh', 'powershell'})
+# Text fed to a shell or interpreter at run time is refused in every form, whatever the text says: the check reads
+# the command, not what a program writes or what a here-document holds once bash has expanded it. Each entry is
+# FEEDS + the construct, which the refusal names. This is a fail-closed rule for mistakes, not a security boundary.
+FEEDS = UNREADABLE + 'feeds '
+FEED_HEREDOC = FEEDS + 'a here-document (<<EOF)'
+FEED_HERESTRING = FEEDS + "a here-string (<<< '...')"
+FEED_PROCESS = FEEDS + 'a process substitution (<(...) or >(...))'
+FEED_PIPE = FEEDS + 'a pipe into a shell or interpreter (... | bash, ... | python3, ... | ssh, ... | xargs)'
+FEED_ECHO = FEEDS + 'echo or printf piped into another command'
+FEED_EVAL = FEEDS + 'eval'
+FEED_SUDO_SHELL = FEEDS + 'sudo -s or sudo -i (a shell)'
+FEED_SSH_COMMAND = FEEDS + 'ssh with a remote command'
+FEED_SSH_STDIN = FEEDS + 'ssh reading stdin (< FILE)'
+# A backslash in a libpq host value (host='db\\.example.com', -h 'db\\.example.com'): libpq removes it in a
+# connection string, so the host it connects to is not the text this check reads.
+BACKSLASH_HOST = UNREADABLE + 'backslash-host'
+LIBPQ_HOST = re.compile(r'(?i)(?:^|[\s;\'"(,=])(?:host|hostaddr)\s*=\s*(?:\'((?:[^\'\\]|\\.)*)\'?|"([^"]*)"?|([^\s;\'"]*))')
+# Programs that run the text they read on stdin as code: shells, interpreters, and programs that turn their stdin
+# into commands or arguments (ssh to a remote shell, xargs, parallel).
+INTERPRETER = re.compile(r'(?:python|pypy|perl|ruby|php|lua|luajit|tclsh|wish|node|nodejs|deno|bun|Rscript|R|irb|'
+                         r'jshell|osascript|ts-node|tsx|julia|groovy|guile|racket|elixir|erl|ghci|ksh93|busybox|'
+                         r'ssh|xargs|parallel)[0-9.]*(?:\.exe)?')
 # Client programs whose own short option names the server: mysql -h db, mysql -hdb, sqlcmd -S db.
 SHORT_HOST_OPTION = {
     **dict.fromkeys(('mysql', 'mysqldump', 'mysqladmin', 'mysqlimport', 'mysqlshow', 'mysqlcheck', 'mysqlpump', 'mysqlsh',
@@ -603,6 +626,7 @@ def _shell_read(text, nested, data):
     heredocs, drop_next, i, n = [], False, 0, len(text)
     piped = set()  # indexes of commands whose output a | sends to the next command
     herestrings, herestring_next = [], False  # (index of the command, the here-string word): bash <<< 'SCRIPT'
+    stdin_from = set()  # indexes of commands whose stdin a < FILE (or <&N) redirection sets
 
     def end_word():
         nonlocal word, in_word, drop_next, literal, herestring_next
@@ -696,16 +720,20 @@ def _shell_read(text, nested, data):
         elif c in '<>' and text[i + 1:i + 2] == '(':  # process substitution
             j = _closing(text, i + 2, '(', ')')
             nested.append(text[i + 2:j])
+            nested.append(FEED_PROCESS)
             word.append(UNREADABLE)
             in_word, i = True, j + 1
         elif c in '<>':
+            descriptor = ''
             if in_word and ''.join(word).isdigit():  # 2>file: the digits name a descriptor
-                word, in_word = [], False
+                descriptor, word, in_word = ''.join(word), [], False
             end_word()
             if text.startswith('<<<', i):
                 i += 3  # a here-string is a word of the command, and the script when a shell reads it
                 herestring_next = True
+                nested.append(FEED_HERESTRING)
             elif text.startswith('<<', i):
+                nested.append(FEED_HEREDOC)
                 strip = text.startswith('<<-', i)
                 i += 3 if strip else 2
                 while i < n and text[i] in ' \t':
@@ -717,6 +745,8 @@ def _shell_read(text, nested, data):
                 heredocs.append((delimiter, strip, len(commands)))  # read once the line ends
                 i = j
             else:
+                if c == '<' and descriptor in ('', '0'):
+                    stdin_from.add(len(commands))
                 i += 1
                 while i < n and text[i] in '<>&|':
                     i += 1
@@ -740,6 +770,20 @@ def _shell_read(text, nested, data):
                      len(words))
         return (os.path.basename(words[start]), words[start + 1:]) if start < len(words) else ('', [])
 
+    def runs_stdin(words):
+        return any(os.path.basename(w) in SHELLS or INTERPRETER.fullmatch(os.path.basename(w)) for w in words)
+
+    for index in sorted(piped):  # any text piped into a shell or interpreter; echo or printf piped anywhere
+        if index + 1 < len(commands) and runs_stdin(commands[index + 1]):
+            nested.append(FEED_PIPE)
+        program, operands = program_of(commands[index])
+        while program in ('command', 'builtin', 'exec', 'nohup', 'time', 'env', 'sudo') and operands:
+            program, operands = program_of([w for w in operands if not w.startswith('-')] or [''])
+        if program in ('echo', 'printf'):
+            nested.append(FEED_ECHO)
+    for index in sorted(stdin_from):  # ssh localhost < script.sh: the remote shell runs the file
+        if index < len(commands) and any(os.path.basename(w) == 'ssh' for w in commands[index]):
+            nested.append(FEED_SSH_STDIN)
     for index in sorted(piped):  # echo 'SCRIPT' | bash, printf '%s' 'SCRIPT' | sh, gen | bash
         if index + 1 >= len(commands) or not any(os.path.basename(w) in SHELLS for w in commands[index + 1]):
             continue
@@ -900,6 +944,8 @@ def _ssh_option(option, found, depth):
         found += [(re.sub(r':\d+$', '', p.rpartition('@')[2]).strip('[]').lower(), True)
                   for p in value.split(',') if p.strip() and p.strip().lower() != 'none']
     elif key in ('proxycommand', 'localcommand', 'remotecommand'):
+        if key == 'remotecommand':
+            found.append((FEED_SSH_COMMAND, False))
         _scan_script(value, found, depth + 1)
 
 
@@ -940,6 +986,7 @@ def _remote_shell_hosts(tool, words, found, depth):
             continue
         if tool in ('ssh', 'sftp', 'mosh') and host_seen:
             if tool == 'ssh':  # ssh reads options after the host too; the first other word starts the remote command
+                found.append((FEED_SSH_COMMAND, False))
                 _scan_script(' '.join(words[i - 1:]), found, depth + 1)
             return
         if URL_START.match(word):
@@ -1067,6 +1114,7 @@ def _file_name(text):
 def _scan_words(words, found, depth):
     """Hosts one simple command names, as (host, loopback_only) pairs added to found."""
     data = _data_words(words)
+    client = any(SHORT_HOST_OPTION.get(os.path.basename(w)) == '-h' for w in words)
     for i, word in enumerate(words):
         nxt = words[i + 1] if i + 1 < len(words) else None
         spaced = bool(re.search(r'\s', word))
@@ -1171,8 +1219,14 @@ def _scan_words(words, found, depth):
             for other in later:
                 if not other.startswith('-'):
                     _scan_script(other.partition('=')[2] if program == 'alias' else other, found, depth + 1)
-        if program == 'eval' and later:
-            _scan_script(' '.join(later), found, depth + 1)
+        if program == 'eval':
+            found.append((FEED_EVAL, False))
+            if later:
+                _scan_script(' '.join(later), found, depth + 1)
+        if program == 'sudo' and _sudo_shell(later):
+            found.append((FEED_SUDO_SHELL, False))
+        if _libpq_backslash(word, words[i - 1] if i else None, client):
+            found.append((BACKSLASH_HOST, False))
         if program == 'env':
             for j, other in enumerate(later):
                 if other in ('-S', '--split-string') and j + 1 < len(later):
@@ -1185,6 +1239,46 @@ def _scan_words(words, found, depth):
             _scan_script(word, found, depth + 1)  # a command handed over as one word: watch 'curl ...'
 
 
+def _sudo_shell(words):
+    """Whether sudo's options (the words after sudo) ask for a shell: -s, -i, --shell, --login, also in a cluster
+    such as -Ei or -su; the value of -u, -g, -C, -D, -p, -r, -t, -T, -U is skipped."""
+    k = 0
+    while k < len(words) and words[k].startswith('-') and words[k] != '--':
+        option = words[k]
+        k += 1
+        if option.startswith('--'):
+            name, eq, _ = option.partition('=')
+            if name in ('--shell', '--login'):
+                return True
+            if not eq and name in ('--user', '--group', '--close-from', '--chdir', '--prompt', '--role', '--type',
+                                   '--command-timeout', '--other-user', '--host'):
+                k += 1
+            continue
+        for j, letter in enumerate(option[1:], 1):
+            if letter in 'si':
+                return True
+            if letter in 'ugCDprtTU':
+                k += 0 if option[j + 1:] else 1
+                break
+    return False
+
+
+def _libpq_backslash(word, prev, client):
+    """A backslash in a host value: host= or hostaddr= in a libpq connection string (quoted or not), which libpq
+    unescapes, the value of -h of a client listed with -h (client), of a --host option, or of a *HOST variable. SQL Server forms
+    (Server=host\\instance, sqlcmd -S, (localdb)\\X) keep their backslash."""
+    if '\\' not in word:
+        return False
+    if any('\\' in (m.group(1) or m.group(2) or m.group(3) or '') for m in LIBPQ_HOST.finditer(word)):
+        return True
+    host_option = r'(?i)--?[a-z0-9_-]*host(?:name|addr)?'
+    if prev is not None and (client and re.fullmatch(r'-[A-Za-z]*h', prev) or re.fullmatch(host_option, prev)):
+        return True
+    name = word.partition('=')[0]
+    return bool((client and re.match(r'-[A-Za-z]*h.', word)) or re.fullmatch(host_option, name)
+                or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:HOST|HOSTNAME|HOSTADDR)', name))
+
+
 def _scan_script(text, found, depth=0):
     if depth > 8:
         found.append((UNREADABLE + 'nested', True))
@@ -1195,8 +1289,8 @@ def _scan_script(text, found, depth=0):
     for words in commands:
         _scan_words(words, found, depth)
     for script in nested:
-        if script == STDIN_SCRIPT:
-            found.append((STDIN_SCRIPT, False))
+        if script == STDIN_SCRIPT or script.startswith(FEEDS):
+            found.append((script, False))
             continue
         _scan_script(script, found, depth + 1)
     for body in data:  # a here-document a client reads (psql <<SQL): only connection strings and \c in it count
@@ -1444,11 +1538,26 @@ def check_data_step(entry, name, run, args, env=None, passed=()):
                 'mapfile, getopts, declare -n, unset, an array element or arithmetic), so the value a program reads from '
                 'it is not known before the command runs. Write NAME=value with the value in the command, or set it '
                 'in the environment and list its name under run.env: ct-env then checks the value it has')
-    remote = [label for label, _ in commands if not _all_local(scans[label])]
+    remote = [label for label, _ in commands if not _all_local(
+        [(h, strict) for h, strict in scans[label] if not h.startswith(FEEDS) and h != BACKSLASH_HOST])]
     if remote:
         raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container, '
                        'or a connection this check cannot read. ct-env changes data only through local services, and no target field (confirmed_by, '
                        'remote_dependencies) makes a host written into a command local. Point the command at a local service')
+    for label, _ in commands:
+        constructs = list(dict.fromkeys(h[len(FEEDS):] for h, _ in scans[label] if h.startswith(FEEDS)))
+        if constructs:
+            raise EnvError(
+                f'refusing {what}: {label} feeds text to a shell or interpreter at run time: {"; ".join(constructs)}. '
+                'ct-env refuses every such form in a data command, whatever the text says, as it cannot read what '
+                'the shell or interpreter will run. To allow it, put the script or input in a file in the project and '
+                'run that file as a command of its own (bash seed.sh, psql -h localhost -f seed.sql, python3 seed.py), '
+                'or write the commands into the step')
+        if any(h == BACKSLASH_HOST for h, _ in scans[label]):
+            raise EnvError(
+                f'refusing {what}: {label} writes a backslash escape inside a host value (host=..., hostaddr=..., -h, '
+                '--host or a *HOST variable). libpq removes a backslash in a connection string, so the host it '
+                'connects to is not the text the check reads. To allow it, write the host without a backslash')
     remote = [var for var in passed if not all(local_host(h) for h in env_value_hosts(var, env[var]))]
     if remote:
         raise EnvError(f'refusing {what}: {", ".join(remote)} (from run.env) points at a host that is not this machine or '

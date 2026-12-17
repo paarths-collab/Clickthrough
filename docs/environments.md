@@ -236,6 +236,19 @@ itself reads as production (`prod-db`, `live`, `staging`), which is refused.
 
 ## Where data commands point
 
+> **The production guard is a safety net against mistakes, not a security
+> boundary.** It reads the text of a data command before the command runs and
+> refuses one that names a host off this machine, so a copied production URL,
+> a wrong `-h` or a stale `DATABASE_URL` does not reach real data by accident.
+> It is a heuristic over shell text: a command written to get past it (a host
+> assembled at run time, a script in another language, a file the command
+> reads, an obfuscated form not listed below) can still reach any host the
+> machine can reach. Real protection is isolation: run the stack and its data
+> steps where production is not reachable (a container or VM with no route or
+> credentials to production, a network policy or firewall, `isolation:` on the
+> target, see `docs/isolation.md`), and keep production credentials out of the
+> shell that runs `ct-env.py`.
+
 The commands that change data are checked too, before anything runs: `run.seed`
 and `run.reset_check` for `seed`; `run.reset` and `run.reset_check` for `reset`;
 `run.seed`, `run.reset`, `run.dirty`, `run.reset_check` and `run.clock.set` for
@@ -283,8 +296,48 @@ the value the variable has and is not refused. A command that changes `IFS` in
 any way (`IFS=Q`, `declare IFS=Q`, `read IFS`) makes bash split a variable's
 unquoted value at characters the check does not know, so there every unquoted
 expansion of a variable is refused as unresolved, a `run.env` name included;
-quote it (`"$NAME"`) or leave `IFS` alone. A here-document read by a program
-other than a shell is data (see below), and its expansions are not refused.
+quote it (`"$NAME"`) or leave `IFS` alone.
+
+A data command that feeds text to a shell or interpreter at run time is
+refused in every form, whatever the text says, honest or not, as the check
+cannot read what the shell or interpreter will run. The refusal names the
+form:
+
+- a here-document (`<<EOF`, `<<-EOF`) or a here-string (`<<< '...'`) to any
+  command, a database client included (`psql <<SQL`, `psql <<< 'select 1'`);
+- a process substitution, `<(...)` or `>(...)`, anywhere (`bash <(./gen)`,
+  `bash < <(./gen)`, `cat <(./gen) | bash`, `exec 3< <(./gen)`);
+- a pipe into a shell or interpreter: a command after `|` that has, as any of
+  its words, `sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `ash`, `fish`, `csh`,
+  `tcsh`, `rbash`, `yash`, `posh`, `pwsh`, `powershell`, `su`, `runuser`,
+  `flock`, `python`, `pypy`, `perl`, `ruby`, `php`, `lua`, `tclsh`, `node`,
+  `deno`, `bun`, `Rscript`, `R`, `irb`, `osascript`, `busybox` and similar
+  (with a version suffix too: `python3.12`), `ssh`, `xargs` or `parallel`
+  (`./gen | bash`, `cat seed.sh | bash`, `./gen | sudo -u app sh`,
+  `./gen | python3`, `cat hosts | xargs psql -h`);
+- `echo` or `printf` piped into any command (`echo 'select 1' | psql`,
+  `printf ... | tee x.log | bash`), as both can decode escapes (`\x2e`,
+  `\056`) that hide a host;
+- `eval`, and `source FILE` or `. FILE` (refused with their own message, see
+  above);
+- `sudo -s`, `sudo -i`, `sudo --shell`, `sudo --login` (also in a cluster such
+  as `-Ei`);
+- `ssh` with a remote command (`ssh localhost ./seed.sh`,
+  `-o RemoteCommand=...`) or with its stdin redirected (`ssh localhost <
+  seed.sh`).
+
+To allow such a step, put the script or input in a file in the project and run
+that file as a command of its own (`bash seed.sh`, `psql -h localhost -f
+seed.sql`, `python3 seed.py`), or write the commands into the step. A plain
+input redirection from a file (`psql -h localhost < seed.sql`, `bash <
+seed.sh`) runs, as does a pipe between other programs (`pg_dump -h localhost
+app | gzip > dump.gz`, `./seed 2>&1 | tee seed.log`). A backslash escape inside
+a host value is refused too: `host=` or `hostaddr=` in a libpq connection
+string, quoted or not (`psql "host='db\.example.com'"`, `psql
+host=db\.example.com`), as libpq removes the backslash and connects to a host
+the check did not read, and the value of `-h` for a database client, of a
+`--host` option or of a `*HOST` variable. SQL Server forms keep their
+backslash (`Server=(localdb)\MSSQLLocalDB`, `sqlcmd -S localhost\SQLEXPRESS`).
 A redirection's file is not an operand, except bash's `/dev/tcp/HOST/PORT` and
 `/dev/udp/HOST/PORT`, whose host is read (`> /dev/tcp/10.0.0.5/6379`,
 `exec 3<>/dev/tcp/...`; an empty host counts as not local). The script inside a
@@ -368,20 +421,12 @@ simple command these hosts are read:
   `-o HostName=`, `-o ProxyJump=`, `-J`, and `-o ProxyCommand=` and `rsync -e`
   read as commands. These must be loopback (`localhost`, `127.0.0.1`, `::1`):
   a single-label name may be an alias in ssh's config, and `-F` is refused;
-- the script given to `bash -c` (and `sh`, `su -c`, `flock -c`), `eval`,
-  `env -S`, ssh's remote command, a here-document or here-string read by a
-  shell, the operands of `echo` and `printf` piped into a shell, and a
-  quoted command handed to another program as one word (`watch 'curl ...'`).
-  A here-document or here-string counts as read by a shell when a shell is any
-  word of its command (`bash <<EOF`, `bash <<< '...'`, `sudo -u app bash <<EOF`,
-  `timeout 60 bash <<EOF`) or of a command its output is piped into
-  (`cat <<EOF | bash`, `echo '...' | sh`); `cat` and `tee` between them pass
-  the text on. `cat FILE | bash` runs a file, like `bash FILE`; any other
-  program piped into a shell (`./gen | bash`) is refused, as the script it
-  writes is not known before the command runs.
-  A here-document read by any other program (`psql <<SQL`) is data: only
-  connection strings in it are read, and psql's `\c dbname user host`
-  (also in `psql -c`).
+- the script given to `bash -c` (and `sh`, `su -c`, `flock -c`), `env -S`,
+  `trap` and `alias`, and a quoted command handed to another program as one
+  word (`watch 'curl ...'`); psql's `\c dbname user host` in `psql -c`. (The
+  forms that feed text at run time, listed above, are refused before their
+  text matters; their text is still read, so a refusal may name a host
+  instead.)
 
 A data command that picks an environment by a production-like name is refused
 too, with its own message: an assignment named `*_ENV`, `ENV`, `*_ENVIRONMENT`,
@@ -397,10 +442,16 @@ The same hosts count as local as for `run.env`, except where ssh connects.
 Anything else refuses the step, naming the command but never the host or value,
 and nothing on the target overrides it: not `confirmed_by`, not
 `remote_dependencies`. A seed that downloads fixtures from a web address is
-refused too; fetch them in `run.install` or commit them. Limits: a host the
-command reaches through a script in another language (`python3 -c`, an SQL
-statement, `mongosh --eval`), a file it reads or runs, or a config file is not
-seen. A `run.env` value is checked as above and stands for the
+refused too; fetch them in `run.install` or commit them. Limits, as the guard is a safety net and not a security boundary: a host the
+command reaches through a script in another language given as an argument
+(`python3 -c`, `node -e`, an SQL statement, `mongosh --eval`), a file it reads
+or runs (`bash seed.sh` runs whatever `seed.sh` says), or a config file is not
+seen. A wrapper the check does not know can hide a program's name from the
+`echo`/`printf` rule (`sudo -u app echo ... | psql`), and an interpreter
+under a name not listed above (a copy or a symlink, `./py`) is not seen as
+one when text is piped into it. A deliberately obfuscated form not listed in
+this section is in the same class: it is not refused unless a rule above
+catches it. A `run.env` value is checked as above and stands for the
 variable when the command expands it; a command that sets it from a file
 (`source .env`, `. ./vars.sh`) is refused, and other variables are not passed to
 the step, and expanding one is refused.
@@ -411,8 +462,9 @@ not say it is a destination, a dotted name without a port
 `kcat -b db.example.com`) and an all-digit address (`./seed 167772165`) are not
 read. A network client the scan cannot see by name is not read as one (a
 program name from a command substitution, `$(printf curl) api.example.com/x`,
-is refused as unresolved): a shell function, `xargs` fed from a pipe (`echo api.example.com/x | xargs
-curl`), or a script written to a file and then run. Server-side and client
+is refused as unresolved): a shell function, `xargs` fed other than through a
+pipe in the command (`xargs curl < hosts.txt`; a pipe into `xargs` is refused),
+or a script written to a file and then run. Server-side and client
 shell escapes (redis `MIGRATE`, psql `\!`, mysql `system`),
 `openssl s_client -connect host` without a port, and YAML or JS objects
 (`{host: db.example.com}`) are not read either. An all-digit address without a port is not read in a `run.env` value or
@@ -421,9 +473,10 @@ is refused in both), as it reads the same as a count or a size, and neither is
 a short dotted form (`10.1`) outside a destination option or a host variable, as
 it reads the same as a version. In a
 JSON value only a string under a key that names a host or URL is read, not an
-array (`{"hosts": ["db.example.com"]}`). A here-document whose command names a
-shell anywhere among its words (`./seed bash <<EOF`) is read as a script, so it
-may be refused for a URL that is only data. A name only a resolver or tool config knows (a TNS alias such as
+array (`{"hosts": ["db.example.com"]}`). A pipe into a command that has an
+interpreter's name anywhere among its words (`./gen | grep bash`,
+`./export | python3 -m json.tool`) is refused, even when the interpreter only
+reads data. A name only a resolver or tool config knows (a TNS alias such as
 `scott/tiger@orcl`, an ssh alias, a `pg_service.conf` service), cloud CLIs
 (`heroku pg:reset`, `supabase db reset --linked`) and an environment picked by
 a setting not listed above (`rails runner -e production`) are not seen either.

@@ -263,11 +263,12 @@ class ProdGuardTest(unittest.TestCase):
     def test_honest_seeds_that_only_mention_a_url_or_use_h_for_sizes_still_run(self):
         (self.root / 'sizes.txt').write_text('1K\n2M\n')
         (self.root / 'data.json').write_text('{}')
+        (self.root / 'links.sql').write_text("INSERT INTO links VALUES ('https://example.com');\n")
         for command in (f'{PY} mark.py seed "INSERT INTO links VALUES (\'https://example.com/avatar.png\')"',
                         [PY, 'mark.py', 'seed', "INSERT INTO links VALUES ('https://example.com')"],
                         f'{PY} mark.py seed && sort -h sizes.txt && du -h data.json',
                         f'# fixtures documented at https://wiki.example.com/seed\n{PY} mark.py seed',
-                        f"{PY} mark.py seed <<'SQL'\nINSERT INTO links VALUES ('https://example.com');\nSQL\n",
+                        f"{PY} mark.py seed -f links.sql < links.sql",
                         f'{PY} mark.py seed --email alice@example.com > seed.log 2>&1'):
             with self.subTest(command=command):
                 self.assert_seed_runs(command)
@@ -433,8 +434,10 @@ class ProdGuardTest(unittest.TestCase):
                 with self.subTest(head=head, body=body):
                     self.assert_seed_refused(f'{PY} mark.py seed && {head}\n{body}\nEOF\n')
         env = load_env()
-        self.assertTrue(env.command_is_local("cat <<'SQL' | psql -h localhost\nINSERT INTO t VALUES ('https://x.example.com');\nSQL\n"))
-        self.assertTrue(env.command_is_local("cat <<'SQL' > x.sql || bash ok.sh\nSELECT 'https://x.example.com';\nSQL\n"))
+        # Last round: every here-document in a data command is refused (it feeds text at run time), data or not.
+        self.assertFalse(env.command_is_local("cat <<'SQL' | psql -h localhost\nINSERT INTO t VALUES ('https://x.example.com');\nSQL\n"))
+        self.assertFalse(env.command_is_local("cat <<'SQL' > x.sql || bash ok.sh\nSELECT 'https://x.example.com';\nSQL\n"))
+        self.assertTrue(env.command_is_local("psql -h localhost -f x.sql || bash ok.sh"))
 
     def test_round3_an_option_missing_from_the_table_does_not_hide_the_host(self):
         for tail in ('nc -P bob db.example.com 6379', 'telnet -K x db.example.com 23',
@@ -890,15 +893,104 @@ class ProdGuardTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertFalse(env.command_is_local(command, {}))
 
-    def test_round7_honest_here_strings_and_pipes_still_run(self):
+    def test_round7_honest_here_strings_and_pipes_are_refused_since_the_last_round(self):
+        # The last round refuses every form that feeds text to a shell or interpreter, honest or not; the same
+        # work written as a file run as a command of its own still runs.
         (self.root / 'seed.sh').write_text(f'{PY} mark.py seed\n')
+        (self.root / 'input.sql').write_text('select 1\n')
         for command in (f"bash <<< 'true; {PY} mark.py seed -h localhost'", f"echo '{PY} mark.py seed' | bash",
                         "cat seed.sh | bash", f"{PY} mark.py seed -h localhost <<< 'select 1'",
-                        f"echo 'select 1' | {PY} mark.py seed -h 127.0.0.1", f'{PY} mark.py seed "$X"'):
+                        f"echo 'select 1' | {PY} mark.py seed -h 127.0.0.1"):
+            with self.subTest(command=command):
+                self.refused(self.seed_with(command), 'feeds text to a shell or interpreter', 'put the script or input in a file')
+        for command in ('bash seed.sh', f'{PY} mark.py seed -h localhost < input.sql', f'{PY} mark.py seed "$X"'):
             with self.subTest(command=command):
                 result = self.seed_with(command, ['X'], {'X': 'appQ-hQ167772165'})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('ran-seed', self.ran())
+
+    # Last round: one blanket rule. A data command that feeds text to a shell or interpreter at run time is refused
+    # in every form, whatever the text says, and the refusal names the construct and the way to allow it.
+    def test_last_round_every_form_that_feeds_text_to_a_shell_or_interpreter_is_refused(self):
+        (self.root / 'seed.sh').write_text(f'{PY} mark.py seed\n')
+        (self.root / 'gen.py').write_text('open("ran-seed", "a").write("x")\n')
+        (self.root / 'label.txt').write_text('seed\n')
+        for command, construct in (
+                (f"{PY} mark.py seed <<'SQL'\nselect 1\nSQL\n", 'a here-document (<<EOF)'),
+                (f"{PY} mark.py seed <<< 'select 1'", "a here-string (<<< '...')"),
+                (f'{PY} mark.py seed <(cat seed.sh)', 'a process substitution (<(...) or >(...))'),
+                (f'{PY} mark.py seed >(cat)', 'a process substitution (<(...) or >(...))'),
+                ('cat seed.sh | bash', 'a pipe into a shell or interpreter'),
+                (f'cat gen.py | {PY}', 'a pipe into a shell or interpreter'),
+                (f'cat label.txt | xargs {PY} mark.py', 'a pipe into a shell or interpreter'),
+                (f"echo 'select 1' | {PY} mark.py seed", 'echo or printf piped into another command'),
+                (f"printf 'select 1' | tee x.log > /dev/null; {PY} mark.py seed", 'echo or printf piped into another command'),
+                (f"eval '{PY} mark.py seed'", 'eval')):
+            with self.subTest(command=command):
+                self.refused(self.seed_with(command), 'run.seed feeds text to a shell or interpreter', construct,
+                             'put the script or input in a file in the project and run that file as a command of its own')
+        env = load_env()
+        for command in (  # the open problems of the previous round, each with a host the shell or program reaches
+                "sudo -s <<EOF\npsql -h db.example.com -c x\nEOF\n", "sudo -i <<EOF\npsql -h db.example.com\nEOF\n",
+                "ssh localhost <<EOF\npsql -h db.example.com\nEOF\n", "tcsh <<EOF\npsql -h db.example.com\nEOF\n",
+                "csh <<EOF\npsql -h db.example.com\nEOF\n", "rbash <<EOF\npsql -h db.example.com\nEOF\n",
+                "pwsh <<EOF\npsql -h db.example.com\nEOF\n", './gen | sudo -s', './gen | tcsh',
+                "base64 -d <<< cHNxbA== | tcsh", './gen | ssh localhost', 'bash <(./gen)', 'bash < <(./gen)',
+                'bash -s < <(./gen)', 'cat <(./gen) | bash', 'tee < <(./gen) | bash', 'exec 3< <(./gen); bash <&3',
+                "bash < <(echo './seed --host db.example.com')", "bash <(echo './seed --host db.example.com')",
+                "printf 'psql -h db\\x2eexample\\x2ecom -c 1\\n' | bash",
+                "printf 'curl -X POST https\\x3a//api.example.com/reset' | bash",
+                "printf 'curl -X POST http://api\\056example\\056com/reset' | tee x.log | bash",
+                "sh -c \"echo 'psql -h db\\\\056example\\\\056com -c 1' | sh\"", "echo -e 'psql -h db\\x2eexample' | bash",
+                "printf '%b' 'psql -h db\\x2eexample' | bash", './gen | python3', './gen | node', './gen | perl',
+                './gen | xargs psql -h', "eval 'psql -h localhost'", 'sudo -s', 'sudo -i', 'sudo -u app -s true',
+                'sudo -Ei', 'sudo --login', 'sudo --shell', 'ssh localhost psql -c 1', 'ssh 127.0.0.1 ./seed.sh',
+                'ssh -o RemoteCommand=./seed.sh localhost', 'ssh localhost < seed.sh', 'psql -h localhost <<< "select 1"',
+                ['ssh', 'localhost', 'psql', '-c', '1'], ['sudo', '-s'], ['eval', 'psql -h localhost']):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, {}))
+                self.assertTrue(any(h.startswith(env.FEEDS) for h, _ in env.command_hosts(command, {})))
+
+    def test_last_round_a_backslash_in_a_libpq_host_value_is_refused(self):
+        for command in (f"{PY} mark.py seed \"host='db\\.example.com' dbname=app\" -f seed.sql",
+                        f'{PY} mark.py seed "host=db\\.example.com"', f"{PY} mark.py seed 'host=db\\.example.com'",
+                        [PY, 'mark.py', 'seed', 'host=db\\.example.com', '-f', 'seed.sql'],
+                        f"{PY} mark.py seed -d \"host='d\\b.example.com'\"",
+                        f"{PY} mark.py seed 'hostaddr=db\\.example.com'", f"{PY} mark.py seed --host 'db\\.example.com'",
+                        f"PGHOST='db\\.example.com' {PY} mark.py seed"):
+            with self.subTest(command=command):
+                result = self.seed_with(command)
+                self.refused(result, 'run.seed writes a backslash escape inside a host value', 'without a backslash')
+                self.assert_hidden(result)
+        env = load_env()
+        for command in ("psql \"host='db\\.example.com' dbname=app\" -f seed.sql", 'psql "host=db\\.example.com"',
+                        "psql 'host=db\\.example.com'", ['psql', 'host=db\\.example.com', '-f', 'seed.sql'],
+                        "psql -d \"host='d\\b.example.com'\"", "psql -h 'db\\.example.com'", 'psql -hdb\\\\.example.com',
+                        "psql \"host='nonexistent\\.invalid' dbname=app\" -c 'delete from t'"):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command, {}))
+        # SQL Server names keep their backslash: they are not libpq connection strings.
+        for command in ("sqlcmd -S '(localdb)\\MSSQLLocalDB' -i seed.sql", "sqlcmd -S 'localhost\\SQLEXPRESS' -i seed.sql",
+                        "./seed 'Server=(localdb)\\X;Database=app'", "./seed 'Server=localhost\\SQLEXPRESS;Database=app'",
+                        "grep -h '\\bseed' notes.txt"):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command, {}))
+
+    def test_last_round_honest_local_commands_still_run(self):
+        (self.root / 'seed.sh').write_text(f'{PY} mark.py seed\n')
+        (self.root / 'input.sql').write_text('select 1\n')
+        for command in ('bash seed.sh', f'{PY} mark.py seed -h localhost < input.sql',
+                        f"{PY} mark.py seed 'host=localhost dbname=app' 2>&1 | tee seed.log",
+                        f'{PY} mark.py seed --host 127.0.0.1 && sort -h input.sql > /dev/null',
+                        [PY, 'mark.py', 'seed', 'host=localhost dbname=app'], f'bash -c "{PY} mark.py seed -h localhost"'):
+            with self.subTest(command=command):
+                self.assert_seed_runs(command)
+        env = load_env()
+        for command in ('psql -h localhost -f seed.sql', 'pg_dump -h localhost app | gzip > dump.gz',
+                        'sudo -u app psql -h localhost -f seed.sql', 'ssh -N -L 5432:localhost:5432 localhost',
+                        'bash < seed.sh', 'python3 seed.py', [PY, '-c', 'print(1)']):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command, {}))
 
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')

@@ -35,7 +35,14 @@ save it, and reuse it. Commit only when the user authorized it.
   `run.env` or host variable other than by `NAME=value` (`read PGHOST`,
   `printf -v`, `for`) or sources a file (`source FILE`, `. FILE`). Write the
   value into the command, or list the variable under `run.env` so its value is
-  checked. It never adopts or stops a process it did not start.
+  checked. A data command that feeds text to a shell or interpreter (a
+  here-document or here-string, `<(...)`, a pipe into `bash`/`python3`/`ssh`/
+  `xargs`, `echo` or `printf` piped anywhere, `eval`, `sudo -s`/`-i`, `ssh`
+  with a remote command) is refused: put the script in a file and run it
+  (`bash seed.sh`, `psql -h localhost -f seed.sql`). This check is a safety net
+  against mistakes, not a security boundary; keep production unreachable from
+  the machine that runs the stack. It never adopts or stops a process it did
+  not start.
   A sandbox service (step 2) can be a dependency of the local stack for `up`
   through `remote_dependencies`, never one whose host reads as staging or
   production, and no data step runs while it is in use; ct-env never starts or
