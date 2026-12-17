@@ -421,12 +421,27 @@ CORPUS = {
     'email': 'sent to private.person@corp.example.test',
     'inline screenshot': 'screenshot data:image/png;base64,iVBORw0KGgoSYNTHETICPNGDATA== attached',
     'long token': 'nonce 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc used',
+    # Last-round classes: a relative Windows path with one backslash, a one-time token in a request path, pass=,
+    # an unlabeled Basic credential, a password said in words, and environment values that are a URL or short.
+    'windows relative path': 'Error: wrote winout\\Winrel Report.pdf',
+    'windows spaced folder': 'see ..\\Winacme Merger\\Plan.pdf',
+    'request path token': 'GET /reset/rptok9Xq2Lm 200',
+    'request path token joined': 'POST /api/verify-email/rpverify7Lm3 404',
+    'pass field': 'login pass=passfield-hunter2x refused',
+    'unlabeled basic': 'header Basic c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk= refused',
+    'password said': 'the password is correcthorsesynthetic',
+    'env url': 'posted to https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl ok',
+    'short env': 'database refused shrt9x login',
 }
+SECRET_ENV_EXTRA = {'CT_SYNTHETIC_WEBHOOK_URL': 'https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl',
+                    'CT_SYNTHETIC_PGPASSWORD': 'shrt9x'}
 MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthetic', 'cookie-sid', 'cookie-theme',
            'cookie-csrf', 'setcookie-abc', 'apikeyhdr', 'apikeyfield', 'synthetic0123456789abcdef', 'SyntheticGithubToken',
            'SYNTHETIC0000KEY', 'synthetic-slack-token', 'eyJhbGciOiJIUzI1NiJ9', 'sesstok-', 'pw-synthetic', 'pwjson-synthetic',
            TYPED, CHOSEN, 'urltok-', 'urlmail', 'urlcode-', 'urluser', 'urlpass-', 'urlfrag-', 'urlstate-',
-           'private.person', 'iVBORw0KGgo', '9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc')
+           'private.person', 'iVBORw0KGgo', '9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc',
+           'winout', 'Winrel', 'Winacme', 'Merger', 'rptok9Xq2Lm', 'rpverify7Lm3', 'passfield-hunter',
+           'c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk', 'correcthorsesynthetic', 'T0SYNTH1', 'B0SYNTH2', 'whsecretpath', 'shrt9x')
 
 # The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
 JSON_CORPUS = {
@@ -437,9 +452,16 @@ JSON_CORPUS = {
                             {'name': 'X-Api-Key', 'value': 'jsonapikey-6'}],
                 'postData': {'text': 'email=jsonform%40example.test&card=jsoncard-7&cvv=jsoncvv-8'}},
     'env': {'DEPLOY_HOOK': 'jsonenv-9'},
+    # Other pair shapes (Postman's key/value, a form's field/value) and a card number stored as a JSON number.
+    'postman': {'header': [{'key': 'Cookie', 'value': 'jsonpmcookie-1', 'type': 'text'},
+                           {'key': 'X-Session-Key', 'value': 'jsonpmsess-2'},
+                           {'key': 'X-Auth', 'value': 'Basic jsonpmbasic-3'}],
+                'fields': [{'field': 'password', 'value': 'jsonfieldpw-4'}]},
+    'billing': {'number': 6011111111111117},
 }
 JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
-                'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-')
+                'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-', 'jsonpmcookie-', 'jsonpmsess-', 'jsonpmbasic-',
+                'jsonfieldpw-', '6011111111111117')
 
 
 def corpus_summary(root):
@@ -508,34 +530,46 @@ class ShareableExportPolicyTest(unittest.TestCase):
                         self.assertIn(kept, text)
 
     def test_a_corpus_of_synthetic_secrets_never_reaches_a_shareable_export(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            data = corpus_summary(tmp)
-            folder = self.project(tmp, data)
-            env = {SECRET_ENV: SECRET_ENV_VALUE}
-            out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md', extra_env=env)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            text = (Path(tmp) / 'a.md').read_text()
-            # The same corpus as a log and as JSON, through a plain file export: it knows the typed text from the
-            # project's quick-check journeys.
-            (Path(tmp) / 'clickthrough.json').write_text(json.dumps({'flows': data['flows'][:1]}))
-            (Path(tmp) / 'run.log').write_text('\n'.join(CORPUS.values()) + '\n')
-            (Path(tmp) / 'run.json').write_text(json.dumps({'lines': list(CORPUS.values()),
-                                                            'headers': {'X-Note': CORPUS['basic auth']},
-                                                            **JSON_CORPUS}))
-            outputs = {'report': text}
-            for name in ('run.log', 'run.json'):
-                done = self.run_export(tmp, name, '--out', f'shared-{name}', extra_env=env)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                outputs[name] = (Path(tmp) / f'shared-{name}').read_text()
-            for where, made in outputs.items():
-                for marker in MARKERS + JSON_MARKERS + ('acme-contract',):
-                    with self.subTest(where=where, marker=marker):
-                        self.assertNotIn(marker, made)
-                # Paging and the product's routes and hosts stay readable.
-                for kept in ('page=2', 'https://app.example.test/reset?', 'https://<redacted>@api.example.test/v1/items'):
-                    self.assertIn(kept, made, where)
-            self.assertIn('Open /login', text)
-            self.assertIn('<entered text>', text)
+        # Under several homes: the file system root, one under no usual top folder, one with a space and one with
+        # brackets, an accent and a quote.
+        with tempfile.TemporaryDirectory() as users:
+            homes = ['/', '/nonexistroot/al', f'{users}/al b', f"{users}/jo[s]\u00e9 'x'"]
+            for home in homes:
+                with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                    self.check_corpus(tmp, home)
+
+    def check_corpus(self, tmp, home):
+        data = corpus_summary(tmp)
+        folder = self.project(tmp, data)
+        env = {SECRET_ENV: SECRET_ENV_VALUE, **SECRET_ENV_EXTRA}
+        out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md', home=home, extra_env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        text = (Path(tmp) / 'a.md').read_text()
+        # The same corpus as a log and as JSON, through a plain file export: it knows the typed text from the
+        # project's quick-check journeys.
+        (Path(tmp) / 'clickthrough.json').write_text(json.dumps({'flows': data['flows'][:1]}))
+        (Path(tmp) / 'run.log').write_text('\n'.join(CORPUS.values()) + '\n')
+        (Path(tmp) / 'run.json').write_text(json.dumps({'lines': list(CORPUS.values()),
+                                                        'headers': {'X-Note': CORPUS['basic auth']},
+                                                        **JSON_CORPUS}))
+        outputs = {'report': text}
+        for name in ('run.log', 'run.json'):
+            done = self.run_export(tmp, name, '--out', f'shared-{name}', home=home, extra_env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            outputs[name] = (Path(tmp) / f'shared-{name}').read_text()
+        for where, made in outputs.items():
+            for marker in MARKERS + JSON_MARKERS + ('acme-contract',):
+                with self.subTest(where=where, marker=marker):
+                    self.assertNotIn(marker, made)
+            # Paging and the product's routes and hosts stay readable.
+            for kept in ('page=2', 'https://app.example.test/reset?', 'https://<redacted>@api.example.test/v1/items',
+                         'https://hooks.example.test/<redacted>'):
+                self.assertIn(kept, made, where)
+        for kept in ('GET /reset/<redacted> 200', 'POST /api/verify-email/<redacted> 404', 'pass=<redacted>',
+                     'Basic <redacted>', 'password is <redacted>', 'Error: wrote <local path>', 'see <local path>'):
+            self.assertIn(kept, outputs['run.log'])
+        self.assertIn('Open /login', text)
+        self.assertIn('<entered text>', text)
 
     def test_the_shareable_report_lists_what_was_removed_and_asks_for_a_human_review(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -872,6 +906,101 @@ class ShareableExportRepair2Test(unittest.TestCase):
             made, _ = self.file_export(tmp, 'n.log', 'built on bob-laptop from bob_backup\n', home=str(home),
                                        extra_env=env)
             self.assertEqual(made, 'built on <user>-laptop from <user>_backup\n')
+
+
+class ShareableExportLastRoundTest(unittest.TestCase):
+    """The last review round's open leaks of the shareable export (sweep N102, export-privacy last round)."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+    HOMES = ('/', '/nonexistroot/al', '/home/al', '/home/al b', "/tmp/jo[s]\u00e9 'x'")
+
+    def test_a_relative_windows_path_with_one_backslash_goes_whole(self):
+        lines = ['Error: wrote out\\Final Report.pdf', 'saved Acme Merger\\Plan.docx', 'see ..\\Acme Merger\\Plan.pdf']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'w.log', '\n'.join(lines) + '\n', home=home)
+                text = self.browser_export(tmp, '; '.join(lines), home=home)
+                for out in (made, text):
+                    for private in ('Final', 'Report', 'Acme', 'Merger', 'Plan', 'out\\'):
+                        self.assertNotIn(private, out)
+                self.assertEqual(made, 'Error: wrote <local path>\nsaved <local path>\nsee <local path>\n')
+                # An escaped quote or a selector's escaped colon is no path.
+                made, _ = self.file_export(tmp, 'e.log', 'locator(\'.md\\:flex\') not found\n{"m":"say \\"hi\\""}\n',
+                                           home=home)
+                self.assertEqual(made, 'locator(\'.md\\:flex\') not found\n{"m":"say \\"hi\\""}\n')
+
+    def test_a_credential_in_any_key_value_pair_shape_is_masked(self):
+        record = {'header': [{'key': 'Cookie', 'value': 'a=b1c2d3'}, {'key': 'X-Session-Key', 'value': 's9k2l3m4n5'},
+                             {'key': 'X-Auth', 'value': 'Basic dXNlcjpodW50ZXIy'},
+                             {'key': 'Accept', 'value': 'text/html'}],
+                  'form': [{'field': 'password', 'value': 'hunter2x'}],
+                  'vars': [{'variable': 'api_key', 'current': {'raw': 'varkey-55'}, 'enabled': True},
+                           {'name': 'Reset password link', 'value': 'resetlink-66', 'note': 'kept-note'}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'p.json', json.dumps(record))
+            for secret in ('b1c2d3', 's9k2l3m4n5', 'dXNlcjpodW50ZXIy', 'hunter2x', 'varkey-55', 'resetlink-66'):
+                self.assertNotIn(secret, made)
+            for kept in ('"Cookie"', '"X-Session-Key"', '"text/html"', '"enabled": true', 'kept-note'):
+                self.assertIn(kept, made)
+
+    def test_an_environment_value_that_is_a_url_or_short_is_masked(self):
+        webhook = 'https://hooks.slack.com/services/' + 'T0ABCDEF1/B0ABCDEF2/abcdefghijklmnopqrstuvwx'
+        env = {'SLACK_WEBHOOK_URL': webhook, 'PGPASSWORD': 'hunt3r', 'CT_PLAIN_HOST_URL': 'https://plain.example.test'}
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, printed = self.file_export(tmp, 'e.log', f'posted to {webhook} ok\npsql said hunt3r rejected\n'
+                                                               'open https://plain.example.test/dashboard\n',
+                                                 home=home, extra_env=env)
+                for secret in ('T0ABCDEF1', 'B0ABCDEF2', 'abcdefghijklmnopqrstuvwx', 'hunt3r'):
+                    self.assertNotIn(secret, made)
+                self.assertIn('posted to https://hooks.slack.com/<redacted> ok', made)
+                self.assertIn('open https://plain.example.test/dashboard', made)
+                env_line = next(item for item in printed['removed'] if item.startswith('environment variable values'))
+                self.assertTrue(env_line.endswith(': 2 found'), env_line)
+
+    def test_a_one_time_token_in_a_request_path_is_removed(self):
+        lines = ['GET /reset/k9Xq2Lm7Pz 200', 'POST /api/verify-email/k9Xq2Lm7Pz3 404', 'GET /api/users/42 200',
+                 'open /dashboard', 'GET /verify-email/success 200']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 't.log', '\n'.join(lines) + '\n', home=home)
+                self.assertNotIn('k9Xq2Lm7Pz', made)
+                self.assertEqual(made, 'GET /reset/<redacted> 200\nPOST /api/verify-email/<redacted> 404\n'
+                                       'GET /api/users/42 200\nopen /dashboard\nGET /verify-email/success 200\n')
+                text = self.browser_export(tmp, 'GET /reset/k9Xq2Lm7Pz 200; open /dashboard to retry', home=home)
+                self.assertNotIn('k9Xq2Lm7Pz', text)
+                self.assertIn('open /dashboard to retry', text)
+
+    def test_pass_an_unlabeled_basic_credential_and_a_password_in_words_are_removed(self):
+        lines = ['pass=hunter2x', 'login --pass hunter3y', '{"pass": "hunter4z"}', 'sent Basic dXNlcjpodW50ZXIy',
+                 'password is correcthorsebattery', 'Password is required', 'Basic plan selected', 'F001: pass → fail']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'c.log', '\n'.join(lines) + '\n')
+            for secret in ('hunter2x', 'hunter3y', 'hunter4z', 'dXNlcjpodW50ZXIy', 'correcthorsebattery'):
+                self.assertNotIn(secret, made)
+            for kept in ('Password is required', 'Basic plan selected', 'F001: pass → fail', 'pass=<redacted>',
+                         'sent Basic <redacted>', 'password is <redacted>'):
+                self.assertIn(kept, made)
+            made, _ = self.file_export(tmp, 'c.json', json.dumps({'note': 'Basic dXNlcjpodW50ZXIy',
+                                                                  'msg': 'password is correcthorsebattery'}))
+            for secret in ('dXNlcjpodW50ZXIy', 'correcthorsebattery'):
+                self.assertNotIn(secret, made)
+
+    def test_a_card_number_stored_as_a_json_number_is_removed(self):
+        record = {'billing': {'number': 4111111111111111, 'amount': 4200, 'float': 5555555555554444.0},
+                  'created_ms': 1700000000001}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, printed = self.file_export(tmp, 'n.json', json.dumps(record))
+            for secret in ('4111111111111111', '5555555555554444'):
+                self.assertNotIn(secret, made)
+            for kept in ('"amount": 4200', '"created_ms": 1700000000001'):
+                self.assertIn(kept, made)
+            entered = next(item for item in printed['removed'] if item.startswith('text typed'))
+            self.assertTrue(entered.endswith(': 2 found'), entered)
+
 
 if __name__ == '__main__':
     unittest.main()

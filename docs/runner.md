@@ -867,11 +867,19 @@ and project folders, any other folder and file names under them, including
 names with spaces, brackets, quotes or any letters, and `file:`, `~/` and
 Windows paths), the local user name, machine name and project folder name,
 environment variable values (`NAME=value`, and the values set in the
-environment export runs in), `Authorization` headers, cookies, API keys,
-session tokens, passwords and other credential fields (also written with a
-space, as in `--password VALUE`, `api_key VALUE`, `X-Api-Key VALUE` or
-`password is VALUE` when the value holds a digit, `curl -u user:pass` and
-`-pVALUE`), payment card numbers (digits that pass the card checksum), text the
+environment export runs in: a value of a variable named like a credential,
+such as `PGPASSWORD`, however short, and of a variable holding a URL, such as
+a webhook, everything after its scheme and host, shown as
+`https://hooks.example.com/<redacted>`), `Authorization` headers, cookies,
+API keys, session tokens, passwords and other credential fields (also
+`pass=VALUE`, a `Basic` credential with or without its `Authorization` label,
+and values written with a space, as in `--password VALUE`, `api_key VALUE` or
+`X-Api-Key VALUE` when the value holds a digit, `password is VALUE` whatever
+it holds unless it describes the field, such as `password is required`,
+`curl -u user:pass` and `-pVALUE`), a one-time token after a reset, verify or
+invite step in any path, not only in a URL (`GET /reset/<redacted>`,
+`POST /api/verify-email/<redacted>`), payment card numbers (digits that pass
+the card checksum, also a JSON number), text the
 project's quick
 check journeys type or choose (from `clickthrough.json`) and values echoed by
 `fill(...)` and similar calls, URL user names and passwords and every URL
@@ -884,8 +892,12 @@ In a JSON or JSONL file the value of every key that names a credential
 `private_key`, `bearer`), a card, identity or one-time code field (`card`,
 `card_number`, `cc_number`, `cvv`, `cvc`, `ssn`, `otp`, `pin`), or an
 environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env` or
-`environment`) is masked whole, as is the `value` of a
-`{"name": ..., "value": ...}` pair that names one (how a HAR stores headers).
+`environment`) is masked whole. So is every other value of an object whose
+`name`, `key`, `field`, `header`, `param`, `variable` or `label` is such a
+name, in any pair shape: `{"name": "Cookie", "value": ...}` (how a HAR stores
+headers), `{"key": "X-Session-Key", "value": ...}` (Postman) or
+`{"field": "password", "value": ...}`; when that name only mentions one
+(`"Reset password"`), its `value` is masked.
 Every value of a submitted form (under `form`, `formData`, `postData`,
 `submitted` and similar keys) is masked, at any depth, except its fields'
 names and its media type; a form body in text (`email=...&card=...`, also
@@ -951,7 +963,8 @@ removed), the routes the run's journeys open (such as `/home/dashboard` or
 a request path right after an HTTP method (`GET /api/users/42`), and plain
 words such as `text/html` or `2/3`. Any other word with a `/` (an absolute or
 relative path, a `file:` URL, `-I/opt/...`), a percent-encoded path
-(`%2F`), or a Windows path, is replaced together with the rest of its clause
+(`%2F`), or a Windows path (any word with a `\`, even one, as in
+`out\Final Report.pdf`, except one escaping a quote or a colon), is replaced together with the rest of its clause
 by `<local path>`, and so are the words in front of it back to the last word
 that says what happened to it (`wrote`, `see`, `saved to`, `Error:`, an HTTP
 method): a relative folder name may hold spaces, brackets or quotes, so
@@ -984,7 +997,7 @@ home folder (`GET /Documents/taxes.pdf`) is not kept either. A kept URL is
 shown without the user or machine name, even inside a word
 (`http://<user>-laptop.local:3000`), without matrix parameter values
 (`;jsessionid=<redacted>`) and without a one-time token after a reset, verify
-or invite step (`/reset/<redacted>`). When its path or `#` fragment is the home
+or invite step (`/reset/<redacted>`), as in any other path. When its path or `#` fragment is the home
 or project, starts like a machine folder (`/#/home/NAME/...`) or is a path
 encoded twice (`%252F`), the URL is shown as `http://localhost:8000/<local path>`
 and the rest of its clause goes with it. The user name is also replaced where

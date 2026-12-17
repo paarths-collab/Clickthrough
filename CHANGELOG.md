@@ -36,7 +36,13 @@ URL's `#` fragment, a path encoded twice (`%252F`), matrix parameters
 (`;jsessionid=`), reset and verify tokens in a URL path, a HAR's
 `queryString`, every value of a submitted form, card numbers, and credentials
 written with a space (`--password VALUE`, `X-Api-Key VALUE`, `curl -u
-user:pass`) are removed too.
+user:pass`) are removed too. So are relative Windows paths with a single
+backslash (`out\Final Report.pdf`), credential values in any key/value pair
+shape (`{"key": "Cookie", "value": ...}`, `{"field": "password", ...}`),
+environment values that are URLs (only scheme and host stay) or short values
+of credential-named variables, one-time tokens in request paths outside full
+URLs (`GET /reset/<redacted>`), `pass=`, unlabeled `Basic` credentials,
+`password is ...` without a digit, and card numbers stored as JSON numbers.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 

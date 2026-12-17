@@ -36,6 +36,8 @@ def _no_bytecode_in_project(argv):
 _no_bytecode_in_project(sys.argv[1:])
 import argparse
 import atexit
+import base64
+import binascii
 import contextlib
 import signal
 from datetime import datetime, timezone
@@ -885,18 +887,32 @@ _SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|(?:
 # A credential written with a space instead of ':' or '=': an option (--password hunter2, --token abc, -u user:pass),
 # a name followed by a value that holds a digit (api_key abc123, X-Api-Key abc123, password is hunter2x) and a
 # password joined to -p (mysql -phunter2x).
-_SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME})|-u|--user)(\s+|=)(?!-)[^\s\x00-\x02]+''')
+_SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME}|pass)|-u|--user)(\s+|=)(?!-)[^\s\x00-\x02]+''')
 _SECRET_SPACED = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:(?:is|was|of|for)\s+)?)'''
                             r'''(?=[^\s,;\x00-\x02]*\d)[^\s,;'"`)\]}\x00-\x02]{4,}''')
+# "pass=VALUE" and a quoted "pass": VALUE (pass alone is too common a word to take "pass: 3" for a password).
+_PASS_FIELD = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?pass)(\s*=\s*|["'`]\s*:\s*)'''
+                         r'''(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
+# A password said in words with "is" or "was" (password is correcthorsebattery), whatever its letters, unless the
+# word after it describes the field (password is required, invalid, too short).
+_SECRET_SAID = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pass|secret|'''
+                          r'''pin|otp))(\s+(?:is|was)\s+)(?!(?:required|incorrect|invalid|wrong|missing|empty|blank|'''
+                          r'''expired|correct|needed|mandatory|optional|hidden|visible|shown|valid|weak|strong|being|'''
+                          r'''too|not|now|still|already|changed|reset|updated|saved|set|the|a|an|no)(?![\w-]))'''
+                          r'''[^\s,;'"`)\]}\x00-\x02]{4,}''')
+# A Basic credential with or without an Authorization label: the base64 of user:password.
+_BASIC = re.compile(r'(?i)(?<![\w-])(basic\s+)([A-Za-z0-9+/]{4,}={0,2})(?![\w+/=-])')
 _JOINED_PASSWORD = re.compile(r'(?<![\w-])-p(?=[^\s]*[A-Za-z])(?=[^\s]*\d)[^\s\x00-\x02]{4,}')
 # A payment card number (13 to 19 digits, spaces or dashes allowed between them) that passes the Luhn check.
 _CARD = re.compile(r'(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])')
 # A submitted form body whose first value has spaces: name=Jane Doe&card=4111.
 _SPACED_FORM = re.compile(r'(?<![\w%])[\w.%\[\]+-]+=[^\s&=]*(?: [^\s&=]+){1,3}(?:&[\w.%\[\]+-]+=[^\s&]*)+(?!\S)')
-# A URL path segment after a reset, verify or invite step: a one-time token, however short (/reset/k9Xq2Lm7Pz).
-_TOKEN_SEGMENT = re.compile(r'(?i)(/(?:reset|reset[-_]password|password[-_]reset|verify|verification|confirm|'
-                            r'confirmation|invite|invitation|activate|activation|magic|magic[-_]link|token|tokens|'
-                            r'unsubscribe|share|s|t)/)([^/?#;]*\d[^/?#;]*)')
+# A path segment after a reset, verify or invite step, in a URL or any other path (GET /reset/k9Xq2Lm7Pz,
+# POST /api/verify-email/k9Xq2Lm7Pz3): a one-time token, however short. The step's name may be joined to other
+# words (verify-email, reset_password, magic-link).
+_TOKEN_SEGMENT = re.compile(r'''(?i)(/(?:[\w-]*[-_])?(?:reset|verify|verification|confirm|confirmation|invite|'''
+                            r'''invitation|activate|activation|magic|token|tokens|unsubscribe|share)(?:[-_][\w-]*)?/|'''
+                            r'''/[st]/)([^/?#;\s'"`<>)\]}\\]*\d[^/?#;\s'"`<>)\]}\\]*)''')
 # The start of a URL path or fragment that is a machine's folder, not a page: a home (/home/bob/..., /Users/bob/...),
 # /root, a temporary or mounted folder or a drive.
 _MACHINE_PATH = re.compile(r'^/*(?:home/[^/]+/.|Users/[^/]+/.|root/.|tmp/.|private/(?:var|tmp)/|var/folders/|'
@@ -946,6 +962,15 @@ _EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
 _COMMON_ACCOUNTS = {'root', 'user', 'users', 'runner', 'admin', 'ubuntu', 'node', 'app', 'work', 'home', 'test', 'ci',
                     'build', 'builder', 'docker', 'vagrant', 'localhost', 'local'}
 _ENV_KEPT = {'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'SHELL', 'SHLVL', 'TZ', '_', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION'}
+# An environment variable named like a credential (PGPASSWORD, DB_PASS, STRIPE_SECRET_KEY, PIN): its value is
+# removed however short it is.
+_ENV_SECRET_NAME = re.compile(r'(?i)pass|pwd|secret|token|api_?key|auth|credential|private|(?:^|_)(?:key|pin|otp|cvv|sid)(?:_|$)')
+# An environment variable whose value is a URL (a webhook, a database URL): scheme, user, host, path and parameters.
+_ENV_URL = re.compile(r'(?i)([a-z][a-z0-9+.-]*://)(?:([^/?#\s@]*)@)?([^/?#\s]*)(.*)')
+# The keys that name the other values of their object, in any pair shape: {"name": "Cookie", "value": ...} (HAR),
+# {"key": "X-Session-Key", "value": ...} (Postman), {"field": "password", "value": ...}.
+_PAIR_NAMES = {'name', 'key', 'field', 'fieldname', 'field_name', 'header', 'header_name', 'headername', 'param',
+               'parameter', 'variable', 'var', 'label', 'k'}
 SHAREABLE_CLASSES = (
     ('path', 'local paths: home, project and other folders and file names, with spaces, brackets, quotes or any letters'),
     ('name', 'the local user name, machine name and project folder name'),
@@ -985,9 +1010,22 @@ class Shareable:
         # word); the values of this environment's variables (not its paths, which go as paths).
         captures = {n for name in captures for n in (name, Path(name).name)}
         typed = {v for v in typed if isinstance(v, str) and len(v.strip()) >= 2}
-        env = {v for k, v in os.environ.items() if k not in _ENV_KEPT and not k.startswith('LC_') and len(v) >= 8
-               and not re.match(r'[/~.\\]|[A-Za-z]:[\\/]', v) and ':/' not in v and re.search(r'[A-Za-z]', v)
-               and v.lower() not in _COMMON_ACCOUNTS}
+        # A value whose variable is named like a credential goes however short (PGPASSWORD=hunt3r), as a whole word
+        # when it is short. A URL value keeps only its scheme and host: its user, path and parameters may be the
+        # secret (a webhook such as https://hooks.example/services/T0/B0/abc...).
+        env, env_urls = set(), {}
+        for k, v in os.environ.items():
+            if k in _ENV_KEPT or k.startswith('LC_') or v.lower() in _COMMON_ACCOUNTS:
+                continue
+            url = _ENV_URL.fullmatch(v.strip())
+            if url:
+                if url.group(2) is not None or url.group(4).strip('/'):
+                    env_urls[v.strip()] = f'{url.group(1)}{url.group(3)}/<redacted>'
+                continue
+            if re.match(r'[/~.\\]|[A-Za-z]:[\\/]', v) or ':/' in v:
+                continue
+            if (len(v) >= 8 and re.search(r'[A-Za-z]', v)) or (len(v.strip()) >= 4 and _ENV_SECRET_NAME.search(k)):
+                env.add(v)
 
         def any_of(values, word=lambda v: False):
             alternatives = [rf'(?<!\w){re.escape(v)}(?!\w)' if word(v) else re.escape(v)
@@ -996,7 +1034,8 @@ class Shareable:
         self.known = [(kind, pattern, shown) for kind, pattern, shown in (
             ('path', any_of(captures), '<private capture>'),
             ('entered', any_of(typed, lambda v: len(v) < 6), '<entered text>'),
-            ('env', any_of(env), '<redacted>')) if pattern]
+            ('env', any_of(env_urls), lambda m: env_urls[m.group(0)]),
+            ('env', any_of(env, lambda v: len(v) < 8), '<redacted>')) if pattern]
         home = Path.home()
         names = {('<user>', n) for n in (home.name, os.environ.get('USER'), os.environ.get('LOGNAME'),
                                           os.environ.get('USERNAME')) if n}
@@ -1145,9 +1184,13 @@ class Shareable:
         spans.append((start, len(text)))
         return spans
 
-    def _slashy(self, word):
-        return ('/' in word or '\x02' in word or bool(re.search(r'(?i)%25(?:25)*(?:2f|5c)', word)) or bool(re.match(r'''[(\[{<"'`=]*(?:[A-Za-z]:\\|\\\\|~\\)''', word))
-                or bool(re.search(r'\\[^\\\s"]+\\', word)) or bool(re.search(r'(?i)%(?:2f|5c)', word)))
+    @staticmethod
+    def _slashy(word):
+        """Whether a word may be a path: it holds a / or a \\ (either slash, out\\Final, ..\\Acme), or one encoded.
+        Only a backslash that escapes a quote or a colon (\\", .md\\:flex) is not taken for one."""
+        return ('/' in word or '\x02' in word or bool(re.search(r'\\(?![\s"\'`:]|$)', word))
+                or bool(re.match(r'''[(\[{<"'`=]*(?:[A-Za-z]:\\|\\\\|~\\)''', word))
+                or bool(re.search(r'(?i)%(?:25)*(?:2f|5c)', word)))
 
     def _paths(self, clause, steps=False):
         """The words of a clause that are not safe to show, with whether each follows an HTTP method."""
@@ -1165,7 +1208,8 @@ class Shareable:
         method (GET /api/users/42), a request path; never the home or project folder itself. In a configured step
         (steps) every /route is a page of the product, but the home or project, a ~/ or drive path or a file: URL
         is not."""
-        core = word.lstrip(_OPENERS)
+        # A one-time token already removed from a request path (GET /reset/<redacted>) leaves it a request path.
+        core = word.replace('<redacted>', 'redacted').lstrip(_OPENERS)
         while core and core[-1] in _CLOSERS:
             core = core[:-1]
         if '\x02' in core or re.search(r'(?i)%25', core):  # a URL showing a local file; a path encoded twice
@@ -1260,16 +1304,21 @@ class Shareable:
         text = _FORM_BODY.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = _SPACED_FORM.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = self._sub(_SECRET_FIELD, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
+        text = self._sub(_PASS_FIELD, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
+        text = _BASIC.sub(lambda m: self._basic(m, held), text)
         text = self._sub(SECRET_TEXT, held, 'credential', '<redacted>', text)
         text = self._sub(_SECRET_SHAPES, held, 'credential', '<redacted>', text)
         text = self._sub(_SECRET_OPTION, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
         text = self._sub(_SECRET_SPACED, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
+        text = self._sub(_SECRET_SAID, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
         text = self._sub(_JOINED_PASSWORD, held, 'credential', '-p<redacted>', text)
         text = _CARD.sub(lambda m: (self._count('entered'), self._hold(held, '<entered text>'))[1]
                          if _luhn(re.sub(r'\D', '', m.group(0))) else m.group(0), text)
         text = self._sub(_ENV_ASSIGNMENT, held, 'env', lambda m: m.group(1) + '<redacted>', text)
         text = _WEB_URL.sub(lambda m: self._url(m, held), text)
         text = self._sub(_EMAIL, held, 'email', '<email>', text)
+        # A one-time token in any other path (GET /reset/k9Xq2Lm7Pz): shown as /reset/<redacted>.
+        text = _TOKEN_SEGMENT.sub(lambda t: (self._count('credential'), t.group(1) + '<redacted>')[1], text)
         # A journey's own route, standing as a word of its own (not inside a path such as "Projects (2024)/settings
         # backup.json"). It does not end a clause: after a path, it may be the rest of that path's name.
         for route in sorted(keep, key=len, reverse=True):
@@ -1283,6 +1332,18 @@ class Shareable:
             text = re.sub(r'([\x00-\x02])(\d+)\1', lambda m: held[int(m.group(2))], text)
         return re.sub(r'[\x00-\x02]', '', text)
 
+    def _basic(self, m, held):
+        """A Basic credential (Basic dXNlcjpodW50ZXIy) masked when its base64 holds user:password."""
+        token = m.group(2)
+        try:
+            plain = base64.b64decode(token + '=' * (-len(token) % 4), validate=True)
+        except (ValueError, binascii.Error):
+            return m.group(0)
+        if b':' not in plain:
+            return m.group(0)
+        self._count('credential')
+        return m.group(1) + self._hold(held, '<redacted>')
+
     def _secret_key(self, name):
         return bool(SECRET_KEY.search(name) or _SECRET_KEY_NAME.fullmatch(name) or name.lower() in self.keys)
 
@@ -1294,9 +1355,14 @@ class Shareable:
         scalar = not isinstance(value, (dict, list, bool, type(None)))
         if isinstance(value, dict):
             lowered = {str(k).lower(): k for k in value}
-            name = value.get(lowered.get('name'))
+            # The keys that name this object's other values, in any pair shape (name, key, field, ...): when one
+            # is a credential's name (Cookie, X-Session-Key, password), every other value of the object is masked
+            # whole; when one only mentions a credential ("Reset password"), its "value" is.
+            namers = {k for k in value if str(k).lower() in _PAIR_NAMES and isinstance(value[k], str)}
+            name = next((value[k] for k in value if k in namers), None)
             pair = lowered.get('value') if isinstance(name, str) else None
-            secret_pair = pair if pair is not None and self._secret_key(name) else None
+            secret_names = [value[k] for k in namers if self._secret_key(value[k])]
+            secret_pair = any(not re.search(r'\s', n.strip()) for n in secret_names)
             # A URL parameter given as a name/value pair: its value goes unless it pages or sorts.
             query_pair = pair if query and pair is not None and not (
                 name.lower() in _PLAIN_PARAMS and re.fullmatch(r'[\w.,:+-]*', str(value.get(pair)))) else None
@@ -1304,7 +1370,8 @@ class Shareable:
             for k, v in value.items():
                 key = k if isinstance(k, str) else str(k)
                 leaf = not isinstance(v, (dict, list, bool, type(None)))
-                if k == secret_pair or self._secret_key(key):
+                if ((secret_pair and k not in namers and not isinstance(v, (bool, type(None))))
+                        or (secret_names and k == pair) or self._secret_key(key)):
                     self._count('credential')
                     shown = '<redacted>'
                 elif form and leaf and key.lower() not in _FORM_KEPT:
@@ -1334,6 +1401,13 @@ class Shareable:
         if form and scalar:
             self._count('entered')
             return '<entered text>'
+        # A card number stored as a JSON number ({"number": 4111111111111111}) is checked like one in text.
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and (
+                isinstance(value, int) or value.is_integer()):
+            digits = str(abs(int(value)))
+            if 13 <= len(digits) <= 19 and _luhn(digits):
+                self._count('entered')
+                return '<entered text>'
         return self.text(value, collapse=False) if isinstance(value, str) else value
 
     def summary(self):
