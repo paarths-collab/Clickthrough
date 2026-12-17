@@ -963,7 +963,12 @@ root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
 or a one-letter option such as `-I`, across spaces in folder names, and with a
 spaced file name of up to three words) as `<local path>`; the routes a journey's
 steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
-error and warnings, and credential patterns are masked as in any export. Review the derivative for personal data
+error and warnings, and credential patterns are masked as in any export. Videos
+are withheld like every capture. `--include-blurred-video` copies each journey's
+video and step timeline into a new `FILE-videos/` folder next to the Markdown
+and links them, but only a video whose hashed timeline confirms that sensitive
+fields were blurred at every step; any other is withheld with the reason
+([video](video.md)). Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

@@ -2318,6 +2318,41 @@ def hash_artifacts(root, paths):
     return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
 
 
+VIDEO_TIMELINE = 'timeline.json'
+
+
+def video_links(root, folder, hashed):
+    """The videos of a run and their step timelines (docs/video.md): one {actor, video, timeline} for each video a
+    timeline.json under folder names, when both files are among the hashed artifacts. A link adds nothing to the
+    verdict; it says which hashed timeline places the steps in which hashed video."""
+    links = []
+    for timeline in sorted(Path(folder).rglob(VIDEO_TIMELINE)):
+        relative = str(timeline.relative_to(root))
+        try:
+            videos = json.loads(timeline.read_text(encoding='utf-8')).get('videos')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if relative not in hashed or not isinstance(videos, dict):
+            continue
+        for actor, name in sorted(videos.items()):
+            if not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(('.webm', '.mp4')):
+                continue
+            video = str((timeline.parent / name).relative_to(root))
+            if video in hashed:
+                links.append({'actor': str(actor), 'video': video, 'timeline': relative})
+    return links
+
+
+def video_link_problems(receipt, paths):
+    """A receipt's video links must name hashed artifacts of the same receipt, or an edit could point them anywhere."""
+    links = receipt.get('videos', [])
+    if not isinstance(links, list):
+        return ['videos is not a list']
+    return [f'video link {link!r} does not name a video and timeline among the hashed artifacts'
+            for link in links if not isinstance(link, dict) or link.get('video') not in paths
+            or link.get('timeline') not in paths]
+
+
 FAILED_FINDING = 'Execution failed; inspect the receipt, classify product versus test defect, and register the cause.'
 REGISTRY_LOCK = '.clickthrough/runs/.registry.lock'
 
@@ -2885,6 +2920,7 @@ def evidence_errors(root, flow, current, registry=None, support=None):
                           walk_binding_problems(root, flow, receipt.get('run_id'), receipt.get('steps'), assertions, paths))
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
+        errors.extend(f'{fid}: {problem}' for problem in video_link_problems(receipt, paths))
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         errors.append(f'{fid}: invalid execution result: {exc}')
     return errors

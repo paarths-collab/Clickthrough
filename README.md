@@ -198,6 +198,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Which check categories apply to this repository, from framework and dependency signals, with the evidence (databases and services are identified by the agent, not this tool) | `ct-applicable.py` | [applicability](docs/applicability.md) |
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
 | Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
+| Video of each browser journey with a step timeline; password, email, card and marked fields blurred while recording | `ct.py check`, `ct.py export --include-blurred-video` | [video](docs/video.md) |
 | Four runnable browser demos | `examples/` | [demos](docs/demos.md) |
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |

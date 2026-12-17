@@ -56,7 +56,7 @@ try:
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
-                         explore_problem)
+                         explore_problem, video_links)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -388,6 +388,10 @@ def main():
     export.add_argument('--from-browser-run', metavar='DIR', help='instead of a file: the result folder of ct.py check; writes a '
                         'Markdown summary of its summary.json without capture names, entered text or local paths')
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
+    export.add_argument('--include-blurred-video', action='store_true',
+                        help='with --from-browser-run: also copy each journey video whose timeline confirms the blur of '
+                             'sensitive elements at every step, next to the Markdown (docs/video.md); videos are left '
+                             'out by default, and one without a confirmed blur is never copied')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
     for sub in subs.choices.values():
@@ -474,6 +478,8 @@ def main():
             raise ValueError('export takes one source: a text file, or --from-browser-run DIR for a quick-check result folder')
         if args.from_browser_run:
             return export_browser_run(root, args)
+        if args.include_blurred_video:
+            raise ValueError('--include-blurred-video goes with --from-browser-run: a text file has no video')
         source = local_file(root, args.source)
         if source.suffix.lower() not in ('.json', '.jsonl', '.txt', '.log', '.md'):
             kind = source.suffix.lower() or 'a file without an extension'
@@ -755,6 +761,9 @@ def main():
     paths.update(str(p.relative_to(root)) for p in attempt.rglob('*')
                  if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES and p.stat().st_size)
     artifacts = hash_artifacts(root, paths)
+    # Each video with the timeline that places the steps in it (docs/video.md), both hashed above. Evidence only:
+    # the status is decided by the exit code and the assertions before this, and nothing reads it from a video.
+    videos = video_links(root, attempt, {a['path'] for a in artifacts})
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
                'test_support_sha256': support_hash,
@@ -774,6 +783,8 @@ def main():
                                **({'base_url': declared_url} if declared_url else {}),
                                **({'deployed_revision': args.deployed_revision} if args.deployed_revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
+    if videos:
+        receipt['videos'] = videos
     if outcome is not None:
         receipt['outcome_checks'] = outcome
     if trace_checks is not None:
@@ -885,6 +896,44 @@ PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
 
 
+def blurred_videos(folder, flow):
+    """(videos, reason): the journey's videos that may be shared, as [(actor, artifact name)], with the timeline's
+    artifact name, or ([], why not). A video is shareable only when its timeline is hashed in the summary, still
+    matches, blurred the default sensitive elements and confirms the blur before and after every step that ran."""
+    from ct_quick import SENSITIVE_DEFAULTS, TIMELINE
+    artifacts = flow.get('artifacts') or {}
+    fid = str(flow.get('id', ''))
+    timeline_name = f'{fid}/{TIMELINE}'
+
+    def intact(name):
+        file = (folder / name).resolve()
+        return (name in artifacts and file.is_relative_to(folder.resolve()) and file.is_file()
+                and digest(file) == artifacts[name])
+    if not any(name.lower().endswith(('.webm', '.mp4')) for name in artifacts):
+        return [], None, None
+    if not intact(timeline_name):
+        return [], None, 'no intact timeline.json, so the blur cannot be confirmed (a run from before v2.1, or edited)'
+    try:
+        timeline = json.loads((folder / timeline_name).read_text(encoding='utf-8'))
+        selectors, steps, videos = timeline['blur']['selectors'], timeline['steps'], timeline['videos']
+    except (OSError, ValueError, KeyError, TypeError):
+        return [], None, 'its timeline.json cannot be read'
+    if not isinstance(selectors, list) or not set(SENSITIVE_DEFAULTS) <= set(selectors):
+        return [], None, 'its timeline does not show the default sensitive elements blurred'
+    ran = [s for s in steps if isinstance(s, dict) and 'video' in s] if isinstance(steps, list) else []
+    if not ran or any(s.get('blurred') is not True for s in ran):
+        return [], None, 'the blur of sensitive elements was not confirmed at every step'
+    chosen = []
+    for actor, name in sorted(videos.items()) if isinstance(videos, dict) else []:
+        relative = f'{fid}/{name}'
+        if not isinstance(name, str) or Path(name).name != name or not intact(relative):
+            return [], None, f'video {name!r} is missing or does not match its hash'
+        chosen.append((str(actor), relative))
+    if not chosen:
+        return [], None, 'its timeline names no video'
+    return chosen, timeline_name, None
+
+
 def export_browser_run(root, args):
     """A Markdown summary of a quick-check result that can be shared: statuses, steps and
     counts, with captures withheld and entered text, local paths and credentials removed."""
@@ -899,6 +948,10 @@ def export_browser_run(root, args):
         raise ValueError('--out must be a .md file: the shareable report is Markdown')
     if destination.exists():
         raise ValueError('export destination must be a new file')
+    # Blurred videos go in a folder of their own next to the Markdown, named after it; never over anything.
+    video_dir = destination.with_name(destination.stem + '-videos') if args.include_blurred_video else None
+    if video_dir is not None and (video_dir.exists() or video_dir.is_symlink()):
+        raise ValueError(f'{video_dir.name} already exists next to --out: blurred videos are copied into a new folder')
     report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
     flows = report.get('flows') if isinstance(report, dict) else None
     if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
@@ -985,7 +1038,7 @@ def export_browser_run(root, args):
              + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
     if report.get('error'):
         lines.append(f'- Run error: {clean(report["error"])}')
-    withheld = 0
+    withheld, copies = 0, []
     for flow in flows:
         own = routes(flow.get('steps'))
         lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""), keep=own)}: '
@@ -1009,6 +1062,22 @@ def export_browser_run(root, args):
             lines += [f'- Step {clean(a.get("step"))}: {clean(a.get("violations"))} violation(s), {clean(a.get("failing"))} at or above '
                       f'{clean(a.get("impact_threshold"))} (axe-core {clean(a.get("axe_version"))})' for a in checks]
         names = list(flow.get('artifacts') or {})
+        if video_dir is not None:
+            videos, timeline_name, reason = blurred_videos(folder, flow)
+            if videos:
+                lines += ['', 'Blurred video (sensitive elements blurred while it was recorded; the step results above '
+                              'come from the run, not from the video):']
+                for actor, name in videos:
+                    target = f'{clean(flow.get("id", "?"))}/{"video" if len(videos) == 1 else "video-" + clean(actor)}' \
+                             + Path(name).suffix.lower()
+                    copies.append((folder / name, video_dir / target))
+                    lines.append(f'- {clean(actor)}: [{target}]({video_dir.name}/{target})')
+                target = f'{clean(flow.get("id", "?"))}/timeline.json'
+                copies.append((folder / timeline_name, video_dir / target))
+                lines.append(f'- Step timeline: [{target}]({video_dir.name}/{target})')
+                names = [n for n in names if n not in {name for _, name in videos} | {timeline_name}]
+            elif reason:
+                lines += ['', f'Video withheld: {reason}.']
         withheld += len(names)
         if names:
             kinds = {}
@@ -1030,7 +1099,12 @@ def export_browser_run(root, args):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:
         stream.write(output + '\n')
+    for source, target in copies:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with source.open('rb') as reader, target.open('xb') as writer:
+            shutil.copyfileobj(reader, writer)
     print(json.dumps({'export': args.out, 'sha256': digest(destination), 'withheld_captures': withheld,
+                      **({'blurred_videos': [str(t.relative_to(root)) for _, t in copies]} if video_dir is not None else {}),
                       'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
                                          'text and error messages are copied as recorded. Captures remain private.'}))
     return 0
