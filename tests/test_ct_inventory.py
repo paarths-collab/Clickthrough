@@ -1301,5 +1301,148 @@ class TestDynamicEntryPoints(unittest.TestCase):
         self.assertEqual([n for n in notes if "command name is computed" in n["reason"]], [])
 
 
+class TestMissedRoutes(unittest.TestCase):
+    """Routes that were listed under a guessed path or vanished without a diagnostic (sweep N10, N11, N12, N66, N67,
+    N68): each is now listed under its real path or reported as could not determine."""
+
+    def scan(self, files):
+        """(route names, the could-not-determine diagnostics as (path, reason)) of a fixture project."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            diagnostics = []
+            items = [i for i in inventory.scan(tmp, diagnostics) if not i["test"]]
+        notes = sorted((d["path"], d["reason"].split(": ", 1)[1]) for d in diagnostics if d["reason"].startswith("could not determine"))
+        return {i["what"] for i in items if i["kind"] == "route"}, notes
+
+    # ---- C# strings (N11) ----------------------------------------------------
+    def test_csharp_verbatim_string_with_a_comment_opener_hides_no_action(self):
+        routes, notes = self.scan({"FilesController.cs": (
+            "using Microsoft.AspNetCore.Mvc;\n[ApiController]\n[Route(\"api/files\")]\n"
+            "public class FilesController : ControllerBase\n{\n"
+            "    [HttpGet(\"list\")]\n"
+            "    public IActionResult List() { var p = Path.Combine(@\"C:\\data\\\", \"x/*.json\"); return Ok(p); }\n\n"
+            "    [HttpPost(\"upload\")]\n    public IActionResult Upload() => Ok();\n\n"
+            "    /* a real block comment */\n"
+            "    [HttpDelete(\"{id}\")]\n    public IActionResult Remove(int id) => Ok();\n}\n")})
+        self.assertEqual(routes, {"GET /api/files/list", "POST /api/files/upload", "DELETE /api/files/{id}"})
+        self.assertEqual(notes, [])
+
+    def test_csharp_raw_string_with_a_comment_opener_hides_no_action(self):
+        routes, notes = self.scan({"ReportsController.cs": (
+            "using Microsoft.AspNetCore.Mvc;\n[Route(\"api/reports\")]\n"
+            "public class ReportsController : ControllerBase\n{\n"
+            "    private const string Glob = \"\"\"\n        reports/*.csv\n        \"\"\";\n"
+            "    [HttpGet(\"daily\")]\n    public IActionResult Daily() => Ok();\n"
+            "    /* retired: [HttpGet(\"monthly\")] */\n"
+            "    [HttpGet(\"weekly\")]\n    public IActionResult Weekly() => Ok();\n}\n")})
+        self.assertEqual(routes, {"GET /api/reports/daily", "GET /api/reports/weekly"})
+        self.assertEqual(notes, [])
+
+    def test_csharp_comment_that_is_never_closed_is_reported(self):
+        routes, notes = self.scan({"AController.cs": (
+            "[Route(\"a\")]\npublic class AController : ControllerBase\n{\n"
+            "    [HttpGet(\"x\")]\n    public IActionResult X() => Ok(); /* unterminated\n"
+            "    [HttpGet(\"y\")]\n    public IActionResult Y() => Ok();\n}\n")})
+        self.assertEqual(routes, {"GET /a/x", "GET /a/y"})
+        self.assertEqual([path for path, _ in notes], ["AController.cs:5"])
+
+    # ---- Spring (N66) --------------------------------------------------------
+    def test_spring_mappings_are_read_from_their_arguments(self):
+        routes, notes = self.scan({
+            "src/main/java/x/UserController.java": (
+                "package x;\n@RestController\n@RequestMapping(\"/api/users\")\npublic class UserController {\n"
+                "    @GetMapping(\"/{id}\")\n    public User get(@PathVariable long id) { return null; }\n"
+                "    @PostMapping(consumes = \"application/json\")\n    public User create() { return null; }\n"
+                "    @GetMapping({\"/a\", \"/b\"})\n    public User multi() { return null; }\n"
+                "    // @DeleteMapping(\"/legacy\")\n"
+                "    /* @PutMapping(\"/old\") */\n"
+                "    @RequestMapping(value = \"/m\", method = {RequestMethod.GET, RequestMethod.POST})\n    public void m() {}\n"
+                "    @RequestMapping(path = \"/any\")\n    public void any() {}\n"
+                "    @GetMapping(Paths.X)\n    public void computed() {}\n"
+                "    @GetMapping\n    public List<User> list() { return null; }\n}\n"),
+            "src/main/kotlin/x/K.kt": (
+                "package x\n@RestController\n@RequestMapping(value = [\"/k\"], produces = [\"application/json\"])\n"
+                "class K(private val s: S) {\n"
+                "    @GetMapping(path = [\"/one\", \"/two\"])\n    fun one() = 1\n"
+                "    @RequestMapping(method = [RequestMethod.DELETE])\n    fun del() {}\n}\n"),
+            "src/main/java/x/C.java": (
+                "@RestController\n@RequestMapping(Base.PATH)\npublic class C {\n    @PostMapping(\"/x\") public void x() {}\n}\n")})
+        self.assertEqual(routes, {
+            "GET /api/users/{id}", "POST /api/users", "GET /api/users/a", "GET /api/users/b",
+            "GET /api/users/m", "POST /api/users/m", "ANY /api/users/any", "GET /api/users",
+            "GET /k/one", "GET /k/two", "DELETE /k", "POST <unresolved prefix>/x"})
+        self.assertEqual([path for path, _ in notes], ["src/main/java/x/C.java:2", "src/main/java/x/UserController.java:17"])
+
+    # ---- Go (N67) ------------------------------------------------------------
+    def test_gin_handle_takes_method_and_path_from_its_arguments(self):
+        routes, notes = self.scan({"main.go": (
+            "package main\nimport (\n\t\"net/http\"\n\t\"github.com/gin-gonic/gin\"\n)\nfunc main() {\n"
+            "\tr := gin.Default()\n\tr.Handle(\"GET\", \"/health\", h)\n\tr.Handle(http.MethodPost, \"/items\", h)\n"
+            "\tr.Handle(\"PUT\", path, h)\n\tr.GET(\"/ok\", h)\n}\n")})
+        self.assertEqual(routes, {"GET /health", "POST /items", "GET /ok"})
+        self.assertEqual(notes, [("main.go:10", "route path is computed")])
+
+    # ---- JavaScript / TypeScript (N12, N68) -----------------------------------
+    def test_fastify_full_route_declaration_is_read(self):
+        routes, notes = self.scan({"src/index.js": (
+            "import Fastify from 'fastify'\nconst fastify = Fastify()\n"
+            "fastify.route({ method: 'GET', url: '/users', handler: async () => [] })\n"
+            "fastify.route({ method: ['POST', 'PUT'], url: '/items', handler })\n"
+            "fastify.route({ method: m, url: '/z', handler })\n")})
+        self.assertEqual(routes, {"GET /users", "POST /items", "PUT /items"})
+        self.assertEqual(notes, [("src/index.js:5", "route method or url is computed")])
+
+    def test_elysia_group_prefix_is_composed(self):
+        routes, notes = self.scan({"src/index.ts": (
+            "import { Elysia } from 'elysia'\nconst app = new Elysia()\n"
+            "  .group('/v1', (app) => app.get('/users', () => 'x').group('/admin', a => a.post('/wipe', () => 1)))\n"
+            "  .group('/v2', { beforeHandle() {} }, function (g) { return g.get('/items', () => []) })\n"
+            "  .group(PREFIX, (g) => g.get('/c', () => 1))\n"
+            "  .group('/named', register)\n"
+            "app.get('/health', () => 'ok')\n")})
+        self.assertEqual(routes, {"GET /v1/users", "POST /v1/admin/wipe", "GET /v2/items",
+                                  "GET <unresolved prefix>/c", "GET /health"})
+        self.assertEqual(notes, [("src/index.ts:5", "group prefix is computed; its routes are listed without it"),
+                                 ("src/index.ts:6", "routes of this group are listed without its prefix /named")])
+
+    def test_routes_chained_on_an_app_are_read(self):
+        routes, notes = self.scan({
+            "src/a.ts": ("import { Elysia } from 'elysia'\nconst app = new Elysia()\n  .get('/a', () => 'x')\n"
+                         "  .post('/b', () => 'x')\n  .listen(3000)\n"),
+            "src/b.ts": "import { Elysia } from 'elysia'\nexport default new Elysia({ prefix: '/p' }).get('/c', () => 'x')\n",
+            "src/c.ts": ("import { Hono } from 'hono'\nconst api = new Hono().basePath('/api').get('/d', (c) => c.text('x'))"
+                         ".post('/e', h)\n"),
+            "src/d.js": ("const express = require('express')\nconst app = express()\napp.route('/book').get(h).post(h)\n"
+                         "app.get('/f', h).get('/g', h)\n"),
+            "src/e.js": "const express = require('express')\nmodule.exports = express.Router()\n  .get('/x', h)\n"})
+        self.assertEqual(routes, {"GET /a", "POST /b", "GET /p/c", "GET /api/d", "POST /api/e",
+                                  "GET /book", "POST /book", "GET /f", "GET /g", "GET <unresolved prefix>/x"})
+        self.assertEqual(notes, [("src/e.js:2", "router that is not mounted in this file; its routes are listed "
+                                  "without their prefix")])
+
+    # ---- Django (N10) --------------------------------------------------------
+    def test_django_include_prefixes_are_composed(self):
+        routes, notes = self.scan({
+            "proj/urls.py": (
+                "from django.urls import include, path\nfrom django.contrib import admin\n"
+                "from blog import urls as blog_urls\nurlpatterns = [\n"
+                "    path('admin/', admin.site.urls),\n"
+                "    path('api/v1/', include('shop.urls')),\n"
+                "    path('blog/', include(blog_urls)),\n"
+                "    path('auth/', include('django.contrib.auth.urls')),\n"
+                "    path('inline/', include([path('a/', v), path('b/', include('shop.urls'))])),\n"
+                "    path('ns/', include(('shop.urls', 'shop'), namespace='s')),\n"
+                "    path(NAME, v),\n"
+                "    path('api/', include(router.urls)),\n"
+                "]\n"),
+            "shop/urls.py": "from django.urls import path\nfrom . import views\nurlpatterns = [path('orders/<int:pk>/refund/', views.refund)]\n",
+            "blog/urls.py": "from django.urls import path\nurlpatterns = [path('', v), path('post/<slug>/', v)]\n"})
+        self.assertEqual(routes, {
+            "ANY /admin/", "ANY /api/v1/orders/<int:pk>/refund/", "ANY /blog/", "ANY /blog/post/<slug>/",
+            "ANY /inline/a/", "ANY /inline/b/orders/<int:pk>/refund/", "ANY /ns/orders/<int:pk>/refund/"})
+        self.assertEqual([path for path, _ in notes], ["proj/urls.py:11", "proj/urls.py:12", "proj/urls.py:8"])
+        self.assertNotIn("ANY /api/v1/", routes)  # an include is not a leaf route
+
+
 if __name__ == "__main__":
     unittest.main()
