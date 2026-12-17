@@ -162,8 +162,9 @@ python3 .clickthrough/bin/ct-check.py --json --require-ready
 
 See [the runner and upgrade guide](docs/runner.md),
 [service-double failure scenarios](docs/service-doubles.md), and
-[behavioral evaluations and benchmarks](docs/evaluations.md), and
-[benchmark results](docs/benchmark-results.md).
+[behavioral evaluations and benchmarks](docs/evaluations.md),
+[benchmark results](docs/benchmark-results.md), and
+[work left out of the 2026-12-12 baseline](docs/unmerged-work.md).
 
 ### More tools
 
@@ -216,9 +217,10 @@ The recorded hard-demo baseline and treatment both found 25/25 planted issues;
 the treatment produced a reusable flow/test record at higher initial cost. These
 exploratory runs do not establish a detection improvement. The benchmark tooling
 requires repeated comparable cohorts before presenting a comparison, and there
-is none yet. A small headless pilot (4 runs, 2 per condition) is not one: the
-treatment did not execute the procedure (no flows run, no receipts, no gate), so
-no comparison is claimed. See [benchmark results](docs/benchmark-results.md).
+is none yet. A small headless pilot (4 runs, 2 per condition) is preliminary and
+not one: the treatment did not execute the procedure (no flow list, per-flow
+tests, receipts or gate), so it measured loading the pack, not using it, and no
+comparison is claimed. See [benchmark results](docs/benchmark-results.md).
 
 ## License
 

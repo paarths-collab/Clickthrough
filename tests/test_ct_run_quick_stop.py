@@ -9,28 +9,41 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import default_sigint, read_ints, scaled, wait_for  # noqa: E402
 from test_ct_run_quick_binding import CT, ROOT, free_port, make_project  # noqa: E402
 
+# A server that starts without looking up the host's name: http.server.HTTPServer asks socket.getfqdn while it binds,
+# which on macOS CI runners can take longer than the quick check's 20 s health check (and the --timeout 5 below).
+NAMELESS_SERVER = '''
+import socketserver
+from http.server import HTTPServer
+
+class NamelessServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+'''
 APP = '''
 import os, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
+from http.server import BaseHTTPRequestHandler
+''' + NAMELESS_SERVER + '''
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *args):
         pass
 
-server = HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+server = NamelessServer(("127.0.0.1", int(sys.argv[1])), Handler)
 with open(sys.argv[2], "w") as stream:
     stream.write(str(os.getpid()))
 server.serve_forever()
@@ -85,20 +98,34 @@ time.sleep(300)
 CHECK = [sys.executable, CT, 'check', '--mode', 'local', '--flow', 'F001']
 
 
-def running(pid):
+PROC = Path('/proc')
+
+
+def running(pid, proc=None):
     """Whether pid is a live process. A zombie (exited, waiting for its parent to collect it) is not: it holds no
-    port and runs nothing, and in a container the init process may be slow to collect it."""
+    port and runs nothing, and in a container the init process may be slow to collect it. Linux reads the state
+    from /proc; elsewhere (macOS) from `ps`, and without ps it fails rather than guess."""
+    proc = PROC if proc is None else proc
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    try:
-        stat = Path(f'/proc/{pid}/stat').read_text()
-    except OSError:
-        return True
-    return stat.rsplit(')', 1)[1].split()[0] not in ('Z', 'X')
+    if (proc / 'self/stat').exists():
+        try:
+            stat = (proc / str(pid) / 'stat').read_text()
+        except FileNotFoundError:
+            return False        # collected since the signal above
+        return stat.rsplit(')', 1)[1].split()[0] not in ('Z', 'X')
+    ps = shutil.which('ps')
+    if ps is None:
+        raise AssertionError(f'cannot tell whether process {pid} is running or a zombie: no {proc} and no ps on PATH')
+    listed = subprocess.run([ps, '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True, timeout=scaled(30))
+    state = listed.stdout.strip()
+    if listed.returncode not in (0, 1) or (listed.returncode == 0 and not state):
+        raise AssertionError(f'ps could not tell the state of process {pid}: exit {listed.returncode}, {listed.stderr!r}')
+    return bool(state) and not state.startswith(('Z', 'X'))
 
 
 def can_bind(port):
@@ -339,6 +366,50 @@ class StopWhatTheTestLeftTest(LifecycleCase):
         [attempt] = self.attempts()
         self.assertIn('left 1 process(es) it started running outside its process group; they were stopped',
                       (attempt / 'output.txt').read_text())
+
+
+class RunningTest(unittest.TestCase):
+    """running() without /proc, as on macOS: a live process runs, a zombie or a collected one does not, and with
+    no ps it fails instead of guessing."""
+
+    def test_without_proc_the_state_comes_from_ps(self):
+        with tempfile.TemporaryDirectory() as no_proc:
+            no_proc = Path(no_proc)
+            live = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+            self.addCleanup(lambda: (live.poll() is None and live.kill(), live.wait()))
+            self.assertTrue(running(live.pid, no_proc))
+            zombie = subprocess.Popen([sys.executable, '-c', 'pass'])
+            self.addCleanup(zombie.wait)
+            # Not collected (no wait): it stays a zombie until the cleanup above.
+            wait_for(lambda: not running(zombie.pid, no_proc), 'the exited child to read as not running', 30)
+            os.kill(zombie.pid, 0)      # still in the process table: only its state says it is not running
+            self.assertFalse(running(zombie.pid))       # /proc agrees
+            zombie.wait()
+            self.assertFalse(running(zombie.pid, no_proc))
+            with mock.patch.object(shutil, 'which', return_value=None), self.assertRaises(AssertionError) as caught:
+                running(live.pid, no_proc)
+            self.assertIn('no ps on PATH', str(caught.exception))
+
+
+class FixtureServerTest(unittest.TestCase):
+    """The fixture app is up at once where a host name lookup hangs, as it can on macOS CI runners: there
+    HTTPServer's socket.getfqdn kept the app from answering within the quick check's health check, and every test
+    above ended before the browser was reached."""
+
+    def test_the_app_starts_while_name_lookups_hang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            side = Path(tmp).resolve()
+            (side / 'sitecustomize.py').write_text(
+                'import socket, time\n'
+                'def _hang(*args, **kwargs):\n    time.sleep(600)\n'
+                'socket.getfqdn = socket.gethostbyaddr = _hang\n')
+            (side / 'app.py').write_text(APP)
+            pid_file = side / 'app.pid'
+            env = {**os.environ, 'PYTHONPATH': str(side)}
+            app = subprocess.Popen([sys.executable, str(side / 'app.py'), str(free_port()), str(pid_file)], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (app.kill(), app.wait()))
+            wait_for(lambda: read_ints(pid_file), 'the app to listen although name lookups hang', 10)
 
 
 if __name__ == '__main__':

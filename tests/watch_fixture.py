@@ -67,7 +67,10 @@ def registry(flows=('FA', 'FB')):
 
 
 def git(root, *args):
-    return subprocess.run(['git', '-C', str(root), '-c', 'commit.gpgsign=false', *args], check=True,
+    # No automatic gc or maintenance: started in the background by a commit, it writes and removes files in .git
+    # (objects/maintenance.lock) while a test deletes the folder, which then fails on a file that has gone.
+    return subprocess.run(['git', '-C', str(root), '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0',
+                           '-c', 'maintenance.auto=false', *args], check=True,
                           capture_output=True, env={**os.environ, **GIT_ENV})
 
 

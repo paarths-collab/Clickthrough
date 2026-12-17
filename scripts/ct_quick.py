@@ -32,6 +32,13 @@ ERROR_STATUSES = (408, 429, 500, 502, 503, 504)
 MAX_FAULT_TIMES = 10
 ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied', 'focused', 'fits')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
+# How Chromium, the only browser this runner launches, reports a request it cancelled. A navigation that replaces the
+# document cancels that document's requests this way, but so does the app aborting a fetch itself.
+CANCELLED = 'net::ERR_ABORTED'
+# Steps that navigate the page themselves. Only a navigation begun during one of these explains a cancelled request. A
+# click is not one: a link it follows cannot be told apart from a navigation the app's click handler starts, which can
+# cancel the app's own save (the lost-save bug).
+NAVIGATIONS = ('goto', 'reload', 'back', 'forward')
 # Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
 ID_FIELDS = ('case_ids', 'check_ids')
 MAX_DELAY_MS = 10000
@@ -596,8 +603,10 @@ class Faults:
     declared in expect_errors while that fault was active. A fault limited by
     times stops being active for expect_errors once a request it would have
     matched reaches the server: what happens after the app recovered is not
-    explained by the fault. Everything else, including every HTTP error, stays
-    an unexpected error.
+    explained by the fault. A request the browser cancelled because a goto,
+    reload, back or forward step replaced the page that sent it is expected
+    too, marked with that step, not with a fault. Everything else, including
+    every HTTP error, stays an unexpected error.
     """
 
     def __init__(self):
@@ -605,22 +614,79 @@ class Faults:
         self.faults = []
         self.step = 0
         self._requests = {}
-        self._sent = {}         # id(request): (request, the step during which the browser sent it)
+        # Navigation bookkeeping per actor's page, in the order the page reported it: when each request was sent, each
+        # navigation of the main frame (when it began, during which step, whether that step navigates the actor's page
+        # itself, when its new document loaded), and when and on which page each request failed.
+        self.action = None
+        self.navigating = ()    # actors whose page the running step navigates itself (a NAVIGATIONS step)
+        self._order = 0
+        self._sent, self._navigations, self._failed = {}, {}, {}
+        self._sent_step = {}    # id(request): (request, the step during which the browser sent it)
         self._result = None
         self.responses = None   # a list while a GET denial collects same-origin responses: [(actor, response)]
 
-    def record(self, event, request=None):
+    def record(self, event, request=None, actor=None):
+        """actor: for a failed request, the actor whose page reported it."""
         event['step'] = self.step
         self.events.append(event)
         if request is not None:
             self._requests[id(event)] = request
+        if actor is not None:
+            self._order += 1
+            self._failed[id(event)] = (actor, self._order)
 
-    def sent(self, request):
+    def sent(self, request, actor, navigation=False, redirected_from=None):
+        """A request the actor's page sent. navigation: a navigation request of the page's main frame, which begins a
+        navigation unless it is a redirect of one already begun."""
+        self._order += 1
+        if not navigation:
+            self._sent[request] = self._order
+            return
+        navigations = self._navigations.setdefault(actor, [])
+        for nav in navigations:
+            if redirected_from is not None and any(r is redirected_from for r in nav['requests']):
+                nav['requests'].append(request)
+                return
+        by_step = actor in self.navigating
+        navigations.append({'began': self._order, 'step': self.step, 'action': self.action,
+                            'by_step': by_step, 'requests': [request], 'loaded': None})
+        if by_step:
+            # Only the step's own navigation is the first the page begins: one the new page then starts itself,
+            # while the step still waits for it to load, is the page's, not the step's.
+            self.navigating = tuple(a for a in self.navigating if a != actor)
+
+    def loaded(self, actor):
+        """A new document loaded in the actor's main frame (DOMContentLoaded; a same-document navigation such as
+        pushState has none). It belongs to the navigation begun last: an earlier one that another navigation
+        followed before any document loaded never loaded its own."""
+        self._order += 1
+        navigations = self._navigations.get(actor)
+        if navigations and navigations[-1]['loaded'] is None:
+            navigations[-1]['loaded'] = self._order
+
+    def _cancelled_by(self, event):
+        """The step whose navigation cancelled this failed request, or None. All of these must hold: the browser
+        reported it cancelled (net::ERR_ABORTED); the request was sent before the main frame of its page began a
+        navigation and failed after that; the navigation began while a goto, reload, back or forward step was
+        navigating that actor's page; and it loaded a new document before any other navigation began. An abort
+        with no such navigation in between, such as one the app made itself or one during a click, is not
+        explained."""
+        request = self._requests.get(id(event))
+        if event.get('message') != CANCELLED or request is None or id(event) not in self._failed:
+            return None
+        sent = self._sent.get(request)
+        actor, failed = self._failed[id(event)]
+        for nav in self._navigations.get(actor, []):
+            if sent is not None and sent < nav['began'] < failed and nav['by_step'] and nav['loaded'] is not None:
+                return f'{nav["action"]} step {nav["step"]}'
+        return None
+
+    def sent_during(self, request):
         """Note the step during which the browser sent this request (the request is kept, so its id stays its own)."""
-        self._sent.setdefault(id(request), (request, self.step))
+        self._sent_step.setdefault(id(request), (request, self.step))
 
     def sent_at(self, request):
-        entry = self._sent.get(id(request))
+        entry = self._sent_step.get(id(request))
         return entry[1] if entry and entry[0] is request else None
 
     def declare(self, step):
@@ -692,6 +758,9 @@ class Faults:
                 if caused:
                     event['expected_by'] = fault['id']
                     break
+            cancelled = None if 'expected_by' in event else self._cancelled_by(event)
+            if cancelled:
+                event['expected_by'] = cancelled
         # The response an error_response fault itself fulfilled, by request identity. Any other HTTP error, such as
         # a real 500 from the server while the fault is active, stays unexpected.
         for event in (e for e in errors if e['kind'] == 'http'):
@@ -1195,7 +1264,7 @@ def save_report(out, report):
         clock = flow.get('clock')
         clock = (f'<p>Clock. {esc(CLOCK_NOTE)}' + (f' Server time, as declared by the journey and not verified: {esc(clock["server_time_declared"])}' if clock.get('server_time_declared') else '') + '</p>') if clock else ''
         faults = ''.join(f'<li>{esc(describe_step(f))} (steps {f["from_step"]}–{esc(f["until_step"] or "end")}; triggered {f["hits"]}×)</li>' for f in flow.get('faults', []))
-        faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
+        faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there, as are requests a goto, reload, back or forward step cancelled; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
         axe = ''.join(f'<li>Step {a["step"]}: {esc(axe_line(a))} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
         notes = ''.join(f'<p>{esc(n)}</p>' for n in flow.get('notes', []))
@@ -1236,7 +1305,7 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     def route_request(route):
         # Browser routing is defense in depth, not host network isolation.
         request = route.request
-        faults.sent(request)
+        faults.sent_during(request)
         if not request.url.startswith(origin + '/'):
             return route.abort()
         clocks.request(name, faults.step)
@@ -1282,7 +1351,17 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     page = holder['page'] = context.new_page()
     page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err), **tag}))
     page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag}) if msg.type == 'error' else None)
-    page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req))
+
+    def on_request(req):
+        try:
+            main = req.is_navigation_request() and req.frame is page.main_frame
+        except Exception:   # a request with no frame (from a service worker) does not navigate the page
+            main = False
+        faults.sent(req, name, main, req.redirected_from if main else None)
+    page.on('request', on_request)
+    page.on('domcontentloaded', lambda _: faults.loaded(name))
+    page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req,
+                                                       name))
 
     def on_response(res):
         if res.status >= 400:
@@ -1506,8 +1585,12 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     failed_at = None
     try:
         for index, step in enumerate(flow['steps'], 1):
-            faults.step = index
-            run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory)
+            faults.step, faults.action = index, step['action']
+            faults.navigating = tuple(step_actors(flow, step)) if step['action'] in NAVIGATIONS else ()
+            try:
+                run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory)
+            finally:
+                faults.navigating = ()
             for name in step_actors(flow, step):
                 actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
             done = index

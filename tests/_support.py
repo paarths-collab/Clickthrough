@@ -8,7 +8,9 @@ opens) with `wait_for`, and fails with a message when that never happens.
 """
 import os
 from pathlib import Path
+import shutil
 import signal
+import sys
 import time
 
 
@@ -129,3 +131,30 @@ def lock_marker_env(folder):
     marker = folder / 'lock-wait.marker'
     path = os.pathsep.join(p for p in (str(folder), os.environ.get('PYTHONPATH', '')) if p)
     return {'PYTHONPATH': path, 'CT_TEST_LOCK_MARKER': str(marker)}, marker
+
+
+def remove_tree(path):
+    """shutil.rmtree for a fixture folder such as a .git: a read-only entry (Git writes its objects read-only) is
+    made writable and removed, and an entry that is already gone when it is reached (a lock file a git process
+    removed meanwhile) is skipped. Any other error is raised, once the rest of the tree is removed: the first one."""
+    failed = []
+
+    def retry(function, target, error):
+        if isinstance(error, FileNotFoundError):
+            return
+        if function not in (os.unlink, os.remove, os.rmdir):
+            failed.append(error)    # listing or opening a folder: calling that again would only leak what it opens
+            return
+        try:
+            os.chmod(target, 0o700)
+            function(target)
+        except FileNotFoundError:
+            pass
+        except OSError as again:
+            failed.append(again)    # raised below: raising here, rmtree would report it again as its folder's error
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=lambda function, target, info: retry(function, target, info[1]))
+    if failed:
+        raise failed[0]

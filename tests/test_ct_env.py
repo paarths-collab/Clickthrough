@@ -20,8 +20,13 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = str(ROOT / 'scripts' / 'ct-env.py')
 
 APP = '''
-import json, os, sys
+import json, os, socketserver, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Server(HTTPServer):
+    def server_bind(self):      # without HTTPServer's socket.getfqdn, which can take seconds on macOS
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 json.dump(sorted(os.environ), open("env-seen.json", "w"))
 
 def rows():
@@ -37,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+Server(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 '''
 SEED = 'import json; json.dump(["alice", "bob"], open("data.json", "w"))\n'
 SLEEP = 'import time; time.sleep(60)'

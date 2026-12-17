@@ -1,5 +1,12 @@
 # Benchmark results
 
+> **Preliminary.** The only cohort so far is a small pilot. Its skills runs did not
+> follow the complete Clickthrough verification procedure: they built no flow
+> list, wrote no per-flow tests, kept no receipts and never ran the
+> `ct-check.py` gate. So it measures loading the pack, not using it, and is no
+> evidence for or against the pack's main claim. See "The procedure was not
+> followed" below.
+
 No measured gain, and no comparison yet. `experiment/scorecard.csv` holds no
 comparison-ready cohort. This page reports the one cohort that was run on
 purpose: a pilot of 4 headless runs on the hard demo app, 2 per condition.
