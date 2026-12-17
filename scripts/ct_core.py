@@ -2437,6 +2437,33 @@ def unblock_interrupts():
     signal.pthread_sigmask(signal.SIG_UNBLOCK, set(held_signals()))
 
 
+def poll_held(process):
+    """process.poll() with the stop signals held, so a stop cannot land inside it.
+
+    CPython's Popen.poll() and Popen.wait(timeout) take their waitpid lock with acquire(False) just before the
+    try/finally that releases it. A KeyboardInterrupt (Ctrl-C, or SIGTERM and SIGHUP where a handler raises it)
+    raised at that instant leaves the lock held for good: every later poll() answers None, wait() never returns, and
+    the stop that follows hangs. Held here, a stop is raised only once the poll is complete."""
+    with interrupts_held():
+        return process.poll()
+
+
+def wait_held(process, timeout):
+    """process.wait(timeout) built on poll_held: a stop lands between polls, while sleeping, never inside Popen."""
+    import time
+    deadline = time.monotonic() + timeout
+    delay = 0.001
+    while True:
+        code = poll_held(process)
+        if code is not None:
+            return code
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
 def stop_process_group(pgid, rounds=250):
     """SIGKILL the process group until it is empty. True when something in it was still running.
 
