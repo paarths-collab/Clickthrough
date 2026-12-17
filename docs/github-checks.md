@@ -393,9 +393,10 @@ posted on. The script refuses (exit 1, nothing sent) when:
   count unless it is one of the audit files below. Git is asked with
   `core.fsmonitor` off, so a file system monitor that reports nothing changed
   cannot hide an edit, and file names are compared by their bytes, also when
-  they are not UTF-8. A tracked file with the `ident` attribute (from a
-  committed `.gitattributes` or the local `.git/info/attributes`) is compared
-  by its bytes too: `git status` cleans any text inside `$Id: ... $` to
+  they are not UTF-8. A tracked file with the `ident` attribute (from any
+  attributes file Git reads: a committed or edited `.gitattributes`,
+  `.git/info/attributes` or `core.attributesFile`) is compared by its bytes
+  too: `git status` cleans any text inside `$Id: ... $` to
   `$Id$`, so an edit there does not show.
   Clickthrough's own directories (`.clickthrough/` and the others the product
   fingerprint leaves out) do not count, except for the files the verdict rests on;
@@ -421,7 +422,10 @@ posted on. The script refuses (exit 1, nothing sent) when:
     `__pycache__/` and `.pytest_cache/`, and `.results/`, `test-results/`,
     `playwright-report/`), an ignored folder of installed dependencies
     (`node_modules/`, `venv/`, `.venv/`) and the local test values in
-    `stack/env.test`, which stay out of Git. A file in any other folder named
+    `stack/env.test`, which stay out of Git. Every tracked file there (a
+    fixture a test reads, a helper no receipt records), like every tracked
+    case card, is one of these files even when the registry does not name it,
+    so it is compared by its bytes as below. A file in any other folder named
     like generated output (`build/`, `dist/`, `coverage/`, `.next/`) counts
     even when Git ignores it, since a test can require a helper kept there:
     compiled test output kept in an ignored `dist/` under the tests folders
@@ -506,7 +510,16 @@ Limits of these checks:
 - The `..`-after-a-link check reads the words of the command and the names
   in the registry. A path a runner reads from elsewhere (its configuration
   file's contents, an environment variable) is not checked this way; such
-  files count only as product or helper content.
+  files count only as product or helper content. Command words it does not
+  read as paths (a value attached to a short option such as
+  `-r.claude/a/../x`, a `file://` URL, a percent-encoded `%2e%2e`) are not
+  refused either; such a command does not bind to the flow's test file, so
+  its run does not make a flow ready.
+- Comparing an audit file whose bytes are not the committed blob (a
+  checkout with line ending or other conversions) with what HEAD's committed
+  `.gitattributes` ask for needs `git check-attr --source`, Git 2.40 or
+  later. With an older Git such a file cannot be checked, and the post is
+  refused with that reason; a file whose bytes are the blob is unaffected.
 
 `--allow-mismatch` posts anyway, but the status is never `success`, its
 description starts with "Not for this commit: " and the reason, and a check run

@@ -533,7 +533,8 @@ def hidden_changes(project):
     skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD, or that is missing
     from disk (except a skip-worktree file a sparse checkout leaves out that no verdict rests on: sparse_policy);
     and any tracked file with the `ident` attribute whose bytes differ from HEAD's (`git status` cleans an edit
-    inside `$Id: ... $` away). Contents are compared by their bytes (differs_from_head, same_as_head)."""
+    inside `$Id: ... $` away); and every tracked file in the tests folders and .clickthrough/cases/ (a local
+    clean filter or `working-tree-encoding` can hide an edit from `git status` there too). Contents are compared by their bytes (differs_from_head, same_as_head)."""
     named = named_policy_files(project)
     check = set(POLICY_FILES) | named
     folders = list(SUPPORT_DIRS) + [f.rstrip("/") for f in POLICY_FOLDERS]
@@ -548,6 +549,14 @@ def hidden_changes(project):
     if code != 0:
         raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
     check |= {entry.partition("\t")[2] for entry in links.split("\0") if entry.startswith("120000 ")}
+    # Every tracked file there is an audit file: `git status` compares it through this machine's clean filters
+    # and `working-tree-encoding`, which can hide an edit (a fixture a test reads, a helper no receipt records).
+    # It is compared by its bytes instead. (A deleted one `git status` shows; one a sparse checkout leaves off
+    # the disk is handled with the flagged files below; a submodule by dirty_submodules.)
+    for entry in links.split("\0"):
+        name = entry.partition("\t")[2]
+        if name and not entry.startswith("160000 ") and os.path.lexists(os.path.join(project, name)):
+            check.add(name)
     code, flagged = git(project, "ls-files", "-z", "-v", "--cached")
     if code != 0:
         raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")

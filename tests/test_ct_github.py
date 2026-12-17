@@ -1343,6 +1343,54 @@ class TreeBindingTests(Fixture):
         self.assertIn("clickthrough-tests/t.spec.js", GH.uncommitted_product_changes(self.project))
         self.assertEqual(self.run_main("status")[0], 1)
 
+    def test_a_local_conversion_does_not_hide_an_edit_to_an_unnamed_tests_folder_file(self):
+        # N6 last round, repair 2: a tracked file in the tests folders that the registry does not name and no
+        # receipt records (a fixture a test reads, a helper) was compared only through `git status`, so a local
+        # clean filter driver or `working-tree-encoding` hid an edit to it. Every tracked file there, and every
+        # tracked case card, is now compared by its bytes as the named files are.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/t.spec.js\n  status: pass\n")
+        self.write("clickthrough-tests/t.spec.js", "expect(read('data/expected.txt')).toBe(value);\n")
+        cases = (("a local filter on a fixture", "clickthrough-tests/data/expected.txt", "wrong!!\n",
+                  "clickthrough-tests/data/* filter=hide\n", "correct\n"),
+                 ("a local UTF-7 working-tree-encoding on a helper", "clickthrough-tests/helper.js",
+                  '/**/ throw new Error("x"); /**/\n', "clickthrough-tests/helper.js working-tree-encoding=UTF-7\n",
+                  '/*+ACo-/ throw new Error("x"); /+ACo-*/\n'),
+                 ("a local filter on a case card", ".clickthrough/cases/c1.md", "expect: wrong!!\n",
+                  ".clickthrough/cases/* filter=hide\n", "expect: correct\n"))
+        git(self.project, "config", "filter.hide.clean", "sed s/correct/wrong!!/")
+        git(self.project, "config", "filter.hide.smudge", "cat")
+        local_attributes = os.path.join(self.project, ".git", "info", "attributes")
+        for label, name, committed, local, edited in cases:
+            with self.subTest(label):
+                if os.path.exists(local_attributes):   # left by an earlier case that failed
+                    os.remove(local_attributes)
+                    self.reset()
+                self.write(name, committed)
+                self.commit_all()
+                self.assertEqual(self.run_main("status")[0], 0)   # the committed bytes: posted
+                self.write(".git/info/attributes", local)
+                self.assertEqual(self.run_main("status")[0], 0)   # still the committed bytes: posted
+                self.write(name, edited)
+                git(self.project, "add", "-A")
+                self.assertEqual(git(self.project, "status", "--porcelain"), "")   # `git status` sees nothing
+                self.assertEqual(GH.named_paths(self.project)[1], [])
+                self.assertIn(name, GH.hidden_changes(self.project))
+                self.assertIn(name, GH.uncommitted_product_changes(self.project))
+                self.assert_policy_refusal(name)
+                os.remove(local_attributes)
+                os.remove(os.path.join(self.project, name))
+                self.reset()
+        with self.subTest("committed line ending conversions on an unnamed fixture still post"):
+            self.write(".gitattributes", "*.txt text eol=crlf\n")
+            self.write("clickthrough-tests/data/lines.txt", "a\nb\n")
+            self.commit_all()
+            os.remove(os.path.join(self.project, "clickthrough-tests/data/lines.txt"))
+            git(self.project, "checkout", "--", "clickthrough-tests/data/lines.txt")
+            with open(os.path.join(self.project, "clickthrough-tests/data/lines.txt"), "rb") as handle:
+                self.assertEqual(handle.read(), b"a\r\nb\r\n")
+            self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+            self.assertEqual(self.run_main("status")[0], 0)
+
     def test_a_named_path_that_leads_into_git_is_never_posted_as_a_pass(self):
         # N6 final repair 2, blocking 1 (helpers): a committed link into .git leads to a file no commit holds.
         import ct_core
