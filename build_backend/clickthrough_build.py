@@ -8,7 +8,9 @@ install.sh installs from, laid out as in this repository: install.sh, scripts/, 
 hooks/, sandbox/, integrations/, the two docs install.sh copies and the licenses. Tests, evals, the
 experiment and the sample apps are never shipped. In a git checkout only files git tracks (committed or
 added to the index) are shipped: an untracked file, ignored or not (a private .env or a scratch file left in
-one of those folders), stays out, and the build names on stderr the untracked files it left out. The bytes
+one of those folders), stays out, and the build names on stderr the untracked files it left out. If git cannot
+be run or fails in a git checkout, the build stops rather than ship every file. Outside a git checkout every
+file is shipped, with a warning unless the tree is an unpacked source distribution (PKG-INFO). The bytes
 shipped are those in the working tree, so build from a clean checkout. Caches (__pycache__, *.pyc) are always
 left out. A symlink, to a file or to a folder, stops the build.
 """
@@ -61,18 +63,34 @@ def _git_list(*options):
 
 
 def _tracked():
-    """Paths under ROOT that git tracks (in the index), or None outside a git checkout.
+    """Paths under ROOT that git tracks (in the index), or None when ROOT is not a git checkout.
 
     Untracked files are never shipped, whether git ignores them or not: a .env or a scratch file left in a
     pack folder of a clone stays out of the wheel and the sdist. The untracked files that are not ignored
-    are named on stderr, so a new file someone forgot to `git add` is not dropped without a word."""
+    are named on stderr, so a new file someone forgot to `git add` is not dropped without a word.
+
+    In a git checkout (ROOT/.git exists) a failing git stops the build: git missing from PATH, a broken git
+    config, or git refusing a checkout another user owns ('dubious ownership'). Shipping every file on disk
+    instead would put untracked files, a .env among them, in the package. Outside a git checkout every file
+    is shipped: an unpacked source distribution (PKG-INFO at its root) holds only what its build took from
+    git; any other tree gets a warning on stderr, since nothing tells its untracked files apart."""
     if not (ROOT / '.git').exists():
+        if not (ROOT / 'PKG-INFO').is_file():
+            sys.stderr.write('clickthrough build: warning: %s is neither a git checkout nor an unpacked source '
+                             'distribution, so every file in the shipped folders is packaged, untracked ones '
+                             'included; build from a git checkout to ship only tracked files\n' % ROOT.name)
         return None
     try:
         tracked = _git_list('--cached')
         untracked = sorted(_git_list('--others', '--exclude-standard') - tracked)
-    except (OSError, subprocess.CalledProcessError):
-        return None
+    except OSError as error:
+        raise RuntimeError('clickthrough build: this is a git checkout but git could not be run (%s); the build '
+                           'ships only git-tracked files, so it needs a working git on PATH' % error) from None
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.decode('utf-8', 'replace').strip() if error.stderr else 'exit %d' % error.returncode
+        raise RuntimeError('clickthrough build: this is a git checkout but `git ls-files` failed, so the tracked '
+                           'files are unknown and nothing is shipped (fix git, for example its safe.directory '
+                           'setting for a checkout another user owns): %s' % detail) from None
     if untracked:
         sys.stderr.write('clickthrough build: leaving out %d untracked file(s) (git add them to ship them): %s\n'
                          % (len(untracked), ', '.join(untracked)))
@@ -179,7 +197,7 @@ def _write_wheel(wheel_directory, editable=False):
     name, version = _name_version(project)
     filename = '%s-%s-py3-none-any.whl' % (name, version)
     dist_info = '%s-%s.dist-info' % (name, version)
-    tracked = _tracked()
+    tracked = None if editable else _tracked()
     wheel = _Wheel(os.path.join(wheel_directory, filename))
     try:
         if editable:

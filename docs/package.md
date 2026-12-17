@@ -44,6 +44,17 @@ build. The files are read from the working tree, so an uncommitted edit to a
 tracked file is shipped as it is: build a release from a clean checkout
 (`git status` shows nothing).
 
+In a git checkout the build needs a working `git`. If git is not on `PATH`, or
+`git ls-files` fails (a broken git config, or git refusing a checkout another
+user owns with "dubious ownership", as with a repository mounted into a
+container or a build run through `sudo`), the build stops with an error and
+writes nothing; it never falls back to shipping every file. For a checkout
+another user owns, run the build as that user or add the checkout to git's
+`safe.directory`. Outside a git checkout every file in the shipped folders is
+packaged: an unpacked source distribution (with `PKG-INFO` at its root) builds
+quietly, and any other tree, such as a copied folder, builds with a warning on
+stderr that untracked files cannot be told apart there.
+
 ## Commands
 
 | Command | Runs |
@@ -95,7 +106,10 @@ symlinked target, that `clickthrough mcp` answers an MCP `initialize` over
 stdio, and that the wheel holds exactly the git-tracked pack files: no tests,
 no untracked files and no path of the machine that built it. On a throwaway
 repository it plants an untracked `.env` and stray files and checks the build
-leaves them out, and that a symlinked folder stops the build. `uv build` and
+leaves them out, that a symlinked folder stops the build, and that the build
+stops, writing nothing, when git is missing from `PATH`, fails on a broken
+config or a bad `GIT_DIR`, or refuses a checkout another user owns (that last
+check runs as root only). `uv build` and
 `python3 -m build` are checked when `uv` and `pyproject-build` are installed.
 The pipx and uvx checks need to download PyYAML, so they run only with
 `CT_TEST_NETWORK=1` (and pipx or uv installed) and are reported as skipped

@@ -4,8 +4,8 @@ The wheel and the source distribution are built with nothing downloaded, install
 environments (with --no-index, so PyYAML comes from the Python running the tests, through
 --system-site-packages), and the installed `clickthrough` command is checked against install.sh: the same
 files with the same modes, the same refusal of symlinked targets, a working doctor and an MCP server
-that answers `initialize` over stdio. The build backend ships only git-tracked files and refuses symlinks
-(checked on a throwaway repository with an untracked .env planted in it). `python3 -m build` runs when its
+that answers `initialize` over stdio. The build backend ships only git-tracked files, refuses symlinks and
+stops when git fails in a git checkout (checked on a throwaway repository with an untracked .env planted in it). `python3 -m build` runs when its
 `pyproject-build` command is installed; pipx and uvx need PyYAML from the network, so those checks run
 only with CT_TEST_NETWORK=1.
 """
@@ -23,6 +23,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -240,6 +241,71 @@ class BackendSourceSelectionTest(unittest.TestCase):
         run(['git', '-C', self.repo, 'add', 'templates/scratch.md'])
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIn('clickthrough/pack/templates/scratch.md', self.built()[0])
+
+    def assert_build_refused(self, pattern):
+        """Both builds stop with an error naming `pattern`, write no archive and print no leak."""
+        out = Path(self.tmp.name) / 'refused'
+        out.mkdir(exist_ok=True)
+        for build in (self.backend.build_wheel, self.backend.build_sdist):
+            with self.subTest(build=build.__name__), self.assertRaisesRegex(RuntimeError, pattern), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                build(str(out))
+        self.assertEqual(sorted(os.listdir(out)), [], 'a refused build must leave no archive behind')
+
+    def plant_env_file(self):
+        (self.repo / 'scripts' / '.env').write_text('API_KEY=sk-live-123\n')
+
+    def test_a_git_checkout_without_git_on_path_refuses_to_build(self):
+        # Regression (v2.1 package review): git missing from PATH made the backend ship every file on disk,
+        # the untracked scripts/.env included, without a word.
+        self.plant_env_file()
+        no_git = Path(self.tmp.name) / 'no-git-bin'
+        no_git.mkdir()
+        with mock.patch.dict(os.environ, {'PATH': str(no_git)}):
+            self.assert_build_refused('git could not be run')
+
+    def test_a_failing_git_refuses_to_build(self):
+        # Regression (v2.1 package review): a broken git config or a bad GIT_DIR made `git ls-files` fail
+        # and the backend ship every file on disk, the untracked scripts/.env included.
+        self.plant_env_file()
+        broken = Path(self.tmp.name) / 'broken.gitconfig'
+        broken.write_text('[bad\n')
+        for setting in ({'GIT_CONFIG_GLOBAL': str(broken)}, {'GIT_DIR': str(Path(self.tmp.name) / 'no-such-git')}):
+            with self.subTest(setting=sorted(setting)), mock.patch.dict(os.environ, setting):
+                self.assert_build_refused('git ls-files. failed')
+
+    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() == 0, 'needs root to hand the checkout to another user')
+    def test_a_checkout_another_user_owns_refuses_to_build(self):
+        # Regression (v2.1 package review): a checkout another user owns (a repository mounted into a
+        # container, a build run through sudo) made git refuse with 'dubious ownership', and the backend then
+        # shipped the untracked scripts/.env.
+        self.plant_env_file()
+        empty = Path(self.tmp.name) / 'empty.gitconfig'
+        empty.write_text('')
+        nobody = 65534
+        for directory, dirs, files in os.walk(self.repo):
+            for name in [directory] + [os.path.join(directory, n) for n in dirs + files]:
+                os.lchown(name, nobody, nobody)
+        isolated = {'GIT_CONFIG_GLOBAL': str(empty), 'GIT_CONFIG_NOSYSTEM': '1'}  # no safe.directory exception
+        self.assertNotEqual(run(['git', '-C', self.repo, 'ls-files'], env=clean_env(**isolated),
+                                check=False).returncode, 0)
+        with mock.patch.dict(os.environ, isolated):
+            self.assert_build_refused('dubious ownership')
+
+    def test_a_tree_outside_git_ships_everything_with_a_warning(self):
+        # Not a git checkout and not an unpacked source distribution: nothing tells untracked files apart,
+        # so the build says so. An unpacked source distribution (PKG-INFO at its root) builds quietly.
+        shutil.rmtree(self.repo / '.git')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            wheel_names, _ = self.built()
+        self.assertIn('neither a git checkout nor an unpacked source distribution', err.getvalue())
+        self.assertIn('clickthrough/pack/scripts/kept.txt', wheel_names)
+        (self.repo / 'PKG-INFO').write_text('Metadata-Version: 2.4\n')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.built()
+        self.assertNotIn('warning', err.getvalue())
 
     def test_a_symlinked_folder_stops_the_build(self):
         outside = Path(self.tmp.name) / 'outside'

@@ -12,7 +12,9 @@ stdio. `doctor`, `check`, `run` and `version` are subcommands too, and every
 `ct-*` tool is `clickthrough <tool>`. It works with pip, pipx and uvx; the
 `browser` extra adds the pinned Playwright. The build backend uses only the
 standard library, so building needs no download, and it ships only
-git-tracked files: an untracked `.env` or scratch file in a clone stays out.
+git-tracked files: an untracked `.env` or scratch file in a clone stays out,
+and in a git checkout a missing or failing git (for example "dubious
+ownership") stops the build instead of shipping every file.
 `install.sh` is unchanged.
 See [docs/package.md](docs/package.md).
 
