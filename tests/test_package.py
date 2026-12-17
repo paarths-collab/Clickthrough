@@ -4,10 +4,13 @@ The wheel and the source distribution are built with nothing downloaded, install
 environments (with --no-index, so PyYAML comes from the Python running the tests, through
 --system-site-packages), and the installed `clickthrough` command is checked against install.sh: the same
 files with the same modes, the same refusal of symlinked targets, a working doctor and an MCP server
-that answers `initialize` over stdio. pipx installs a wheel the same way (a virtual environment and its
-console command), so it is not run here. uvx needs PyYAML from the network: that check runs only with
-CT_TEST_NETWORK=1.
+that answers `initialize` over stdio. The build backend ships only git-tracked files and refuses symlinks
+(checked on a throwaway repository with an untracked .env planted in it). `python3 -m build` runs when its
+`pyproject-build` command is installed; pipx and uvx need PyYAML from the network, so those checks run
+only with CT_TEST_NETWORK=1.
 """
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -63,8 +66,8 @@ def run(command, cwd=None, timeout=300, env=None, check=True, **kwargs):
 
 
 def pack_files():
-    """Repository-relative files the pack ships: what git tracks or would track (not ignored), no caches."""
-    listed = run(['git', '-C', ROOT, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
+    """Repository-relative files the pack ships: what git tracks (untracked files never ship), no caches."""
+    listed = run(['git', '-C', ROOT, 'ls-files', '-z', '--cached', '--',
                   *PACK_TREES, *PACK_FILES]).stdout.split('\0')
     return sorted(p for p in listed if p and (ROOT / p).is_file() and '__pycache__/' not in p
                   and not p.endswith(('.pyc', '.pyo')) and not p.endswith('.DS_Store'))
@@ -141,7 +144,8 @@ class SourceCommandTest(unittest.TestCase):
     def test_init_arguments(self):
         self.assertEqual(cli.init_arguments([]), ['both', '.'])
         self.assertEqual(cli.init_arguments(['claude', 'app', '--with-mcp']), ['claude', 'app', '--with-mcp'])
-        for bad in (['app'], ['claude', 'a', 'b'], ['nope', '.']):
+        self.assertEqual(cli.init_arguments(['--with-hook']), ['both', '.', '--with-hook'])
+        for bad in (['app'], ['claude', 'a', 'b'], ['nope', '.'], ['claude', '.', '--force'], ['--with-mpc']):
             with self.subTest(args=bad), self.assertRaises(ValueError):
                 cli.init_arguments(bad)
 
@@ -167,6 +171,87 @@ class SourceCommandTest(unittest.TestCase):
         self.assertIn('-r templates/browser-requirements.txt', (ROOT / 'requirements-browser.txt').read_text())
         self.assertEqual(project['optional-dependencies']['browser'], [r for r in browser if not r.startswith('PyYAML')])
         self.assertEqual(project['dependencies'], [r for r in browser if r.startswith('PyYAML')])
+
+
+def load_backend(root):
+    """A fresh copy of the build backend module, building from `root` instead of this checkout."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('clickthrough_build_under_test',
+                                                  ROOT / 'build_backend' / 'clickthrough_build.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ROOT = Path(root)
+    return module
+
+
+class BackendSourceSelectionTest(unittest.TestCase):
+    """What the build backend takes from a git checkout: tracked files only, never a symlink."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = repo = Path(self.tmp.name) / 'repo'
+        repo.mkdir()
+        for name in ('pyproject.toml', 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.sh', 'docs/package.md',
+                     'docs/runner.md', 'docs/service-doubles.md', 'scripts/vendor/axe-core.LICENSE',
+                     'src/clickthrough/__init__.py', 'src/clickthrough/cli.py',
+                     'build_backend/clickthrough_build.py'):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, repo / name)
+        for tree in PACK_TREES:
+            (repo / tree).mkdir(exist_ok=True)
+            (repo / tree / 'kept.txt').write_text('shipped\n')
+        run(['git', 'init', '-q', repo])
+        run(['git', '-C', repo, 'add', '-A'])
+        self.backend = load_backend(repo)
+
+    def built(self):
+        out = Path(self.tmp.name) / 'out'
+        out.mkdir(exist_ok=True)
+        with zipfile.ZipFile(out / self.backend.build_wheel(str(out))) as wheel:
+            wheel_names = set(wheel.namelist())
+        with tarfile.open(out / self.backend.build_sdist(str(out))) as sdist:
+            sdist_names = {m.name.split('/', 1)[1] for m in sdist.getmembers()}
+        return wheel_names, sdist_names
+
+    def test_untracked_files_are_never_shipped(self):
+        # Not ignored by git (this repository ignores nothing), so `ls-files --others --exclude-standard`
+        # would list them: a private .env and a scratch file left in the pack folders of a clone.
+        planted = ['scripts/.env', 'scripts/stray-notes.txt', 'templates/scratch.md', 'skills/new/SKILL.md',
+                   'src/clickthrough/scratch.py']
+        for rel in planted:
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text('TOKEN=abc\n')
+        self.assertEqual(run(['git', '-C', self.repo, 'check-ignore', 'scripts/.env'], check=False).returncode, 1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            wheel_names, sdist_names = self.built()
+        for rel in planted:
+            with self.subTest(rel=rel):
+                self.assertNotIn('clickthrough/pack/' + rel, wheel_names)
+                self.assertNotIn('clickthrough/' + rel[len('src/clickthrough/'):], wheel_names)
+                self.assertNotIn(rel, sdist_names)
+                self.assertIn(rel, err.getvalue(), 'the build must name what it left out')
+        for tree in PACK_TREES:
+            self.assertIn('clickthrough/pack/%s/kept.txt' % tree, wheel_names)
+            self.assertIn('%s/kept.txt' % tree, sdist_names)
+        self.assertIn('clickthrough/cli.py', wheel_names)
+        # Once added to the index, a new file ships.
+        run(['git', '-C', self.repo, 'add', 'templates/scratch.md'])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn('clickthrough/pack/templates/scratch.md', self.built()[0])
+
+    def test_a_symlinked_folder_stops_the_build(self):
+        outside = Path(self.tmp.name) / 'outside'
+        outside.mkdir()
+        (outside / 'private.txt').write_text('secret\n')
+        (self.repo / 'scripts' / 'linked').symlink_to(outside, target_is_directory=True)
+        out = Path(self.tmp.name) / 'out'
+        out.mkdir()
+        for build in (self.backend.build_wheel, self.backend.build_sdist):
+            with self.subTest(build=build.__name__), self.assertRaisesRegex(ValueError, 'refusing to package a symlink'), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                build(str(out))
 
 
 class PackageTest(unittest.TestCase):
@@ -347,6 +432,29 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(result['serverInfo']['name'], 'clickthrough')
             self.assertIn('ct_check', {t['name'] for t in replies[2]['result']['tools']})
             self.assertIn('serving project (read-only)', out.stderr)
+
+    @unittest.skipUnless(os.environ.get('CT_TEST_NETWORK') == '1' and shutil.which('pipx'),
+                         'pipx downloads PyYAML (and pip for its shared tools): set CT_TEST_NETWORK=1 '
+                         '(with pipx installed) to run it')
+    def test_pipx_installs_the_wheel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = clean_env(PIPX_HOME=str(Path(tmp) / 'pipx'), PIPX_BIN_DIR=str(Path(tmp) / 'bin'),
+                            PIPX_MAN_DIR=str(Path(tmp) / 'man'), UV_CACHE_DIR=str(Path(tmp) / 'cache'))
+            run(['pipx', 'install', '--python', sys.executable, self.wheel], env=env, cwd=tmp)
+            command = Path(tmp) / 'bin' / 'clickthrough'
+            self.assertEqual(run([command, 'version'], env=env).stdout, 'clickthrough %s\n' % VERSION)
+            project = new_project(tmp, 'project')
+            run([command, 'init'], cwd=project, env=env)
+            self.assertTrue((project / '.clickthrough/bin/ct.py').is_file())
+
+    @unittest.skipUnless(shutil.which('pyproject-build'), 'the build frontend (pip install build) is not installed')
+    def test_python_build_gives_the_same_wheel_contents(self):
+        with tempfile.TemporaryDirectory() as other:
+            # The backend requires nothing, so the isolated build environment needs no download.
+            run(['pyproject-build', '--outdir', other, ROOT], env=clean_env(PIP_NO_INDEX='1'))
+            with zipfile.ZipFile(Path(other) / WHEEL) as built, zipfile.ZipFile(self.wheel) as ours:
+                self.assertEqual(sorted(built.namelist()), sorted(ours.namelist()))
+            self.assertTrue((Path(other) / SDIST).is_file())
 
     @unittest.skipUnless(os.environ.get('CT_TEST_NETWORK') == '1' and shutil.which('uvx'),
                          'uvx downloads PyYAML: set CT_TEST_NETWORK=1 (with uv installed) to run it')

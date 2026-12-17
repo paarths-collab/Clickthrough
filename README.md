@@ -46,12 +46,13 @@ version, built from a clone; it is not on PyPI) and run `clickthrough init`,
 which installs the same files through the same installer:
 
 ```bash
-python3 -m pip wheel --no-deps -w dist /tmp/clickthrough
-pipx install dist/clickthrough-2.1.0.dev0-py3-none-any.whl     # or: uv tool install, or pip in a virtual environment
+python3 -m pip wheel --no-deps -w /tmp/clickthrough/dist /tmp/clickthrough
+pipx install /tmp/clickthrough/dist/clickthrough-2.1.0.dev0-py3-none-any.whl   # or: uv tool install, or pip in a virtual environment
 clickthrough init both .
 ```
 
-`uvx --from dist/clickthrough-2.1.0.dev0-py3-none-any.whl clickthrough mcp` runs the MCP server without
+The wheel is written inside the clone, so nothing is added to your project.
+`uvx --from /tmp/clickthrough/dist/clickthrough-2.1.0.dev0-py3-none-any.whl clickthrough mcp` runs the MCP server without
 installing anything. Every tool is a subcommand (`clickthrough history`, `clickthrough check`);
 see [the package](docs/package.md).
 

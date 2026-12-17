@@ -6,9 +6,11 @@ metadata is the current core metadata (2.4, with an SPDX License-Expression) wha
 The wheel holds the `clickthrough` command (src/clickthrough/) and, under clickthrough/pack/, the files
 install.sh installs from, laid out as in this repository: install.sh, scripts/, skills/, templates/,
 hooks/, sandbox/, integrations/, the two docs install.sh copies and the licenses. Tests, evals, the
-experiment and the sample apps are never shipped. In a git checkout a file git ignores is never shipped (a
-private file such as a .env left in one of those folders stays out); caches (__pycache__, *.pyc) are always
-left out.
+experiment and the sample apps are never shipped. In a git checkout only files git tracks (committed or
+added to the index) are shipped: an untracked file, ignored or not (a private .env or a scratch file left in
+one of those folders), stays out, and the build names on stderr the untracked files it left out. The bytes
+shipped are those in the working tree, so build from a clean checkout. Caches (__pycache__, *.pyc) are always
+left out. A symlink, to a file or to a folder, stops the build.
 """
 import base64
 import csv
@@ -19,6 +21,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tarfile
 import tomllib
 import zipfile
@@ -51,18 +54,29 @@ def _name_version(project):
     return re.sub(r'[-_.]+', '_', project['name']).lower(), project['version']
 
 
+def _git_list(*options):
+    out = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z', *options, '--', *PACK_TREES, *PACK_FILES,
+                          *SDIST_FILES, 'src', 'build_backend'], capture_output=True, check=True).stdout
+    return {p for p in out.decode('utf-8').split('\0') if p}
+
+
 def _tracked():
-    """Paths under ROOT that git tracks or would track (not ignored), or None outside a git checkout."""
+    """Paths under ROOT that git tracks (in the index), or None outside a git checkout.
+
+    Untracked files are never shipped, whether git ignores them or not: a .env or a scratch file left in a
+    pack folder of a clone stays out of the wheel and the sdist. The untracked files that are not ignored
+    are named on stderr, so a new file someone forgot to `git add` is not dropped without a word."""
     if not (ROOT / '.git').exists():
         return None
     try:
-        out = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z', '--cached', '--others',
-                              '--exclude-standard', '--', *PACK_TREES, *PACK_FILES,
-                              *SDIST_FILES, 'src', 'build_backend'],
-                             capture_output=True, check=True).stdout
+        tracked = _git_list('--cached')
+        untracked = sorted(_git_list('--others', '--exclude-standard') - tracked)
     except (OSError, subprocess.CalledProcessError):
         return None
-    return {p for p in out.decode('utf-8').split('\0') if p}
+    if untracked:
+        sys.stderr.write('clickthrough build: leaving out %d untracked file(s) (git add them to ship them): %s\n'
+                         % (len(untracked), ', '.join(untracked)))
+    return tracked
 
 
 def _walk(relative, tracked):
@@ -76,6 +90,9 @@ def _walk(relative, tracked):
         found = []
         for directory, dirs, files in os.walk(top):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_NAMES)
+            for name in dirs:
+                if Path(directory, name).is_symlink():
+                    raise ValueError('refusing to package a symlink: %s' % Path(directory, name).relative_to(ROOT))
             for name in files:
                 path = Path(directory, name)
                 if name in SKIP_NAMES or name.endswith(SKIP_SUFFIXES):

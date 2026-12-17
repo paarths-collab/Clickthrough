@@ -32,9 +32,17 @@ Add the `browser` extra for the browser quick check (`ct.py check`):
 
 `uv build` and `python3 -m build` also work: the build backend
 (`build_backend/clickthrough_build.py`) uses only the standard library, so the
-build downloads nothing. It writes the wheel and the source distribution. In a
-git checkout it leaves out files git ignores, and it always leaves out
-`__pycache__/` and `.pyc` files.
+build downloads nothing. It writes the wheel and the source distribution.
+
+In a git checkout the build ships only files git tracks (committed or added
+with `git add`). An untracked file is left out whether git ignores it or not,
+so a `.env` or a scratch file left in `scripts/` or `templates/` never ends up
+in the wheel or the source distribution; the build names the untracked files
+it left out on stderr. It always leaves out `__pycache__/` and `.pyc` files,
+and a symlink (to a file or a folder) inside the shipped folders stops the
+build. The files are read from the working tree, so an uncommitted edit to a
+tracked file is shipped as it is: build a release from a clean checkout
+(`git status` shows nothing).
 
 ## Commands
 
@@ -49,6 +57,8 @@ git checkout it leaves out files git ignores, and it always leaves out
 | `clickthrough <tool> ...` | the matching tool script, `ct-<tool>.py`: `clickthrough history`, `clickthrough risk`, `clickthrough watch` and every other tool |
 | `clickthrough version` | the package version |
 
+`clickthrough init` accepts only `--with-hook` and `--with-mcp` as options;
+any other option is refused with its usage before anything is written.
 `clickthrough help` lists every tool. Each command takes the options of the
 script it runs, and runs it with the Python that runs `clickthrough`.
 
@@ -71,6 +81,10 @@ names another. For a client that starts it through uvx:
 `install.sh … --with-mcp` and `clickthrough init … --with-mcp` still register
 the copy in `.clickthrough/bin/`, which needs no package.
 
+The server reports the plugin release (`serverInfo.version`, the version in
+`.claude-plugin/plugin.json` and the first CHANGELOG release, 2.0.0), not the
+package's development version; it moves to 2.1 when 2.1 is released.
+
 ## What is tested
 
 `tests/test_package.py` builds the wheel and the source distribution offline,
@@ -78,8 +92,11 @@ installs each into a new virtual environment and checks that `clickthrough
 version`, `clickthrough doctor` and `clickthrough init` work, that `init`
 installs the same files (content and mode) as `install.sh`, that it refuses a
 symlinked target, that `clickthrough mcp` answers an MCP `initialize` over
-stdio, and that the wheel holds exactly the pack files: no tests, no ignored
-files and no path of the machine that built it. pipx installs a wheel the same
-way (a virtual environment and its console command), so the test does not run
-pipx itself. The uvx check needs to download PyYAML, so it runs only with
-`CT_TEST_NETWORK=1` and is reported as skipped otherwise.
+stdio, and that the wheel holds exactly the git-tracked pack files: no tests,
+no untracked files and no path of the machine that built it. On a throwaway
+repository it plants an untracked `.env` and stray files and checks the build
+leaves them out, and that a symlinked folder stops the build. `uv build` and
+`python3 -m build` are checked when `uv` and `pyproject-build` are installed.
+The pipx and uvx checks need to download PyYAML, so they run only with
+`CT_TEST_NETWORK=1` (and pipx or uv installed) and are reported as skipped
+otherwise.

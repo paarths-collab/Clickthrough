@@ -27,6 +27,7 @@ MODES = ('claude', 'codex', 'cursor', 'both', 'plugin')
 # ct.py commands reachable directly; anything else of ct.py goes through `clickthrough ct`.
 CT_PY_COMMANDS = ('doctor', 'run', 'status', 'resume', 'recheck', 'record', 'export')
 SHELL_TOOLS = {'collect-run': 'collect-run.sh'}
+INIT_FLAGS = ('--with-hook', '--with-mcp')
 INIT_USAGE = ('usage: clickthrough init [%s [PROJECT]] [--with-hook] [--with-mcp]\n'
               'Installs Clickthrough into PROJECT (default: both, in the current folder), as install.sh does; '
               'docs/package.md' % '|'.join(MODES))
@@ -79,7 +80,8 @@ def init_arguments(args):
     """ct-install.py arguments for `clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp]`."""
     flags = [a for a in args if a.startswith('-')]
     positional = [a for a in args if not a.startswith('-')]
-    if len(positional) > 2 or (positional and positional[0] not in MODES):
+    if (len(positional) > 2 or (positional and positional[0] not in MODES)
+            or any(f not in INIT_FLAGS for f in flags)):
         raise ValueError(INIT_USAGE)
     mode = positional[0] if positional else 'both'
     project = positional[1] if len(positional) > 1 else '.'
