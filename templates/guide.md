@@ -257,8 +257,15 @@ to work out which steps a cheaper model can follow.
 in three places: intended behaviour in case cards (`expectation` with a
 `source`) approved with `ct-approve.py`; "this path needs more review" in
 `.clickthrough/risk.yaml` rules with a `why` (`docs/risk.md`); architectural
-decisions in the team's ADRs or `CLAUDE.md`, which the pack reads as context
-but cannot check.
+decisions in the team's ADRs or `CLAUDE.md` / `AGENTS.md`. `ct-intent.py --context`
+lists the ADRs it finds in common layouts (`docs/adr/`, `doc/adr/`, `adr/`,
+`docs/decisions/`, ...) and those files, and marks the ones the registry does
+not cite; `ct-discover` and `ct-run` read them as intent and decision context
+and cite the ones they rely on in `product.intent_sources` or a case `source`.
+The pack lists and cites them but cannot check them against the product. A
+judgment a later run must keep (a changed priority, an expectation chosen
+because the intent was silent) goes in the case card (`source`, `notes:`) or an
+ADR, not only in `decisions.md`.
 
 ## Statuses
 
@@ -377,8 +384,20 @@ flaky flow; a changed product or test does, or a person's excuse under
 `reason`, and every failing receipt in `receipts`; `docs/runner.md`). Never
 write that excuse yourself. Report the gate's reason as it prints it.
 
+A critical/high bug found by running (`how_known: ran`) counts as fixed only
+when its flow's test failed on record before `fixed_in.run`: run the new test
+on the unfixed product first. Changing `how_known` to `traced` or `read`
+does not avoid this: a bug with `found_in.run`, `proof` files, a ledger
+snapshot that recorded it as `ran`, or `ran` in the last commit's `bugs.yaml`
+still counts as found by running. Lowering its severity in the same edit does
+not either: a severity a snapshot recorded as critical/high is the one judged. Without that failure only a person's acceptance
+under `fix_without_failing_run:` in `.clickthrough/approvals.yaml`
+(`accepted_by`, `reason`, and the bug's `fixed_in.run` in `run`) closes it,
+and READY names it. Never write that acceptance yourself.
+
 Critical/high open or wont-fix confirmed bugs block READY regardless of priority;
-unconfirmed serious findings mean CANNOT TELL, likely NOT READY. Every catalogued
+unconfirmed serious findings mean CANNOT TELL, likely NOT READY (a failing P0
+flow is NOT READY whatever else is open). Every catalogued
 flow must run. Blocked and traced flows never count as executed. P0 case cards
 are structured YAML, and coverage.yaml records every applicable quality dimension.
 Missing/stale evidence, unreconciled inventory or unresolved coverage prevents READY.

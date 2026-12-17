@@ -144,6 +144,84 @@ class SymlinkedRulesTest(unittest.TestCase):
             self.assertEqual((root / 'docs/agent-rules.md').read_text(), 'keep user instructions')
 
 
+class SymlinkedDestinationTest(unittest.TestCase):
+    """Sweep N03: a symlink at or above any path the installer writes is refused, and nothing outside changes."""
+
+    # (path in the project, 'file' or 'dir' link). Each points at a file or folder outside the project.
+    CASES = [
+        ('.clickthrough/bin/ct.py', 'file'),
+        ('.clickthrough/bin/vendor', 'dir'),
+        ('.clickthrough/templates/report.md', 'file'),
+        ('.clickthrough/browser-requirements.txt', 'file'),
+        ('.clickthrough/sandbox', 'dir'),
+        ('.clickthrough/sandbox/Dockerfile', 'file'),
+        ('.clickthrough/runs', 'dir'),
+        ('.claude/skills/ct-run/SKILL.md', 'file'),
+        ('.claude/skills', 'dir'),
+        ('.claude', 'dir'),
+        ('clickthrough-tests', 'dir'),
+        ('clickthrough-tests/.gitattributes', 'dangling'),
+        ('.clickthrough-backups', 'dir'),
+        ('.userflow/bin/ct.py', 'file'),
+    ]
+
+    def project_with_link(self, base, name, kind):
+        root, outside = base / 'project', base / 'outside'
+        (outside / 'folder').mkdir(parents=True)
+        (outside / 'victim').write_text('outside\n')
+        link = root / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if name.startswith('.clickthrough/') and name.count('/') > 1:
+            (root / '.clickthrough/guide.md').write_text('old guide\n')
+        target = {'file': outside / 'victim', 'dir': outside / 'folder', 'dangling': outside / 'created'}[kind]
+        link.symlink_to(os.path.relpath(target, link.parent))
+        return root, outside
+
+    def test_install_refuses_and_changes_nothing_inside_or_outside(self):
+        for name, kind in self.CASES:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root, outside = self.project_with_link(base, name, kind)
+                before, outside_before = snapshot(root), snapshot(outside)
+                out = install(root, 'claude')
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertIn('symlink', out.stderr)
+                self.assertIn('No files changed', out.stderr)
+                self.assertEqual(snapshot(outside), outside_before)
+                self.assertEqual(snapshot(root), before)
+
+    def test_writes_do_not_follow_a_link_that_appears_after_the_checks(self):
+        # install.sh run directly as the transaction step skips ct-install.py's checks: the copy itself must
+        # replace or refuse, never write through the link.
+        for name in ('.clickthrough/bin/ct.py', '.clickthrough/browser-requirements.txt',
+                     '.claude/skills/ct-run/SKILL.md', '.clickthrough/sandbox'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root, outside = self.project_with_link(base, name, 'dir' if name.endswith('sandbox') else 'file')
+                outside_before = snapshot(outside)
+                out = run(root, 'bash', str(ROOT / 'install.sh'), 'claude', str(root), '--transaction')
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertIn('symlink', out.stderr)
+                self.assertEqual(snapshot(outside), outside_before)
+
+    def test_regular_files_are_replaced_and_keep_their_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            requirements = root / '.clickthrough/browser-requirements.txt'
+            requirements.write_text('stale\n')
+            requirements.chmod(0o640)
+            extra = root / '.claude/skills/ct-run/mine.md'
+            extra.write_text('kept\n')
+            out = install(root, 'claude')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(requirements.read_bytes(), (ROOT / 'templates/browser-requirements.txt').read_bytes())
+            self.assertEqual(requirements.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(extra.read_text(), 'kept\n')
+            self.assertTrue(os.access(root / '.clickthrough/bin/ct-check.py', os.X_OK))
+            self.assertEqual([p.name for p in root.rglob('*.ct-*') if p.name != '.ct-install.lock'], [])
+
+
 class NewRunDefaultTest(unittest.TestCase):
     def test_default_project_is_nearest_ancestor_with_clickthrough(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -413,20 +491,21 @@ class RecoveryMessageTest(unittest.TestCase):
             base = Path(tmp)
             root = base / 'project'
             root.mkdir()
-            # The step fails after leaving a folder the rollback cannot delete.
-            pack = scripted_pack(base, 'mkdir -p "$2/.clickthrough/bin/locked"\ntouch "$2/.clickthrough/bin/locked/f"\n'
-                                       'chmod 500 "$2/.clickthrough/bin/locked"\nexit 1\n')
-            try:
-                out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root))
-            finally:
-                locked = root / '.clickthrough/bin/locked'
-                if locked.exists():
-                    locked.chmod(0o700)
+            (root / '.clickthrough').mkdir()
+            (root / '.clickthrough/flows.yaml').write_text('version: 2\n')
+            # The step fails after putting a file where the folder of a backed-up path was, so the rollback cannot
+            # put flows.yaml back. (A folder without write permission would not stop a run as root, which deletes
+            # it anyway; a file in place of a parent folder stops everyone.)
+            pack = scripted_pack(base, 'rm -rf "$2/.clickthrough"\necho in-the-way > "$2/.clickthrough"\nexit 1\n')
+            out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root))
             self.assertNotEqual(out.returncode, 0)
             backups = list((root / '.clickthrough-backups').iterdir())
             self.assertEqual(len(backups), 1)
             self.assertIn(str(backups[0]), out.stderr)
+            self.assertIn('stopped part-way', out.stderr)
             self.assertIn('by hand', out.stderr)
+            # What the message sends the reader to is there.
+            self.assertEqual((backups[0] / '.clickthrough/flows.yaml').read_text(), 'version: 2\n')
 
     def test_sigterm_during_install_rolls_back_and_names_the_backup(self):
         with tempfile.TemporaryDirectory() as tmp:

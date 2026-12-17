@@ -90,6 +90,81 @@ def atomic_json(path, data):
             os.unlink(tmp)
 
 
+class UnsafeWrite(ValueError):
+    """A project file was not written because its path goes through a symbolic link or leaves the project."""
+
+
+def project_write_text(root, relative, text):
+    """Replace the project file `relative` (e.g. '.clickthrough/x.yaml') with `text`, refusing to write through
+    a symbolic link. Every folder below `root` on the way, and the file itself, must be a real folder or regular
+    file (missing folders are created). The text goes to a new randomly named file opened with O_CREAT|O_EXCL|
+    O_NOFOLLOW in the same folder, then os.replace puts it in place, so a planted link at a fixed temp name or
+    at the target is never followed. Raises UnsafeWrite when the path is refused."""
+    root = Path(root).resolve()
+    parts = PurePosixPath(Path(relative).as_posix()).parts
+    if not parts or Path(relative).is_absolute() or any(p in ('', '.', '..') for p in parts):
+        raise UnsafeWrite(f'{relative}: expected a plain project-relative path')
+    nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    directory = getattr(os, 'O_DIRECTORY', 0)
+    if nofollow and directory and {os.open, os.mkdir, os.stat, os.unlink, os.rename} <= os.supports_dir_fd:
+        _write_at(root, parts, relative, text, nofollow, directory)
+        return
+    folder = root   # no *at() calls (Windows): check each step, then write through a fresh exclusive temp file
+    for i, name in enumerate(parts[:-1]):
+        folder = folder / name
+        if folder.is_symlink() or (os.path.lexists(folder) and not folder.is_dir()):
+            raise UnsafeWrite(f'{"/".join(parts[:i + 1])} is a symbolic link or not a folder; refusing to write {relative}')
+        folder.mkdir(exist_ok=True)
+    path = folder / parts[-1]
+    if path.is_symlink() or (os.path.lexists(path) and not path.is_file()):
+        raise UnsafeWrite(f'{relative} is a symbolic link or not a regular file; refusing to write through it')
+    if not path.parent.resolve().is_relative_to(root):
+        raise UnsafeWrite(f'{relative} does not resolve inside the project; refusing to write it')
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.ct-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def _write_at(root, parts, relative, text, nofollow, directory):
+    import secrets
+    import stat
+    fds = [os.open(root, os.O_RDONLY | directory)]
+    try:
+        for i, name in enumerate(parts[:-1]):
+            try:
+                os.mkdir(name, 0o777, dir_fd=fds[-1])
+            except FileExistsError:
+                pass
+            try:
+                fds.append(os.open(name, os.O_RDONLY | directory | nofollow, dir_fd=fds[-1]))
+            except OSError:   # ELOOP (a link) or ENOTDIR (a file)
+                raise UnsafeWrite(f'{"/".join(parts[:i + 1])} is a symbolic link or not a folder; refusing to write {relative}')
+        here, name = fds[-1], parts[-1]
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=here, follow_symlinks=False).st_mode):
+                raise UnsafeWrite(f'{relative} is a symbolic link or not a regular file; refusing to write through it')
+        except FileNotFoundError:
+            pass
+        tmp = f'.ct-{name}.{secrets.token_hex(8)}.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o666, dir_fd=here)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+            os.replace(tmp, name, src_dir_fd=here, dst_dir_fd=here)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=here)
+            raise
+    finally:
+        for fd_ in fds:
+            os.close(fd_)
+
+
 def local_file(root, relative, nonempty=True):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError('expected a project-relative file path')
@@ -445,6 +520,11 @@ REWRITE_SHELL_TEST = ('take those words out of the test file (a wrapper ct-adopt
                       'docs/existing-tests.md), or, for a test written in Python, run it with python3')
 
 
+# What a reason says to do about a wrapper that differs from the text ct-adopt.py writes only in its line endings.
+LINE_ENDINGS_FIX = ('save it with LF line endings and a line break at its end, and keep it so in every checkout with '
+                    'a .gitattributes rule such as `*.sh text eol=lf` in clickthrough-tests/ (the installer writes one)')
+
+
 def binding_change(reason):
     """What a person changes to bind a run that command_binding left unbound for `reason`, as the runner's warning,
     the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
@@ -459,7 +539,7 @@ def binding_change(reason):
     text = str(reason or '')
     if NEWER_PYTHON in text:
         return 'the Python running Clickthrough'
-    if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
+    if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text or LINE_ENDINGS_FIX in text:
         return 'the test file'
     if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text \
             or WRAPPED_UNHASHED in text:
@@ -1533,6 +1613,10 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, {WRAPPER_BINDS_AS} '
                                   f'(`{shlex.join(argv)}`) would, on a test the receipt hashes: {inner}')
             started = _shell_starts_python(root / test_file, test_file)
+            if started and _wrapper_but_for_line_endings(root / test_file):
+                return (f'{test_file} is a wrapper ct-adopt.py writes (or one written by hand in its shape) except for '
+                        f'its line endings, CRLF or no line break at its end, so it is a shell test that names Python, '
+                        f'which the gate cannot check; {LINE_ENDINGS_FIX}')
             if started:
                 # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
                 # it options or variables of its own: `-X pycache_prefix=DIR` or PYTHONPYCACHEPREFIX read
@@ -1729,9 +1813,31 @@ def adopted_wrapper(path):
     wrap writes (its wrapped_test, then plain_command), or None: for any other file, or when ct-adopt.py cannot be
     loaded."""
     try:
-        text = Path(path).read_bytes().decode('utf-8')
+        return _adopted_wrapper_text(Path(path).read_bytes().decode('utf-8'))
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _wrapper_but_for_line_endings(path):
+    """Whether a shell test that is not a wrapper ct-adopt.py writes (nor one written by hand in its shape) would be
+    one with LF line endings and a line break at its end: a wrapper Git checked out with CRLF (core.autocrlf), or one
+    copied without its last line break."""
+    try:
+        data = Path(path).read_bytes()
+        text = data.replace(b'\r\n', b'\n').decode('utf-8')
+    except (OSError, UnicodeDecodeError):
+        return False
+    for candidate in {text, text if text.endswith('\n') else text + '\n'}:
+        if candidate.encode('utf-8') == data:
+            continue
+        if _adopted_wrapper_text(candidate) is not None \
+                or _hand_written_runner_line(candidate.encode('utf-8')) is not None:
+            return True
+    return False
+
+
+def _adopted_wrapper_text(text):
+    """adopted_wrapper for the text of a file."""
     try:
         found = _adopt().wrapped_test(text)
         return _adopt().plain_command(found[0]) if found else None
@@ -2302,6 +2408,129 @@ def unblock_interrupts():
     """For preexec_fn: a child started inside interrupts_held() must not inherit the held mask."""
     import signal
     signal.pthread_sigmask(signal.SIG_UNBLOCK, set(held_signals()))
+
+
+def stop_process_group(pgid, rounds=250):
+    """SIGKILL the process group until it is empty. True when something in it was still running.
+
+    One killpg is not enough on macOS: a child forked while the signal is delivered can be left running in the
+    group. Call it after the group's leader has been reaped, so an empty group answers ESRCH at once. EPERM
+    (macOS, a group holding only exited processes not yet reaped) also ends it. A process that left the group with
+    setsid or setpgid is not reached."""
+    import signal
+    import time
+    found = False
+    for _ in range(rounds):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            return found
+        found = True
+        time.sleep(0.02)
+    return found
+
+
+# How long a stopped test (or a runner, or a batch) is given to stop what it started before it is killed. The
+# quick check needs up to 2 x 3 s to stop its app's process group, so the test gets more than that.
+TEST_STOP_SECONDS = 10
+# How long a process the run started and something left behind gets after SIGTERM before SIGKILL.
+OWNED_STOP_SECONDS = 3
+# A runner (ct.py run) stopping its test and then what that test left behind: the most ct-parallel waits for one.
+RUNNER_STOP_SECONDS = TEST_STOP_SECONDS + OWNED_STOP_SECONDS + 10
+# Lists the owner token of every Clickthrough tool between a process and the terminal, separated by commas. Each
+# process inherits it, so a process that left its parent's process group (a server the quick check starts in a
+# session of its own, a daemon) is still known to belong to the run; a process that does not carry the token is
+# never stopped by the sweep.
+OWNER_ENV = 'CT_OWNER_TOKENS'
+
+
+def owner_env(env):
+    """(token, env with a new owner token added to OWNER_ENV) for the children a tool starts."""
+    import uuid
+    token = 'ct-' + uuid.uuid4().hex
+    inherited = [t for t in (env.get(OWNER_ENV) or '').split(',') if t]
+    return token, {**env, OWNER_ENV: ','.join([*inherited, token])}
+
+
+def _environ_lists(token, entries):
+    prefix = OWNER_ENV.encode() + b'='
+    return any(entry.startswith(prefix) and token.encode() in entry[len(prefix):].split(b',') for entry in entries)
+
+
+def owned_processes(token):
+    """The pids of the running processes whose environment carries `token` in OWNER_ENV, this process excluded.
+    Linux reads /proc/PID/environ; elsewhere `ps -E` (macOS shows the environment after the command). A process
+    whose environment cannot be read is not listed: when in doubt nothing is stopped."""
+    found = []
+    me = os.getpid()
+    proc = Path('/proc')
+    if (proc / 'self/environ').exists():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit() or int(entry.name) == me:
+                continue
+            try:
+                entries = (entry / 'environ').read_bytes().split(b'\0')
+            except OSError:
+                continue
+            if _environ_lists(token, entries):
+                found.append(int(entry.name))
+        return found
+    try:
+        listing = subprocess.run(['ps', '-axwwE', '-o', 'pid=,command='], capture_output=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return found
+    for line in listing.splitlines():
+        pid, _, rest = line.strip().partition(b' ')
+        if pid.isdigit() and int(pid) != me and _environ_lists(token, rest.split(b' ')):
+            found.append(int(pid))
+    return found
+
+
+def stop_owned(token, seconds=OWNED_STOP_SECONDS):
+    """Stop every process that carries this owner token (see owned_processes): SIGTERM, then SIGKILL whatever is
+    still running after `seconds`. Returns the pids that were found running. Nothing else is signalled."""
+    import signal
+    import time
+    found = owned_processes(token)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        left = owned_processes(token)
+        if not left:
+            break
+        for pid in left:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + seconds
+        while owned_processes(token) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    return found
+
+
+def stop_group_gracefully(process, seconds=TEST_STOP_SECONDS):
+    """Stop a child that leads its own process group: SIGTERM to the group, so whatever it started can be stopped
+    by it, then SIGKILL to whatever is left after `seconds` (until the group is empty). Waits for the leader."""
+    import signal
+    import time
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            try:
+                os.killpg(process.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+        time.sleep(0.05)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    process.wait()
+    # Repeated: a child forked while the first signal landed can survive it.
+    stop_process_group(process.pid)
 
 
 class UnsafeEdit(ValueError):

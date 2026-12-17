@@ -4,6 +4,7 @@ import importlib.util
 import json
 import shutil
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1499,6 +1500,20 @@ def both(*hooks):
     return lambda root: [hook(root) for hook in hooks]
 
 
+def accept_unseen(bug="B001", **entry):
+    """A mutate hook: a person accepts in APPROVALS that `bug` is fixed with no failing run on record before
+    fixed_in.run (docs/history.md); by default Dana Lee, for run r1."""
+    entry = {"accepted_by": "Dana Lee", "accepted_on": "2026-01-03", "reason": "the failure was seen in a walk "
+             "before the flow had a test", "run": "r1", **entry}
+
+    def mutate(root):
+        path = root / CT.APPROVALS
+        approvals = yaml.safe_load(path.read_text()) if path.exists() else {}
+        approvals.setdefault("fix_without_failing_run", {})[bug] = entry
+        path.write_text(yaml.safe_dump(approvals))
+    return mutate
+
+
 class FlakyGateTest(unittest.TestCase):
     """A flow that failed and passed on the same product and test is flaky, however the registry reads now."""
     run_check, verdict = CheckTest.run_check, CheckTest.verdict
@@ -1740,10 +1755,13 @@ class ApprovedSourceTest(unittest.TestCase):
 
 
 def fixed_bug(**fields):
-    """A high bug found by running, fixed in r1 (the registry's receipt), with F1 as its regression test."""
-    return {"id": "B001", "title": "Discount code gives the wrong total", "severity": "high", "status": "fixed",
-            "how_known": "ran", "proof": ["README.md"], "flows": ["F1"], "fixed_in": {"commit": "x", "run": "r1"},
-            **fields}
+    """A high bug found by running, fixed in r1 (the registry's receipt), with F1 as its regression test. A bug
+    traced or read (how_known) has no proof file by default: proof is a recording of running it."""
+    bug = {"id": "B001", "title": "Discount code gives the wrong total", "severity": "high", "status": "fixed",
+           "how_known": "ran", "proof": ["README.md"], "flows": ["F1"], "fixed_in": {"commit": "x", "run": "r1"}}
+    if fields.get("how_known", "ran") != "ran":
+        del bug["proof"]
+    return {**bug, **fields}
 
 
 def failed_before_fix(root):
@@ -1881,7 +1899,7 @@ class FixedBugBackGateTest(unittest.TestCase):
             receipt.update(command=["python3", "suite.py"], test_file_in_command=False, suite_command=True)
             atomic_json(path, receipt)
         # F1 failed in r0 on an older product (no bug entry), then passed in r1 through a suite command.
-        for bugs, hooks in (([], (failed_before_fix, suite)), ([fixed_bug()], (suite,))):
+        for bugs, hooks in (([], (failed_before_fix, suite)), ([fixed_bug()], (suite, accept_unseen()))):
             with self.subTest(bugs=bool(bugs)):
                 code, out = self.run_check(proven_registry(), bugs=bugs, files=("README.md", TEST), mutate=both(*hooks),
                                            extra_args=("--require-ready", "--accept-suite-command"))
@@ -2185,10 +2203,11 @@ class RegressionBaselineTest(unittest.TestCase):
                 self.assert_blocked(*self.check(bug, failed_before_fix, later_run(content=self.WEAKENED)))
 
     def test_with_no_failing_run_on_record_every_earlier_pass_is_a_baseline(self):
-        for how_known in ("read", "ran"):
+        # A bug found by running needs a failing run before the fix, or a person's acceptance of the fix without one.
+        for how_known, hooks in (("read", ()), ("ran", (accept_unseen(),))):
             with self.subTest(how_known):
                 bug = fixed_bug(how_known=how_known)
-                self.assert_blocked(*self.check(bug, later_run(content=self.WEAKENED)))
+                self.assert_blocked(*self.check(bug, later_run(content=self.WEAKENED), *hooks))
         code, out = self.check(fixed_bug(how_known="read"), later_run())
         self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
 
@@ -2321,11 +2340,13 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
                               extra_args=extra)
 
     def test_a_failure_after_the_fix_does_not_remove_the_passes_before_it(self):
-        for how_known in ("read", "ran"):
+        # A bug found by running needs a failing run before the fix, or a person's acceptance of the fix without one.
+        for how_known, hooks in (("read", ()), ("ran", (accept_unseen(),))):
             with self.subTest(how_known):
                 code, out = self.check(fixed_bug(how_known=how_known),
                                        failed_on("r2", "2026-01-02T00:00:00Z", "2" * 64),
-                                       later_run(content=self.WEAKENED, run_id="r3", recorded_at="2026-01-03T00:00:00Z"))
+                                       later_run(content=self.WEAKENED, run_id="r3", recorded_at="2026-01-03T00:00:00Z"),
+                                       *hooks)
                 self.assertEqual((code, self.verdict(out)), (2, REGRESSION_BLOCK), out)
 
     def test_an_appended_failure_line_does_not_move_the_baseline(self):
@@ -2336,7 +2357,8 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
                 "product_sha256": "9" * 64, "test_sha256": "8" * 64, "commit": None}) + "\n")
         for bug in (fixed_bug(how_known="read"), fixed_bug(), fixed_bug(how_known="read", fixed_in={"commit": "x", "run": "r2"})):
             with self.subTest(bug["how_known"], fixed_in=bug["fixed_in"]["run"]):
-                code, out = self.check(bug, later_run(content=self.WEAKENED), forged)
+                accepted = (accept_unseen(),) if bug["how_known"] == "ran" else ()
+                code, out = self.check(bug, later_run(content=self.WEAKENED), forged, *accepted)
                 self.assertEqual(code, 2, out)
                 self.assertTrue(self.verdict(out).startswith("CANNOT TELL (regression test changed"), out)
 
@@ -2351,6 +2373,15 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
             with self.subTest(name):
                 code, out = self.check(fixed_bug(), failed_before_fix, snapshot, later_run(content=self.WEAKENED),
                                        edit_bug(change))
+                if name == "flows emptied, read, low":
+                    # Sweep N09: a snapshot recorded it as high, so marked fixed it is judged as high, and a high
+                    # bug marked fixed with no flow is an error before the changed test is reached.
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("ERROR bug B001: a high bug marked fixed lists no flow", out)
+                    self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+                    self.assertIn(f"WARN  test {TEST} of flow F1 differs from the test that ran in run r1, and a "
+                                  "failure of F1 is on record", out)  # the changed-test rule is still on
+                    continue
                 self.assertEqual(code, 2, out)
                 self.assertRegex(self.verdict(out), r"^CANNOT TELL \((regression )?test changed .*F1 "
                                  + TEST.replace(".", r"\.") + r"; a person who reviewed the change approves it with "
@@ -2477,6 +2508,19 @@ class ComeBackRecoveryTest(unittest.TestCase):
         self.assertIn("WARN  bug B001: F1 passed again in run r3, but on the product that failed in run r2, which is a "
                       "flaky result, not a fix.", out)
 
+    def test_a_pass_on_an_older_product_asks_for_a_rerun_not_a_flaky_excuse(self):
+        # Fixed in r1; F1 failed in r2 on another build and passed in r3 on yet another, which is not current either.
+        def on_older_product(root):
+            for path in (root / ".clickthrough/runs/r3/run.json", root / ".clickthrough/runs/r3/evidence/F1/result.json"):
+                atomic_json(path, dict(json.loads(path.read_text()), product_sha256="3" * 64))
+        code, out = self.check(fixed_bug(), failed_before_fix, failed_on("r2", "2026-01-02T00:00:00Z", "2" * 64),
+                               later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z"), on_older_product)
+        self.assertEqual((code, self.verdict(out)), (2, "NOT READY (a bug marked fixed has come back: B001)"), out)
+        self.assertIn("WARN  bug B001: F1 passed again in run r3, but on an older product, not the current one, so it "
+                      "does not show the current product is fixed. Rerun F1 on the current product: a pass there after "
+                      "run r2 clears this; if it is not fixed, set its status to open", out)
+        self.assertNotIn("flaky result, not a fix", out)
+
     def test_a_persons_excuse_of_the_failure_applies(self):
         def excused(root):
             path = root / CT.APPROVALS
@@ -2494,6 +2538,173 @@ class ComeBackRecoveryTest(unittest.TestCase):
                 self.assertEqual(code, 0, out)
                 self.assertTrue(self.verdict(out).startswith("READY (1 flow(s) failed and passed on the same product "
                                                              "and test, excused: F1 by Dana Lee"), out)
+
+
+class FixProofHowKnownTest(unittest.TestCase):
+    """A serious bug found by running (how_known: ran) is closed only by a pass after its flow's test was seen
+    failing, or with a person's acceptance that READY reports (items 51). A bug traced or read had no failing
+    test, so a pass alone proves its fix."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    UNSEEN = ("ERROR bug B001: fixed_in.run 'r1' does not prove the fix (F1: no failing run on record before the "
+              "fix, but the bug was found by running (how_known: ran), so its test must be seen failing before the fix")
+
+    def check(self, bug, *hooks, extra=("--require-ready",)):
+        return self.run_check(proven_registry(), bugs=[bug], mutate=both(*hooks), files=("README.md", TEST),
+                              extra_args=extra)
+
+    def test_a_bug_found_by_running_with_no_failing_run_before_the_fix_is_not_closed(self):
+        code, out = self.check(fixed_bug())
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.UNSEEN, out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+        # A later pass changes nothing: nothing failed before fixed_in.run.
+        code, out = self.check(fixed_bug(), later_run())
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.UNSEEN, out)
+
+    def test_a_bug_found_by_running_with_an_executed_failure_before_the_fix_is_closed(self):
+        code, out = self.check(fixed_bug(), failed_before_fix)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertNotIn("ERROR", out)
+
+    def test_a_bug_traced_or_read_needs_no_failing_run(self):
+        for how_known in ("traced", "read"):
+            with self.subTest(how_known):
+                code, out = self.check(fixed_bug(how_known=how_known, where="app.py:1", confidence="high"))
+                self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_a_persons_acceptance_closes_it_and_ready_says_so(self):
+        code, out = self.check(fixed_bug(), accept_unseen())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.verdict(out), "READY (1 bug(s) found by running closed with no failing run on record "
+                         "before the fix, accepted: B001 by Dana Lee (the failure was seen in a walk before the flow "
+                         "had a test))")
+        self.assertIn("WARN  bug B001: fixed_in.run 'r1' proves the fix of F1 with no failing run on record before "
+                      "the fix, accepted by Dana Lee", out)
+        code, out = self.check(fixed_bug(), accept_unseen(), extra=("--json",))
+        data = json.loads(out)
+        self.assertEqual([(u["bug"], u["accepted_by"], u["run"]) for u in data["fixed_without_failing_run"]],
+                         [("B001", "Dana Lee", "r1")])
+
+    def test_an_acceptance_must_name_who_why_and_the_run(self):
+        for name, hook in (("no person", accept_unseen(accepted_by=" ")), ("no reason", accept_unseen(reason="")),
+                           ("no run", accept_unseen(run=None)), ("another run", accept_unseen(run="r0")),
+                           ("another bug", accept_unseen(bug="B002"))):
+            with self.subTest(name):
+                code, out = self.check(fixed_bug(), hook)
+                self.assertEqual(code, 1, out)
+                self.assertIn(self.UNSEEN, out)
+
+    def test_an_acceptance_that_is_not_a_mapping_is_an_error(self):
+        def broken(root):
+            path = root / CT.APPROVALS
+            approvals = yaml.safe_load(path.read_text())
+            approvals["fix_without_failing_run"] = ["B001"]
+            path.write_text(yaml.safe_dump(approvals))
+        code, out = self.check(fixed_bug(how_known="read"), broken)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("fix_without_failing_run", out)
+
+    # how_known is what bugs.yaml says at the time of the check, so a bug found by running relabelled traced or
+    # read when it is marked fixed must still need its test seen failing (items 51).
+    def relabelled(self, how_known, **fields):
+        return fixed_bug(how_known=how_known, **fields)
+
+    def assert_still_found_by_running(self, out, code, because):
+        """`because` is a regular expression for why the bug counts as found by running."""
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, re.escape("ERROR bug B001: fixed_in.run 'r1' does not prove the fix (F1: no failing "
+                                        "run on record before the fix, but the bug was found by running (")
+                         + because + re.escape("), so its test must be seen failing before the fix"))
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
+    def test_a_bug_relabelled_traced_whose_found_in_names_a_run_still_needs_a_failing_run(self):
+        code, out = self.check(self.relabelled("traced", found_in={"run": "r0"}))
+        self.assert_still_found_by_running(out, code, re.escape("how_known says traced, but found_in.run names "
+                                                                "run 'r0'"))
+        # The failing run that a bug found by running needs closes it.
+        code, out = self.check(self.relabelled("traced", found_in={"run": "r0"}), failed_before_fix)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_a_bug_relabelled_read_with_proof_files_still_needs_a_failing_run(self):
+        code, out = self.check(self.relabelled("read", proof=["README.md"]))
+        self.assert_still_found_by_running(out, code, re.escape("how_known says read, but it has proof files (a "
+                                                                "recording of running it)"))
+
+    def snapshot_then_relabel(self, how_known):
+        """A mutate hook: ct-history.py snapshot records B001 as how_known: ran, then bugs.yaml says how_known
+        (no proof, no found_in)."""
+        def mutate(root):
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertTrue(json.loads(out.stdout)["bug_severities_recorded"], out.stdout)
+            edit_bug(lambda data: [data["bugs"][0].update(how_known=how_known), data["bugs"][0].pop("proof")])(root)
+        return mutate
+
+    def test_a_bug_a_ledger_snapshot_recorded_as_found_by_running_still_needs_a_failing_run(self):
+        code, out = self.check(fixed_bug(), self.snapshot_then_relabel("traced"))
+        self.assert_still_found_by_running(out, code, r"how_known says traced, but the ledger snapshot of "
+                                                      r"\d{4}-\d{2}-\d{2} recorded how_known: ran")
+        code, out = self.check(fixed_bug(), self.snapshot_then_relabel("read"), extra=("--json",))
+        data = json.loads(out)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL"), data)
+        self.assertEqual(data["fixed_without_failing_run"], [], data)
+
+    def test_a_relabelled_bug_closed_under_a_persons_acceptance_is_named_in_ready(self):
+        for name, bug, hooks in (
+                ("found_in", self.relabelled("traced", found_in={"run": "r0"}), ()),
+                ("proof", self.relabelled("read", proof=["README.md"]), ()),
+                ("snapshot", fixed_bug(), (self.snapshot_then_relabel("traced"),))):
+            with self.subTest(name):
+                code, out = self.check(bug, *hooks, accept_unseen(), extra=("--json",))
+                data = json.loads(out)
+                self.assertEqual(code, 0, data)
+                self.assertEqual(data["verdict"], "READY (1 bug(s) found by running closed with no failing run on "
+                                 "record before the fix, accepted: B001 by Dana Lee (the failure was seen in a walk "
+                                 "before the flow had a test))")
+                self.assertEqual([u["bug"] for u in data["fixed_without_failing_run"]], ["B001"])
+
+    def test_a_bug_traced_on_record_from_the_start_needs_no_failing_run(self):
+        # A snapshot that recorded it as traced is no evidence of running.
+        def snapshot(root):
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        code, out = self.check(fixed_bug(how_known="traced"), snapshot)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_both_acceptances_of_a_bug_with_two_flows_are_reported_in_either_order(self):
+        # F1 has no failure before the fix (a person accepted that); F2 failed before it only as agent-reported.
+        reg = history_registry(P1_FLOW)
+        reg["flows"][0]["test_file"] = TEST
+
+        def agent_reported_failure_of_f2(root):
+            ct = root / ".clickthrough/runs"
+            atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0",
+                                                 product_sha256="0" * 64))
+            receipt = json.loads((ct / "r1/evidence/F2/result.json").read_text())
+            for key in ("command", "exit_code", "test_file", "test_sha256"):
+                receipt.pop(key, None)
+            receipt.update(run_id="r0", product_sha256="0" * 64, status="fail", evidence_source="agent_reported",
+                           recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "x", "saw": "an error"}],
+                           assertions=copy.deepcopy(FAILED_ASSERTIONS))
+            atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+        for flows in (["F1", "F2"], ["F2", "F1"]):
+            with self.subTest(flows=flows):
+                code, out = self.run_check(reg, bugs=[fixed_bug(flows=flows)],
+                                           mutate=both(agent_reported_failure_of_f2, accept_unseen()),
+                                           files=("README.md", TEST, "t/F2.test.js"),
+                                           extra_args=("--json", "--accept-agent-reported"))
+                data = json.loads(out)
+                self.assertEqual(code, 0, data)
+                warned = [w for w in data["warnings"] if w.startswith("bug B001:")]
+                self.assertTrue(any("proves the fix of F2 only against an agent-reported failure" in w
+                                    for w in warned), warned)
+                self.assertTrue(any("proves the fix of F1 with no failing run on record before the fix, accepted "
+                                    "by Dana Lee" in w for w in warned), warned)
+                self.assertEqual([u["bug"] for u in data["fixed_without_failing_run"]], ["B001"], data)
+                self.assertIn("accepted: B001 by Dana Lee", data["verdict"])
 
 
 class GateAndHistoryAgreeTest(unittest.TestCase):
@@ -2770,3 +2981,238 @@ class ProtectedVerdictWordingTest(unittest.TestCase):
                          "CANNOT TELL (files a regression test imports changed since its flow failed, not approved by a "
                          "person: B002 F2 clickthrough-tests/F2.py imports store.py; a person who reviewed the change "
                          "approves it with ct-approve.py test FLOW --by NAME)")
+
+
+def commit_all(root):
+    """Commit everything in root as a fresh Git repository (a fixture identity, no signing)."""
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Test Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
+           "GIT_COMMITTER_NAME": "Test Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com"}
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env)
+
+
+class GitRefusalLedgerTest(unittest.TestCase):
+    """Sweep N07: a committed ledger is compared with the last commit; when git refuses to answer in a repository,
+    the gate cannot tell, instead of reading the refusal as "no ledger in the last commit"."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    LINES = LedgerHistoryTest.LINES
+
+    def emptied_after_commit(self, refuse):
+        def mutate(root):
+            (root / ".clickthrough/history.jsonl").write_text("\n".join(self.LINES) + "\n")
+            commit_all(root)
+            (root / ".clickthrough/history.jsonl").write_text("")
+            refuse(root)
+        return mutate
+
+    def test_a_git_refusal_is_not_read_as_no_committed_ledger(self):
+        def damaged_head(root):
+            (root / ".git/HEAD").write_text("not a ref\n")
+        code, out = self.run_check(BASE, mutate=self.emptied_after_commit(damaged_head), extra_args=("--require-ready",))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("ERROR .clickthrough/history.jsonl cannot be compared with the last commit: git refused", out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
+    def test_a_damaged_repository_answering_silently_is_not_read_as_no_commit_yet(self):
+        """git answers `rev-parse --verify --quiet HEAD` with a silent exit 1 both before the first commit and when
+        the branch ref holds garbage or zeros or the object store is gone; an orphan branch has no commit either."""
+        def branch_ref(root):
+            name = subprocess.run(["git", "symbolic-ref", "HEAD"], cwd=root, capture_output=True, text=True,
+                                  check=True).stdout.strip()
+            return root / ".git" / name
+
+        def garbage_ref(root):
+            branch_ref(root).write_text("zzz\n")
+
+        def zero_ref(root):
+            branch_ref(root).write_text("0" * 40 + "\n")
+
+        def no_objects(root):
+            for folder in (root / ".git/objects").iterdir():
+                if len(folder.name) == 2:
+                    shutil.rmtree(folder)
+
+        def orphan(root):
+            subprocess.run(["git", "checkout", "-q", "--orphan", "other"], cwd=root, check=True)
+        for hook in (garbage_ref, zero_ref, no_objects, orphan):
+            with self.subTest(hook.__name__):
+                code, out = self.run_check(BASE, mutate=self.emptied_after_commit(hook),
+                                           extra_args=("--require-ready",))
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("ERROR .clickthrough/history.jsonl cannot be compared with the last commit", out)
+                self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("chown"),
+                         "needs root to give the checkout another owner")
+    def test_a_checkout_git_does_not_trust_is_not_read_as_no_committed_ledger(self):
+        def other_owner(root):
+            subprocess.run(["chown", "-R", "65534:65534", str(root)], check=True)
+        code, out = self.run_check(BASE, mutate=self.emptied_after_commit(other_owner), extra_args=("--require-ready",))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("cannot be compared with the last commit: git refused", out)
+        self.assertIn("safe.directory", out)
+
+    def test_no_commit_yet_or_no_committed_ledger_is_fine(self):
+        def no_commit(root):
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+            (root / ".clickthrough/history.jsonl").write_text(self.LINES[0] + "\n")
+
+        def ledger_added_after_commit(root):
+            commit_all(root)
+            (root / ".clickthrough/history.jsonl").write_text(self.LINES[0] + "\n")
+        for hook in (no_commit, ledger_added_after_commit):
+            with self.subTest(hook.__name__):
+                code, out = self.run_check(BASE, mutate=hook)
+                self.assertNotIn("ERROR .clickthrough/history.jsonl", out)
+
+
+class ObservedFailureFirstTest(unittest.TestCase):
+    """Sweep N08: a failing P0 flow a run observed is NOT READY, also when an open critical/high bug only read in
+    code is listed; that bug is named next to the verdict."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    RAN = {"id": "B7", "title": "blank home", "severity": "medium", "status": "open", "how_known": "ran",
+           "proof": ["README.md"], "flows": ["F1"]}
+    READ = {"id": "B8", "title": "admin export unauthenticated", "severity": "high", "status": "open",
+            "how_known": "read", "where": "app.py:10", "confidence": "low", "flows": []}
+
+    def test_a_bug_only_read_does_not_mask_a_failing_p0_flow(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0].update(status="fail", failure_class="SOFTWARE_BUG", finding="home is blank", bug="B7")
+        code, out = self.run_check(reg, bugs=[self.RAN, self.READ], extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (2, "NOT READY"), out)
+        self.assertIn("Not ready because: failing P0 flow F1", out)
+        self.assertIn("Also open, not confirmed by a run: open high bug B8 (how_known: read)", out)
+        code, out = self.run_check(reg, bugs=[self.RAN, self.READ], extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual((data["verdict"], data["not_ready_reasons"]), ("NOT READY", ["failing P0 flow F1"]), data)
+        self.assertEqual(data["unconfirmed_serious_bugs"], ["open high bug B8 (how_known: read)"])
+
+    def test_with_no_observed_failure_a_bug_only_read_still_keeps_the_verdict_from_ready(self):
+        code, out = self.run_check(BASE, bugs=[self.READ], extra_args=("--require-ready",))
+        self.assertEqual(self.verdict(out), "CANNOT TELL, likely NOT READY (unresolved critical/high findings)")
+
+
+class SeverityLoweredWithStatusTest(unittest.TestCase):
+    """Sweep N09: lowering a snapshotted critical/high bug's severity in the same edit that marks it fixed or
+    duplicate neither skips its fix proof nor leaves READY silent: it is judged at the recorded severity."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    BUG = {"id": "B7", "title": "admin export leaks other tenants", "severity": "critical", "status": "open",
+           "how_known": "read", "where": "app.py:10", "confidence": "high", "flows": []}
+    LOW = {"id": "B8", "title": "typo in footer", "severity": "low", "status": "open", "how_known": "read",
+           "where": "footer.html:1", "confidence": "high", "flows": []}
+
+    def snapshot_then(self, change):
+        def mutate(root):
+            snapshot(root)
+            edit_bug(lambda data: data["bugs"][0].update(change))(root)
+        return mutate
+
+    def test_lowered_and_marked_fixed_still_needs_its_fix_proof(self):
+        change = {"severity": "low", "status": "fixed", "fixed_in": {"commit": "abc1234", "run": "nope"}}
+        code, out = self.run_check(BASE, bugs=[self.BUG], mutate=self.snapshot_then(change),
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL"), data)
+        self.assertIn("bug B7: a critical bug marked fixed lists no flow", " ".join(data["errors"]))
+        self.assertIn("bug B7: fixed_in.run 'nope' is not a run on record", " ".join(data["errors"]))
+        self.assertEqual([(d["bug"], d["from"], d["to"], d["status"]) for d in data["severity_lowered"]],
+                         [("B7", "critical", "low", "fixed")])
+        self.assertTrue(any("marked fixed, it is judged as critical" in w for w in data["warnings"]), data["warnings"])
+        # With no snapshot that recorded it as critical, there is nothing on record: the bug is judged as it reads.
+        code, out = self.run_check(BASE, bugs=[dict(self.BUG, **change)], extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual(data["severity_lowered"], [])
+        self.assertNotIn("bug B7: a critical bug", " ".join(data["errors"]))
+
+    def test_lowered_and_marked_duplicate_of_a_less_severe_bug_is_an_error(self):
+        change = {"severity": "low", "status": "duplicate", "duplicate_of": "B8"}
+        code, out = self.run_check(BASE, bugs=[self.BUG, self.LOW], mutate=self.snapshot_then(change),
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertNotEqual(code, 0, data)
+        self.assertIn("bug B7: a critical bug cannot be a duplicate of low bug B8; raise the severity of B8 instead "
+                      "(a ledger snapshot recorded B7 as critical; it is low in bugs.yaml)", data["errors"])
+        self.assertEqual([d["bug"] for d in data["severity_lowered"]], ["B7"])
+
+
+def walked_failure_of_f1(root):
+    """r0, on an older product, holds only an agent-reported failure of F1; r1 holds the executed pass."""
+    ct = root / ".clickthrough/runs"
+    atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0",
+                                         product_sha256="0" * 64))
+    receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+    for key in ("command", "exit_code", "test_file", "test_sha256"):
+        receipt.pop(key, None)
+    receipt.update(run_id="r0", product_sha256="0" * 64, status="fail", evidence_source="agent_reported",
+                   recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "x", "saw": "an error"}],
+                   assertions=copy.deepcopy(FAILED_ASSERTIONS))
+    atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+
+
+class FoundByRunningRecordsTest(unittest.TestCase):
+    """N8 follow-up: a bug found by running stays found by running when found_in has another shape, when its
+    ledger lines were dropped or rewritten, and a fix proven only against a walked failure is named in READY."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    check = FixProofHowKnownTest.check
+    assert_still_found_by_running = FixProofHowKnownTest.assert_still_found_by_running
+
+    def test_found_in_in_another_shape_is_read_as_naming_a_run(self):
+        for found_in, because in (({"run": 20251231}, "found_in.run names run '20251231'"),
+                                  ([{"run": "r0"}], "found_in is not a mapping"),
+                                  ("r0", "found_in is not a mapping")):
+            with self.subTest(found_in=found_in):
+                code, out = self.check(fixed_bug(how_known="traced", found_in=found_in))
+                self.assert_still_found_by_running(out, code, re.escape("how_known says traced, but " + because) + ".*")
+        # An empty found_in names no run.
+        code, out = self.check(fixed_bug(how_known="traced", found_in={"run": None}))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def snapshot_relabel(self, tamper, commit=None):
+        def mutate(root):
+            if commit == "before":
+                commit_all(root)
+            snapshot(root)
+            if commit == "after":
+                commit_all(root)
+            ledger = root / ".clickthrough/history.jsonl"
+            tamper(ledger)
+            edit_bug(lambda data: [data["bugs"][0].update(how_known="traced"), data["bugs"][0].pop("proof")])(root)
+        return mutate
+
+    @staticmethod
+    def drop_bug_lines(ledger):
+        ledger.write_text("".join(line + "\n" for line in ledger.read_text().splitlines() if '"bugs"' not in line))
+
+    @staticmethod
+    def rewrite_how_known(ledger):
+        ledger.write_text(ledger.read_text().replace('"how_known": "ran"', '"how_known": "traced"'))
+
+    def test_a_tampered_committed_ledger_is_caught(self):
+        for tamper in (self.drop_bug_lines, self.rewrite_how_known):
+            with self.subTest(tamper.__name__):
+                code, out = self.check(fixed_bug(), self.snapshot_relabel(tamper, commit="after"))
+                self.assertEqual(code, 1, out)
+                self.assertIn("ERROR .clickthrough/history.jsonl lost entries", out)
+
+    def test_the_committed_bugs_yaml_is_a_record_too(self):
+        # The ledger was never committed, so dropping its line leaves no trace there; the last commit's bugs.yaml
+        # still says how_known: ran.
+        for tamper in (self.drop_bug_lines, self.rewrite_how_known):
+            with self.subTest(tamper.__name__):
+                code, out = self.check(fixed_bug(), self.snapshot_relabel(tamper, commit="before"))
+                self.assert_still_found_by_running(out, code, re.escape(
+                    "how_known says traced, but the last commit's bugs.yaml records how_known: ran"))
+
+    def test_a_fix_proven_only_against_a_walked_failure_is_named_in_ready(self):
+        code, out = self.check(fixed_bug(), walked_failure_of_f1, extra=("--json", "--accept-agent-reported"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertIn("1 bug(s) found by running closed with only an agent-reported failure before the fix, no "
+                      "executed test seen failing, accepted with --accept-agent-reported: B001", data["verdict"])
+        self.assertEqual([(w["bug"], w["run"]) for w in data["fixed_against_agent_reported_failure"]], [("B001", "r1")])
+        # A bug traced or read needs no failing run at all, so its walked failure adds nothing to say.
+        code, out = self.check(fixed_bug(how_known="traced"), walked_failure_of_f1,
+                               extra=("--json", "--accept-agent-reported"))
+        data = json.loads(out)
+        self.assertEqual(data["fixed_against_agent_reported_failure"], [], data)

@@ -3,6 +3,7 @@
 
 Usage:
     python3 ct-intent.py [--file .clickthrough/flows.yaml] [--record]
+    python3 ct-intent.py --context
 
 Reads `.clickthrough/flows.yaml` (never writes it) and the case cards its
 surfaces and goals name, and reports as JSON on stdout, with a short summary
@@ -18,10 +19,19 @@ on stderr:
                things under the same surface and condition; an excluded
                surface that an intent source still names by id or name
     unchecked  case cards that could not be read, so were not compared
+    decision_context
+               architecture decision records (ADRs) and agent instruction
+               files (CLAUDE.md, AGENTS.md) found in common layouts, each with
+               whether `product.intent_sources` or a case `source` cites it.
+               Context for a person or agent to read; never counted as a
+               problem and never read for meaning
 
 Every check is mechanical: no model is called and requirement prose is not
 read for meaning. "No mechanical conflicts found" never means the
 requirements agree with the product.
+
+`--context` prints only the decision context (title and status of each ADR)
+and needs no registry, so discovery can read it before `flows.yaml` exists.
 
 Intent-source hashes live in `.clickthrough/intent-sources.json`. `--record`
 writes the current hashes there, after a person or agent has reconciled the
@@ -62,6 +72,15 @@ LIMITS = [
     "is a project file when its hash was recorded, when it exists, or when it looks "
     "like a path (a / or . and no spaces); a recorded one that disappears is missing.",
 ]
+
+
+# Where teams keep decision records: adr-tools, log4brains, MADR and common hand-made layouts.
+ADR_DIRS = ("docs/adr", "docs/adrs", "doc/adr", "doc/adrs", "adr", "adrs", "docs/decisions", "doc/decisions",
+            "decisions", "docs/architecture/decisions", "doc/architecture/decisions", "architecture/decisions",
+            "docs/architecture-decisions", "docs/decision-records")
+ADR_SUFFIXES = (".md", ".markdown", ".rst", ".adoc", ".txt")
+AGENT_FILES = ("CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md")
+CONTEXT_LIMIT = 500
 
 
 class Invalid(Exception):
@@ -188,6 +207,111 @@ def check_intent(root, sources, record):
             entry["detail"] = detail
         entries.append(entry)
     return entries, texts
+
+
+def _inside(root, path):
+    try:
+        full = path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    base = root.resolve()
+    return full == base or base in full.parents
+
+
+def adr_dirs(root):
+    """Project-relative ADR folders that exist: the common layouts, plus the one `.adr-dir` (adr-tools) names."""
+    names = list(ADR_DIRS)
+    try:
+        named = (root / ".adr-dir").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        named = ""
+    if named and not os.path.isabs(named) and "\n" not in named:
+        names.insert(0, named.strip("/"))
+    found, seen = [], set()
+    for name in names:
+        path = root / name
+        if path.is_dir() and _inside(root, path):
+            key = path.resolve()
+            if key not in seen:
+                seen.add(key)
+                found.append(name)
+    return found
+
+
+def _title_status(text):
+    """The first heading (or first line) and an ADR status, if the file states one. Never read for meaning."""
+    lines = [l.strip() for l in text.splitlines()]
+    title = next((l.lstrip("#= ").strip() for l in lines if l.startswith(("#", "="))
+                  and l.lstrip("#= ").strip()), None) or next((l for l in lines if l), "")
+    status = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^[*_:-]*\s*status\s*[*_]*\s*[:=]\s*[*_]*\s*(.+?)[*_]*$", line, re.I)
+        if m:
+            status = m.group(1).strip()
+            break
+        if re.match(r"^(#+|=+)\s*status\s*$", line, re.I):
+            status = next((l for l in lines[i + 1:] if l and not l.startswith(("#", "="))), None)
+            break
+    return title[:120], (status[:60] if status else None)
+
+
+def decision_context(root, sources=(), cards=()):
+    """ADRs and agent instruction files found in common layouts, with whether the registry cites them."""
+    cited = {s.split("#", 1)[0] for s in sources if isinstance(s, str)}
+    for _, card in cards:
+        for case in card.get("cases") or []:
+            if isinstance(case, dict) and isinstance(case.get("source"), str):
+                cited.add(case["source"].split("#", 1)[0].strip())
+    entries, truncated = [], False
+    candidates = [("agent_instructions", name) for name in AGENT_FILES]
+    for folder in adr_dirs(root):
+        files = []
+        for dirpath, dirnames, filenames in os.walk(root / folder):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for name in sorted(filenames):
+                if name.lower().endswith(ADR_SUFFIXES) and not name.startswith("."):
+                    files.append(Path(dirpath, name).relative_to(root).as_posix())
+        candidates += [("adr", f) for f in files]
+    seen = set()
+    for kind, rel in candidates:
+        path = root / rel
+        if rel in seen or not path.is_file() or not _inside(root, path):
+            continue
+        seen.add(rel)
+        if len(entries) >= CONTEXT_LIMIT:
+            truncated = True
+            break
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not text.strip():
+            continue
+        title, status = _title_status(text)
+        entry = {"path": rel, "kind": kind, "title": title, "cited": rel in cited}
+        if kind == "adr" and status:
+            entry["status"] = status
+        entries.append(entry)
+    return {"files": entries, "adr_dirs": adr_dirs(root), "truncated": truncated,
+            "note": "Read these as decision and intent context and cite the ones you rely on (in "
+                    "product.intent_sources or a case `source`). Listed only: nothing here is checked "
+                    "against the product."}
+
+
+def context_lines(context):
+    files = context["files"]
+    adrs = [f for f in files if f["kind"] == "adr"]
+    agents = [f for f in files if f["kind"] == "agent_instructions"]
+    uncited = [f for f in files if not f["cited"]]
+    lines = [f"  decision context: {len(adrs)} ADR(s)"
+             + (f" in {', '.join(context['adr_dirs'])}" if context["adr_dirs"] else "")
+             + f", {len(agents)} agent instruction file(s); {len(uncited)} not cited by the registry"
+             + (" (list truncated)" if context["truncated"] else "")]
+    for f in files:
+        lines.append(f"    {f['kind']}: {f['path']} - {f['title']}"
+                     + (f" [status: {f['status']}]" if f.get("status") else "")
+                     + ("" if f["cited"] else " (not cited)"))
+    return lines
 
 
 def finding(kind, ids, message):
@@ -342,6 +466,7 @@ def check(root, data, record):
 
     conflicts = duplicate_ids(data, cards) + case_conflicts(cards) + flow_conflicts(flows) + excluded_named(surfaces, texts)
     problems = [e for e in intent if e["status"] in ("missing", "unreadable", "empty", "changed", "unrecorded")]
+    context = decision_context(root, sources, cards)
     if not sources:
         problems.append({"source": None, "status": "none_listed",
                          "detail": "product.intent_sources is empty: there is no stated intent to check against"})
@@ -352,11 +477,13 @@ def check(root, data, record):
         "questions": questions,
         "conflicts": conflicts,
         "unchecked": unchecked,
+        "decision_context": context,
         "summary": {
             "intent_problems": len(problems), "gaps": len(gaps), "questions": len(questions),
             "not_checkable": sum(e["status"] == "not_checkable" for e in intent),
             "intent_checked": bool(sources) and any(e["status"] != "not_checkable" for e in intent),
             "conflicts": len(conflicts), "unchecked": len(unchecked),
+            "decision_context": len(context["files"]),
             "conflict_result": ("mechanical conflicts found" if conflicts else "no mechanical conflicts found"),
         },
         "limits": LIMITS,
@@ -369,8 +496,26 @@ def main():
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
     parser.add_argument("--record", action="store_true",
                         help=f"record current intent-source hashes in {SIDECAR} (after reconciling the registry)")
+    parser.add_argument("--context", action="store_true",
+                        help="list only the ADRs and agent instruction files found (no registry needed)")
     args = parser.parse_args()
     root = Path(os.path.dirname(os.path.dirname(os.path.abspath(args.file))))
+    if args.context:
+        if args.record:
+            parser.error("--context does not combine with --record")
+        sources, cards = [], []
+        if os.path.exists(args.file):
+            try:
+                data = load_registry(args.file)
+                sources = (data.get("product") or {}).get("intent_sources") or []
+                cards, _ = load_cards(root, data)
+            except Invalid as exc:
+                print(f"ct-intent: registry not read ({exc}); citations not checked", file=sys.stderr)
+        context = decision_context(root, sources, cards)
+        print(json.dumps({"decision_context": context}, indent=2))
+        print("\n".join(["ct-intent: decision context"] + context_lines(context)
+                        + ["  " + context["note"]]), file=sys.stderr)
+        return 0
     try:
         data = load_registry(args.file)
         record = load_record(root)
@@ -406,6 +551,7 @@ def main():
             lines.append(f"  intent {entry['status']}: {entry['source']} - {entry.get('detail', '')}")
     for key in ("gaps", "conflicts", "unchecked", "questions"):
         lines += [f"  {key[:-1] if key != 'unchecked' else 'unchecked'}: {f['message']}" for f in report[key]]
+    lines += context_lines(report["decision_context"])
     if args.record:
         lines.append(f"  recorded {len(recorded)} intent-source hash(es) in {SIDECAR}")
     lines.append(f"  {s['conflict_result']}. Requirement prose was not read for meaning; "

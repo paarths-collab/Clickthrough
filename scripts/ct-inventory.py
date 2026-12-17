@@ -121,8 +121,20 @@ Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL
               reported as could not determine. A `class XController` with no route attribute and no such
               base is conventional routing and is reported as could not determine, as are templates that
               are not string literals. Nested types and the word class in a string do not end a controller.
+              Comments are skipped the C# way: a "/*" inside a verbatim (@"C:\\x\\"), interpolated or raw
+              (three or more quotes) string is not a comment, and a "/*" that is never closed hides only
+              the rest of its line (reported as could not determine).
+    Spring    .java / .kt / .kts files: @GetMapping / @PostMapping / @PutMapping / @PatchMapping /
+              @DeleteMapping and @RequestMapping (ANY unless method = RequestMethod.X, or a list of
+              them, says otherwise). The path is the first argument, value = or path =, a string or an
+              array of strings ({"/a", "/b"} or ["/a", "/b"]); a mapping without one is at the class
+              path. A @RequestMapping on a class prefixes the mappings in its body and is not a route
+              itself. Commented-out annotations are skipped. A path or method that is not a string
+              literal (a constant, a concatenation) is reported as could not determine; a class
+              prefix that is not one lists the class's routes under <unresolved prefix>.
     Go        .go files: `.GET("/x"` (gin, echo) and `.Get("/x"` (chi) and the other verbs, `.Any`,
-              `.Handle` and `.HandleFunc` (ANY; a Go 1.22 pattern such as "GET /a/{id}" gives its method),
+              `.Handle` and `.HandleFunc` (ANY; a Go 1.22 pattern such as "GET /a/{id}" gives its method;
+              gin / httprouter `.Handle("GET", "/x", h)` or `.Handle(http.MethodGet, "/x", h)` gives GET /x),
               only on a receiver that is a router (see "Which calls are routes"), or on http for the
               default mux (`http.Handle`, `http.HandleFunc`). A group assigned
               from `X.Group("/p")` or `X.PathPrefix("/p").Subrouter()` adds its prefix, so
@@ -133,7 +145,8 @@ Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL
               is reported as could not determine, and so is a Group / Route / Mount prefix that is not one.
     DRF       `router.register(r'users', ViewSet)` in .py files, when `router` is assigned from
               DefaultRouter() or SimpleRouter() in the same file: ANY /users/ and ANY /users/{pk}/.
-              The prefix of include(router.urls) is not composed; a prefix that is not a string
+              The prefix of include(router.urls) is not composed (reported as could not determine
+              when it is not empty); a prefix that is not a string
               literal is reported as could not determine. A register on a NestedSimpleRouter(parent,
               r'p', lookup='l') whose parent is such a router of the file gives /p/{l_pk}/x/; on any
               other router class, `ANY <unresolved prefix>/x/`; both reported as could not determine
@@ -156,14 +169,35 @@ demonstrably an app or router object, so `row.get("count")`, `cache.get("/x")` a
               and a Flask `url_prefix` given at registration replaces the blueprint's own. A name imported
               from a module that is not in the project counts only for a path that starts with "/" in a
               file importing fastapi, flask, quart, sanic or starlette. Django `path(` / `re_path(` / `url(`
-              give ANY /x in files importing django.urls.
+              give ANY /x in files importing django.urls. `path('p/', include('app.urls'))` (also
+              include(module), include((patterns, name)) and an inline include([...])) is not a route
+              itself: the included URLconf's routes are listed under p/, composed up to the URLconf
+              nothing includes. An included URLconf that is not a module of the project, an include
+              of something else and a route that is not a string literal are reported as could not
+              determine.
     JS / TS   a name assigned from express(), express.Router(), Router(), fastify(), new Hono(), new Elysia(),
               polka() or restify.createServer(), a parameter typed Express / Application / Router /
               FastifyInstance / Hono, a parameter named fastify, or a parameter named app or router in a file
               that imports a server framework. `NAME.route('/x').get(...).post(...)` gives one item per verb.
+              Calls chained on an app or router are read too (`new Elysia().get('/a').post('/b')`,
+              `export default new Hono().get('/x')`, `app.get('/a', h).get('/b', h)`). Fastify's
+              `NAME.route({ method: 'GET', url: '/x' })` gives GET /x (a list of methods gives one item
+              each; a method or url that is not a literal is reported). Elysia
+              `.group('/p', (app) => app.get('/x'))` (also with an options object before the callback,
+              or a function callback) lists /p/x on the router the group is called on; a group
+              prefix that is not a literal lists them under <unresolved prefix>, and a callback
+              handed in by name is reported as could not determine.
               `P.use('/p', NAME)` and Hono `P.route('/p', NAME)` compose the prefix when NAME is a router of
               the same file; a router that is imported or required, and Fastify `register(X, { prefix })`,
-              are reported as could not determine, as is a route path that is not a string literal.
+              are reported as could not determine, as is a route path that is not a string literal and a
+              route registered with a computed method (`app[r.method](r.path, ...)`, a route table walked
+              in a loop).
+An argparse subcommand is read from a Python file's syntax tree, so a call laid out over several lines
+(`sub.add_parser(\n    "name", ...)`, as black and ruff format it) gives the item `name`, as does
+`add_parser(name="x")`; a call in a comment or a string is not one. A subcommand added with a name that is
+not a string literal (`sub.add_parser(name)` in a loop over a registry, an f-string, `"run-" + name`) is
+reported as could not determine: the command names exist only at run time. A Python file that does not
+parse is read line by line, where only a literal name on the `.add_parser(` line counts.
 A route whose prefix cannot be followed (a router never included or mounted, a computed prefix, a mount of an
 imported router) is listed as `METHOD <unresolved prefix>/path`, never with a guessed path, and the object is
 reported as could not determine.
@@ -175,6 +209,11 @@ An OpenAPI / Swagger document is told by a top-level `openapi` or `swagger` key 
 is in the file (a UTF-8 BOM is ignored; a JSON file over the size limit is searched for the key
 as text, so a nested occurrence counts too). A code file over the size limit, and a JSON or
 YAML file over MAX_STREAM, is reported as "file exceeds scan size limit".
+Comments are skipped before routes are read; in JavaScript and TypeScript a regular expression
+literal such as /\\/*$/ is not taken for a comment. A "/*" whose end cannot be told (never closed,
+right after a backslash, or followed on a later line by another "/*" before any "*/") is read as a
+comment only to the end of its line and reported as could not determine, so it never hides the
+rest of the file.
 
 --json output is in a stable order (two scans of the same tree are byte-identical)
 and carries `items_sha256` and `items_count`: the digest and number of the non-test
@@ -236,6 +275,10 @@ MAX_BYTES = 1_500_000
 MAX_STREAM = 200_000_000  # a data file (JSON, YAML) is read to the end, in pieces, up to this size
 
 M = r"(get|post|put|patch|delete|options|head|all)"
+# argparse subcommands. In a Python file that parses, python_subcommands reads them from the syntax tree; this
+# line pattern is kept for a file that does not parse (and for other languages).
+ADD_PARSER = re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)")
+
 PATTERNS = [
     # ---- HTTP routes ----------------------------------------------------
     ("route", re.compile(r"\b(?:app|router|server|api|r|e|g|mux|fastify)\s*\.\s*" + M +
@@ -259,7 +302,7 @@ PATTERNS = [
     ("route", re.compile(r"^\s*export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|fallback)\b"),
      lambda m: f"{'ANY' if m.group(1) == 'fallback' else m.group(1)} <file route>"),
     # ---- CLI ------------------------------------------------------------
-    ("cli", re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
+    ("cli", ADD_PARSER, lambda m: m.group(1)),
     ("cli", re.compile(r"@(?:\w+\.)?(?:command|group)\s*\(\s*(?:name\s*=\s*)?['\"]?([\w:-]*)"), lambda m: m.group(1) or "<command>"),
     ("cli", re.compile(r"@\w+\.(?:command|group)(?=\s*(?:#|$))"), lambda m: "<command>"),
     ("cli", re.compile(r"\.command\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
@@ -296,6 +339,7 @@ PATTERNS = [
 ]
 
 GENERIC_ROUTE = PATTERNS[0][1]  # any receiver named app / router / r / ...: kept for languages without a receiver reader
+SPRING_ROUTE = PATTERNS[1][1]  # read by spring_items in Java and Kotlin files
 JS_ROUTE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
 ENTRY_KINDS = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
 DECLARATION = re.compile(r"\b(?:def|fun|func|function|void)\s+([A-Za-z_$][\w$]*)\s*[(<]")
@@ -332,8 +376,9 @@ def declared_label(kind, what, lines, number, declarations):
 
 
 def reader_owns(ext, kind, pattern):
-    """True when a route reader (Python, JavaScript, Go), not this line pattern, finds the routes of a file of this type."""
-    return kind == "route" and (ext == ".go" or ext in JS_ROUTE_EXT | {".py"} and pattern is GENERIC_ROUTE)
+    """True when a route reader (Python, JavaScript, Go, Spring), not this line pattern, finds the routes of a file of this type."""
+    return kind == "route" and (ext == ".go" or ext in JS_ROUTE_EXT | {".py"} and pattern is GENERIC_ROUTE
+                                or ext in SPRING_EXT and pattern is SPRING_ROUTE)
 
 
 def page_from_path(rel):
@@ -406,8 +451,82 @@ def skip_string(text, i):
     return min(j + 1, n)
 
 
-def blank_comments(text):
-    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish."""
+# Words after which a "/" starts a JavaScript regular expression instead of dividing.
+REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "instanceof",
+               "throw", "yield", "await"}
+
+
+def regex_end(code, text, i):
+    """Index just past the JavaScript regular expression literal that starts at text[i], or None when that "/" is
+    something else. `code` is the text as a list, comments before i blanked. A literal never spans lines."""
+    k = i - 1
+    while k >= 0 and code[k].isspace():
+        k -= 1
+    c = code[k] if k >= 0 else "("
+    word = lambda ch: ch.isalnum() or ch in "_$"
+    if word(c):
+        m = k
+        while m >= 0 and word(code[m]):
+            m -= 1
+        if "".join(code[m + 1:k + 1]) not in REGEX_AFTER or m >= 0 and code[m] == ".":
+            return None
+    elif c == ">":
+        if code[k - 1] != "=":  # an arrow; a plain ">" ends a JSX tag
+            return None
+    elif c == "}":  # a statement after a block; `{...props} />` closes a tag
+        if text[i + 1:i + 2] == ">" or "".join(code[text.rfind("\n", 0, i) + 1:i]).strip():
+            return None
+    elif c == "!":  # `!/x/.test(s)`, not TypeScript's `total! / 2`
+        if k and (word(code[k - 1]) or code[k - 1] in ")]"):
+            return None
+    elif c in "+-":
+        if k and code[k - 1] == c:  # i++ / 2
+            return None
+    elif c not in "(,=:[&|?{;*%~^":
+        return None
+    j, n, in_class = i + 1, len(text), False
+    while j < n and text[j] != "\n":
+        if text[j] == "\\":
+            j += 2
+            continue
+        if in_class:
+            in_class = text[j] != "]"
+        elif text[j] == "[":
+            in_class = True
+        elif text[j] == "/":
+            return None if text[j + 1:j + 2] == "*" else j + 1
+        j += 1
+    return None
+
+
+def comment_opener_undecided(text, i, j):
+    """Why the "/*" at text[i], whose first "*/" is at text[j], may not open a comment in JavaScript, or None.
+
+    Backslash before it: it sits inside a regular expression literal that regex_end could not delimit.
+    Another "/*" on a later line, after a space or at the line start, before the first "*/": the first
+    "/*" more likely belongs to a regular expression (or is stray) than spans those lines."""
+    if i and text[i - 1] == "\\":
+        return 'whether this "/" starts a regular expression or a comment'
+    eol = text.find("\n", i)
+    if eol < 0 or j >= 0 and j < eol:
+        return None
+    k = text.find("/*", eol, j if j >= 0 else len(text))
+    while k >= 0:
+        if text[k - 1].isspace():
+            return f'whether this "/*" opens a comment: another "/*" opens on line {text.count(chr(10), 0, k) + 1} before it closes'
+        k = text.find("/*", k + 2, j if j >= 0 else len(text))
+    return None
+
+
+def blank_comments(text, regex=False, notes=None):
+    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish.
+
+    With regex=True (JavaScript and TypeScript) a regular expression literal is stepped over, so the "/*" in
+    /\\/*$/ does not open a comment, and its quotes and brackets are masked for the readers that count them.
+    A "/*" whose comment cannot be told for sure is blanked only to the end of its line, never to the end of
+    the file, and (offset, reason) is added to `notes`: one that is never closed, and with regex=True one
+    right after a backslash or one that would swallow a later "/*" opener on another line.
+    """
     out, i, n = list(text), 0, len(text)
     while i < n:
         if text[i] in "'\"`":
@@ -418,9 +537,25 @@ def blank_comments(text):
             j = n if j < 0 else j
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
+            why = comment_opener_undecided(text, i, j) if regex else None
+            if j < 0 and not why:
+                why = 'where the comment that this "/*" opens ends: it is never closed'
+            if why:
+                if notes is not None:
+                    notes.append((i, why + "; only the rest of this line is read as a comment"))
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+            else:
+                j += 2
         else:
-            i += 1
+            end = regex_end(out, text, i) if regex and text[i] == "/" else None
+            if end:
+                for k in range(i + 1, end - 1):
+                    if out[k] in "'\"`(){}[]":
+                        out[k] = "_"
+                i = end
+            else:
+                i += 1
             continue
         for k in range(i, j):
             if out[k] != "\n":
@@ -1116,20 +1251,31 @@ def join_prefix(*parts):
     return "".join("/" + p.strip("/") for p in parts if p.strip("/"))
 
 
-def js_routers(text):
-    """name -> own prefix, for each variable or parameter of the file that holds an app or router object."""
-    routers = {}
+def js_constructors(text):
+    """Patterns of the calls that create an app or router object in this file."""
     constructors = [r"express\s*(?:\.\s*Router\s*)?\(", r"polka\s*\(", r"restify\s*\.\s*createServer\s*\(",
                     r"new\s+Hono\b[^(]*\(", r"new\s+Elysia\s*\("]
     if js_imports(text, "express", "koa-router", "@koa/router"):
         constructors.append(r"(?:new\s+)?Router\s*\(")
     if js_imports(text, "fastify"):
         constructors.append(r"[Ff]astify\s*\(")
-    for m in re.finditer(JS_ASSIGN + "(?:" + "|".join(constructors) + ")", text):
+    return constructors
+
+
+def js_own_prefix(text, made, start, end):
+    """The prefix an app object gives itself where it is made (`made` is the constructor text, text[start:end] its
+    arguments): Hono `.basePath('/p')` right after it, Elysia `{ prefix: '/p' }`; '' when none."""
+    own = (re.compile(r"""\s*\.\s*basePath\s*\(\s*(['"])([^'"]*)\1""").match(text, end) if "Hono" in made
+           else re.search(r"""\bprefix\s*:\s*(['"])([^'"]*)\1""", text[start:end]) if "Elysia" in made else None)
+    return own.group(2) if own else ""
+
+
+def js_routers(text):
+    """name -> own prefix, for each variable or parameter of the file that holds an app or router object."""
+    routers = {}
+    for m in re.finditer(JS_ASSIGN + "(?:" + "|".join(js_constructors(text)) + ")", text):
         end = match_brace(text, m.end() - 1, len(text), "()")
-        own = (re.compile(r"""\s*\.\s*basePath\s*\(\s*(['"])([^'"]*)\1""").match(text, end) if "Hono" in m.group(0)
-               else re.search(r"""\bprefix\s*:\s*(['"])([^'"]*)\1""", text[m.end():end]) if "Elysia" in m.group(0) else None)
-        routers.setdefault(m.group(1), own.group(2) if own else "")
+        routers.setdefault(m.group(1), js_own_prefix(text, m.group(0), m.end(), end))
     for m in re.finditer(r"(?<![\w$.])(" + JS_NAME + r")\??\s*:\s*(?:\w+\s*\.\s*)?(?:Express|Application|Router|FastifyInstance|Hono)\b", text):
         routers.setdefault(m.group(1), "")
     names = ["fastify"] + (["app", "router"] if js_imports(text, *JS_SERVERS) else [])  # parameters named by convention
@@ -1138,19 +1284,126 @@ def js_routers(text):
     return routers
 
 
+CHAIN_STEP = re.compile(r"\s*\.\s*(" + JS_NAME + r")\s*(?:<[^()]*>)?\s*\(")
+GROUP_CALLBACK = re.compile(r"(?:async\s+)?(?:\(\s*(" + JS_NAME + r")\s*(?::[^()]*)?\)\s*(?::[^=()]*)?=>|(" + JS_NAME + r")\s*=>|"
+                            r"function\b\s*(?:" + JS_NAME + r")?\s*\(\s*(" + JS_NAME + r")\s*(?:[:,][^()]*)?\))")
+
+
+def js_groups(text):
+    """Elysia `.group('/p', (app) => app.get(...))` calls (sweep N12): {offset of the call's ".": group}, where a group
+    holds its prefix (None when computed), the callback parameter (None when the callback is not one this reader
+    follows) and the span of the callback, in which routes on that parameter sit under the prefix."""
+    groups = {}
+    if not js_imports(text, "elysia"):
+        return groups
+    n = len(text)
+    for m in re.finditer(r"\.\s*group\s*\(", text):
+        close = match_brace(text, m.end() - 1, n, "()")
+        inner = text[m.end():close - 1]
+        args = split_args(inner)
+        if len(args) < 2:
+            continue
+        first = SPACE.match(inner).end()
+        prefix = literal_string(inner, first)
+        callback = GROUP_CALLBACK.match(args[-1])
+        groups[m.start()] = {"prefix": prefix, "param": next((g for g in callback.groups() if g), None) if callback else None,
+                             "start": m.end() + inner.rfind(args[-1]), "end": close, "root": None}
+    return groups
+
+
+def js_chains(text, routers, groups):
+    """Routes and groups called on the result of another call: `new Elysia().get('/a').post('/b')`,
+    `app.get('/a').get('/b')`, `export default new Hono().get('/x')`. Each chain starts at a router name or at a
+    constructor; the first call on a router name is read by js_items. Returns (found, anonymous routers), where an
+    app made without a name is entered as `<app@offset>` (a Router so made has an unresolved prefix). The root
+    router of each group in the chains is set in `groups`."""
+    n, found, anonymous = len(text), [], {}
+    starts = []
+    for m in re.finditer(r"(?<![\w$.])(?:" + "|".join(js_constructors(text)) + ")", text):
+        end = match_brace(text, m.end() - 1, n, "()")
+        named = re.search(JS_ASSIGN + r"$", text[max(0, m.start() - 200):m.start()])
+        if named and named.group(1) in routers:
+            starts.append((named.group(1), end, False))
+        elif not named:  # a Router made without a name is mounted somewhere else: its prefix is unknown here
+            name = f"<app@{m.start()}>"
+            anonymous[name] = UNRESOLVED if "Router" in m.group(0) else js_own_prefix(text, m.group(0), m.end(), end)
+            starts.append((name, end, False))
+    if routers:
+        names = "|".join(map(re.escape, routers))
+        starts += [(m.group(1), m.end(), True) for m in re.finditer(r"(?<![\w$.])(" + names + r")(?=\s*\.)", text)]
+    for root, i, named in starts:
+        k = 0
+        while True:
+            step = CHAIN_STEP.match(text, i)
+            if not step:
+                break
+            method, close = step.group(1), match_brace(text, step.end() - 1, n, "()")
+            if method == "route":
+                break  # NAME.route('/x').get(...) and Hono's route('/p', NAME): read by js_items
+            dot = text.find(".", step.start())
+            if method == "group" and dot in groups:
+                groups[dot]["root"] = root
+            elif re.fullmatch(JS_VERBS, method) and not (named and k == 0):
+                start = SPACE.match(text, step.end()).end()
+                path = literal_string(text, start)
+                if path is None and text[start:start + 1] != ")":
+                    found.append((root, method, None, step.start(1)))
+                elif path is not None and path.startswith(("/", "*")):
+                    found.append((root, method, path, step.start(1)))
+            k, i = k + 1, close
+    return found, anonymous
+
+
+def route_options(body):
+    """[(verb, url)] of a Fastify `route({ method, url })` object (body is the text between its braces), or None
+    when the method or the url is not a string literal (or an array of them) or a url does not start with /."""
+    props = {}
+    for part in split_args(body):
+        prop = re.match(r"""(?:(\w+)|(['"])(\w+)\2)\s*:\s*""", part)
+        if prop:
+            props[prop.group(1) or prop.group(3)] = part[prop.end():].strip()
+    method, url = props.get("method"), props.get("url", props.get("path"))
+    url = literal_string(url, 0) if url else None
+    if method is None or url is None or not url.startswith("/"):
+        return None
+    listed = split_args(method[1:-1]) if method.startswith("[") and method.endswith("]") else [method]
+    verbs = [literal_string(v, 0) for v in listed]
+    if not verbs or any(v is None or not re.fullmatch(JS_VERBS, v.lower()) for v in verbs):
+        return None
+    return [(v.lower(), url) for v in verbs]
+
+
 def js_items(text):
     """(items, notes) of the routes registered on app and router objects of one comment-free file."""
-    routers = js_routers(text)
-    if not routers:
+    routers, groups = js_routers(text), js_groups(text)
+    params = {g["param"] for g in groups.values() if g["param"]} - set(routers)  # names that are routers only in a group
+    routers.update(dict.fromkeys(params, ""))
+    chained, anonymous = js_chains(text, routers, groups)
+    if not routers and not anonymous:
         return [], []
-    n, names, imported = len(text), "|".join(map(re.escape, routers)), js_imported_names(text)
+    n, names, imported = len(text), "|".join(map(re.escape, routers)) or r"(?!)", js_imported_names(text)
     found, notes, edges = [], [], {}  # edges: router -> [(parent, prefix)]
+    for name, verb, path, offset in chained:
+        if path is None:
+            notes.append((offset, "route path is computed"))
+        else:
+            found.append((name, verb, path, offset))
+    routers.update(anonymous)
+    notes += [(int(name[5:-1]), "router that is not mounted in this file; its routes are listed without their prefix")
+              for name, prefix in anonymous.items() if prefix == UNRESOLVED and any(f[0] == name for f in found)]
     call = lambda m: split_args(text[m.end():match_brace(text, m.end() - 1, n, "()") - 1])
     for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(?:(" + JS_VERBS + r")|route)\s*\(", text):
         start = SPACE.match(text, m.end()).end()
         path = literal_string(text, start)
         if m.group(2) is None and len(call(m)) != 1:
             continue  # Hono's P.route('/p', NAME) mounts a router: read below
+        if m.group(2) is None and text[start:start + 1] == "{":  # Fastify's full declaration (sweep N68)
+            declared = route_options(text[start + 1:match_brace(text, start, n) - 1])
+            if declared is None:
+                notes.append((m.start(), "route method or url is computed"))
+            for verb, url in declared or []:
+                found.append((m.group(1), verb, url, m.start()))
+            continue
         if path is None and text[start:start + 1] != ")":
             notes.append((m.start(), "route path is computed"))
         elif path is not None and path.startswith(("/", "*")):
@@ -1163,6 +1416,8 @@ def js_items(text):
                 verb = chain.match(text, i)
                 found.append((m.group(1), verb.group(1), path, verb.start(1)))
                 i = match_brace(text, verb.end() - 1, n, "()")
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\[[^\]\n]+\]\s*\(", text):
+        notes.append((m.start(), "route method is computed"))   # app[r.method](r.path, ...): a table walked in a loop
     for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(use|route)\s*\(", text):
         args = call(m)
         if not args or m.group(2) == "route" and len(args) < 2:
@@ -1202,6 +1457,34 @@ def js_items(text):
         return list(dict.fromkeys(join_prefix(base, prefix, routers[name]) for parent, prefix in edges[name]
                                   for base in prefixes(parent, seen + (name,))))
 
+    def grouped(name, path, offset):
+        """(router, path) of a route, with the prefixes of the Elysia groups whose callback parameter it is called on
+        composed, so `.group('/v1', (app) => app.get('/users'))` is /v1/users on the router the group is called on.
+        None for a route on a name that is a router only inside a group's callback, outside any such callback."""
+        parts, start = [], name
+        while True:
+            inside = [(g["end"] - g["start"], at, g) for at, g in groups.items()
+                      if g["param"] == name and g["start"] <= offset < g["end"]]
+            if not inside:
+                break
+            _, at, scope = min(inside)
+            if scope["prefix"] is None or scope["root"] is None:
+                notes.append((at, "group prefix is computed; its routes are listed without it" if scope["prefix"] is None
+                              else "group is not called on an app or router this reader follows; its routes are listed "
+                              "without their prefix"))
+                return name, path_under(UNRESOLVED, path)
+            parts.insert(0, scope["prefix"])
+            name, offset = scope["root"], at
+        if start in params and not parts:
+            return None
+        return name, route_under(join_prefix(*parts), path) if parts else path
+
+    for at, g in groups.items():  # a callback handed in by name: its routes cannot be followed here
+        if g["root"] is not None and g["param"] is None and (g["prefix"] is None or g["prefix"].strip("/")):
+            notes.append((at, "routes of this group are listed without " +
+                          (f"its prefix {g['prefix']}" if g["prefix"] is not None else "its prefix, which is computed")))
+    found = [(router, verb, path, offset) for name, verb, path, offset in found
+             for router, path in [grouped(name, path, offset) or (None, None)] if router is not None]
     items = [(f"{verb.upper()} {route_under(prefix, path)}", offset)
              for name, verb, path, offset in found for prefix in prefixes(name)]
     return items, notes
@@ -1222,6 +1505,9 @@ GO_TYPES = (r"gin\.(?:Engine|RouterGroup|IRouter|IRoutes)|echo\.(?:Echo|Group)|c
             r"http\.ServeMux|fiber\.(?:Router|App)|httprouter\.Router")
 GO_ROUTE = re.compile(r"""\b(\w+)\s*\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|Head|"""
                       r"""Options|Any|HandleFunc|Handle)\s*\(\s*""")
+GO_METHODS = r"GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE"
+GO_HANDLE_METHOD = re.compile(r"""(?:"(""" + GO_METHODS + r""")"|http\.Method(Get|Post|Put|Patch|Delete|Head|Options|"""
+                              r"""Connect|Trace))\s*,\s*""")  # the method argument of gin / httprouter Handle
 GO_PATH = re.compile(r"""(?:"([^"\\\n]*)"|`([^`]*)`)\s*(?=[,)])""")  # a whole literal argument, not "/a/" + id
 GO_ROUTER = re.compile(r"""\b(\w+)\s*:?=(?!=)\s*(?:(""" + GO_ROOTS + r""")\s*\(|(\w+)\s*\.\s*(?:Group\s*\(([^)]*)|"""
                        r"""PathPrefix\s*\(\s*"([^"]*)"\s*\)\s*\.\s*Subrouter\s*\())""")
@@ -1465,27 +1751,72 @@ CS_METHOD = re.compile(r"([^(=]*?)(\w+)\s*(?:<[^<>()]*>)?\s*\(")
 CS_CHAR = re.compile(r"'(?:\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{1,4}|.)|[^'\\\n])'")
 
 
+def cs_literal_end(text, i):
+    """Index just past the C# string or character literal that starts at text[i], or None when none starts there.
+
+    Raw strings (three or more quotes) end at a run of as many quotes, verbatim strings (@"..." and $@"...") at a
+    quote that is not doubled (a backslash is plain text in them), regular strings at an unescaped quote or the
+    line end."""
+    n = len(text)
+    if text[i] == '"':
+        raw = re.compile(r'"{3,}').match(text, i)
+        if raw:  # a raw string ends at a run of as many quotes
+            j = text.find(raw.group(), raw.end())
+            return n if j < 0 else j + len(raw.group())
+        if "@" in text[max(0, i - 2):i]:  # verbatim: a doubled quote is a quote
+            j = i + 1
+            while j < n and not (text[j] == '"' and text[j + 1:j + 2] != '"'):
+                j += 2 if text[j] == '"' else 1
+            return min(j + 1, n)
+        j = i + 1
+        while j < n and text[j] not in '"\n':
+            j += 2 if text[j] == "\\" else 1
+        return j + 1 if text[j:j + 1] == '"' else min(j, n)
+    if text[i] == "'" and CS_CHAR.match(text, i):
+        return CS_CHAR.match(text, i).end()
+    return None
+
+
 def blank_cs_strings(text):
     """C# text with string and character literals replaced by spaces: offsets and line numbers stay valid."""
     out, i, n = list(text), 0, len(text)
     while i < n:
-        if text[i] == '"':
-            raw = re.compile(r'"{3,}').match(text, i)
-            if raw:  # a raw string ends at a run of as many quotes
-                j = text.find(raw.group(), raw.end())
-                j = n if j < 0 else j + len(raw.group())
-            elif "@" in text[max(0, i - 2):i]:  # verbatim: a doubled quote is a quote
-                j = i + 1
-                while j < n and not (text[j] == '"' and text[j + 1:j + 2] != '"'):
-                    j += 2 if text[j] == '"' else 1
-                j = min(j + 1, n)
+        j = cs_literal_end(text, i)
+        if j is None:
+            i += 1
+            continue
+        for k in range(i, j):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def blank_cs_comments(text, notes=None):
+    """C# text with comments replaced by spaces, strings stepped over as C# reads them (sweep N11).
+
+    blank_comments reads strings the JavaScript way, so a "/*" inside a verbatim string that ends in a backslash
+    (@"C:\\data\\") or inside a raw string would open a comment there and hide the actions after it. A "/*" that
+    is never closed is blanked to the end of its line only and reported in `notes`."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        end = cs_literal_end(text, i) if text[i] in "'\"" else None
+        if end is not None:
+            i = end
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            if j < 0:
+                if notes is not None:
+                    notes.append((i, 'where the comment that this "/*" opens ends: it is never closed; '
+                                     "only the rest of this line is read as a comment"))
+                j = text.find("\n", i)
+                j = n if j < 0 else j
             else:
-                j = i + 1
-                while j < n and text[j] not in '"\n':
-                    j += 2 if text[j] == "\\" else 1
-                j = j + 1 if text[j:j + 1] == '"' else min(j, n)
-        elif text[i] == "'" and CS_CHAR.match(text, i):
-            j = CS_CHAR.match(text, i).end()
+                j += 2
         else:
             i += 1
             continue
@@ -1632,6 +1963,98 @@ def route_under(prefix, path):
     return path if not prefix else path_under(prefix, path)
 
 
+SPRING_EXT = {".java", ".kt", ".kts"}
+SPRING_MAPPING = re.compile(r"@(?:org\.springframework\.web\.bind\.annotation\.)?(Get|Post|Put|Patch|Delete|Request)Mapping\b")
+SPRING_METHOD = re.compile(r"(?:(?:org\.springframework\.web\.bind\.annotation\.)?RequestMethod\s*\.\s*)?"
+                           r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)")
+JVM_MODIFIERS = {"public", "protected", "private", "internal", "abstract", "final", "open", "static", "data", "sealed"}
+
+
+def spring_values(value):
+    """The string values of an annotation argument: "x", {"a", "b"} (Java), ["a", "b"] or arrayOf("a") (Kotlin).
+    None when one of them is not a string literal."""
+    value = value.strip()
+    listed = re.fullmatch(r"(?:\{(.*)\}|\[(.*)\]|arrayOf\s*\((.*)\))", value, re.S)
+    if listed:
+        return [literal_string(v, 0) for v in split_args(next(g for g in listed.groups() if g is not None))]
+    return [literal_string(value, 0)]
+
+
+def spring_mapping(args):
+    """(paths, methods) of a Spring mapping annotation, given the text between its parentheses (None when it has
+    none). paths is [""] when the annotation names no path; methods is None for @RequestMapping without method =.
+    Either is None in a list when that element is not a literal (a constant, a concatenation)."""
+    paths, methods = None, None
+    for i, arg in enumerate(split_args(args or "")):
+        named = re.match(r"(\w+)\s*=(?!=)\s*", arg)
+        key, value = (named.group(1), arg[named.end():]) if named else ("value" if i == 0 else None, arg)
+        if key in ("value", "path"):
+            paths = spring_values(value)
+        elif key == "method":
+            listed = re.fullmatch(r"\s*(?:\{(.*)\}|\[(.*)\]|arrayOf\s*\((.*)\))\s*", value, re.S)
+            parts = split_args(next(g for g in listed.groups() if g is not None)) if listed else [value]
+            methods = [m.group(1) if m else None for m in (SPRING_METHOD.fullmatch(p.strip()) for p in parts)]
+    return paths or [""], methods
+
+
+def spring_declares_type(text, i):
+    """True when the annotation that ends at text[i] sits on a class, interface or object (not a method)."""
+    n = len(text)
+    while i < n:
+        i = SPACE.match(text, i).end()
+        if text.startswith("@", i):
+            m = re.compile(r"@[\w.]+\s*").match(text, i)
+            i = match_brace(text, m.end(), n, "()") if text.startswith("(", m.end()) else m.end()
+            continue
+        word = IDENT.match(text, i)
+        if not word or word.group() not in JVM_MODIFIERS:
+            return bool(word) and word.group() in ("class", "interface", "object", "enum")
+        i = word.end()
+    return False
+
+
+def spring_items(text):
+    """Routes of the Spring MVC / WebFlux controllers of one comment-free Java or Kotlin file (sweep N66).
+
+    The class-level @RequestMapping is the prefix of the mappings declared in that class's body; a mapping
+    without a path is at the prefix itself. A path or method that is not a literal is reported, never guessed."""
+    n, items, notes, classes = len(text), [], [], []  # classes: (body start, body end, prefixes)
+    mappings = []
+    for m in SPRING_MAPPING.finditer(text):
+        after = SPACE.match(text, m.end()).end()
+        close = match_brace(text, after, n, "()") if text.startswith("(", after) else None
+        paths, methods = spring_mapping(text[after + 1:close - 1] if close else None)
+        end = close or m.end()
+        if spring_declares_type(text, end):
+            j = end
+            while j < n and text[j] not in "{;":
+                j = match_brace(text, j, n, "()") if text[j] == "(" else j + 1
+            if text.startswith("{", j):
+                if None in paths:
+                    notes.append((m.start(), "class mapping path is computed; the routes of this class are listed "
+                                  "without their prefix"))
+                classes.append((j, match_brace(text, j, n), [UNRESOLVED if p is None else p for p in paths]))
+            continue
+        mappings.append((m, paths, methods))
+    for m, paths, methods in mappings:
+        verb = m.group(1).upper()
+        if verb != "REQUEST":
+            methods = [verb]
+        if methods is not None and None in methods:
+            notes.append((m.start(), "mapping method is computed"))
+            continue
+        if None in paths:
+            notes.append((m.start(), "mapping path is computed"))
+            paths = [p for p in paths if p is not None]
+        owner = min(((end - start, prefixes) for start, end, prefixes in classes if start < m.start() < end),
+                    default=(0, [""]))[1]
+        for method in methods or ["ANY"]:
+            for prefix in owner:
+                for path in paths:
+                    items.append((f"{method} {path_under(prefix, path)}", m.start()))
+    return items, notes
+
+
 def go_items(text):
     """Routes registered on a gin / echo / chi / gorilla / fiber / net/http router, group prefixes composed."""
     prefixes, first, notes, composed = {}, {}, [], set()  # router name -> its prefixes; where it was first assigned
@@ -1670,13 +2093,17 @@ def go_items(text):
         receiver, verb = m.groups()
         if not (receiver in prefixes or receiver == "http" and verb in ("Handle", "HandleFunc")):
             continue  # client.Get("/x"), cache.Delete(key): not a router
-        literal = GO_PATH.match(text, m.end())
+        start, method = m.end(), "ANY" if verb in ("Any", "Handle", "HandleFunc") else verb.upper()
+        if verb == "Handle":  # gin / httprouter Handle("GET", "/path", h) or Handle(http.MethodGet, ...) (sweep N67)
+            given = GO_HANDLE_METHOD.match(text, start)
+            if given:
+                method, start = (given.group(1) or given.group(2)).upper(), given.end()
+        literal = GO_PATH.match(text, start)
         if not literal:
             notes.append((m.start(), "route path is computed"))
             continue
         path = literal.group(1) if literal.group(1) is not None else literal.group(2)
-        method = "ANY" if verb in ("Any", "Handle", "HandleFunc") else verb.upper()
-        pattern = re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (/.*)", path)  # Go 1.22: "GET /a/{id}"
+        pattern = re.fullmatch(r"(" + GO_METHODS + r") (/.*)", path)  # Go 1.22: "GET /a/{id}"
         method, path = pattern.groups() if pattern else (method, path)
         if path.startswith("/"):
             prefix = prefix_of(receiver) if receiver in prefixes else ""
@@ -1832,10 +2259,61 @@ def link_call(call):
     return ref_of(call.func.value), ref_of(child), static, prefix_of(where), attr == "register_blueprint" and given, call.lineno
 
 
+DJANGO_PATHS = ("path", "re_path", "url")
+
+
+def django_include(call):
+    """The argument of the include(...) a Django path() call routes to, or None when its view is not an include."""
+    view = argument(call, 1, "view")
+    if not (isinstance(view, ast.Call) and call_name(view) == "include"):
+        return None
+    target = argument(view, 0, "arg")
+    if isinstance(target, ast.Tuple) and target.elts and not all(isinstance(e, ast.Call) for e in target.elts):
+        target = target.elts[0]  # include((patterns, app_name))
+    return target
+
+
+def django_included(call):
+    """The path() calls of an inline include([path(...), ...]), or None."""
+    target = django_include(call)
+    if isinstance(target, (ast.List, ast.Tuple)):
+        return [e for e in target.elts if isinstance(e, ast.Call) and call_name(e) in DJANGO_PATHS and e.args]
+    return None
+
+
+def django_entries(call, prefix, rel, files, imports, out):
+    """What a Django path() / re_path() / url() call declares (sweep N10), its route joined to `prefix` the way Django
+    joins them (plain concatenation): ("route", route, line) for a view, ("include", route, URLconf file or None,
+    what is included, line) for an include of another URLconf, ("note", reason, line) for what cannot be read.
+    An inline include([...]) is read in place. A route that is not a string literal is a note, never a guess."""
+    route = literal(call.args[0])
+    if route is None:
+        out.append(("note", "route path is computed", call.lineno))
+        return
+    route = prefix + route
+    target = django_include(call)
+    inline = django_included(call)
+    if target is None:
+        out.append(("route", route, call.lineno))
+    elif inline is not None:
+        for inner in inline:
+            django_entries(inner, route, rel, files, imports, out)
+    elif literal(target) is not None:
+        out.append(("include", route, find_module(files, rel, literal(target)), literal(target), call.lineno))
+    elif isinstance(target, ast.Name) and imports.get(target.id, ("",))[0] == "mod":
+        out.append(("include", route, imports[target.id][1], target.id, call.lineno))
+    elif isinstance(target, ast.Attribute) and target.attr == "urls":  # include(router.urls): DRF, read by drf_items
+        if route.strip("/"):
+            out.append(("note", f"routes of the router included here are listed without the prefix /{route}", call.lineno))
+    else:
+        label = ast.unparse(target) if hasattr(ast, "unparse") else "a computed URLconf"
+        out.append(("include", route, None, label, call.lineno))
+
+
 def python_facts(rel, tree, files):
     """What one parsed Python file declares: imports, apps and routers, route calls, include / mount calls."""
     facts = {"imports": {}, "objects": {}, "routes": [], "links": [], "django": [], "framework": False, "django_urls": False}
-    imports, defined = facts["imports"], []
+    imports, defined, django = facts["imports"], [], []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -1868,8 +2346,12 @@ def python_facts(rel, tree, files):
             for found, key in ((route_call(node, PY_CALLS), "routes"), (link_call(node), "links")):
                 if found:
                     facts[key].append(found)
-        elif isinstance(node, ast.Call) and call_name(node) in ("path", "re_path", "url") and node.args and literal(node.args[0]) is not None:
-            facts["django"].append((f"ANY /{literal(node.args[0])}", node.lineno))
+        elif isinstance(node, ast.Call) and call_name(node) in DJANGO_PATHS and node.args:
+            django.append(node)
+    nested = {id(e) for call in django for e in django_included(call) or []}
+    for call in django:
+        if id(call) not in nested:
+            django_entries(call, "", rel, files, imports, facts["django"])
     for line, name, kind, prefix in sorted(defined):  # one object per name, even when a try and an except both assign it
         facts["objects"].setdefault(name, (kind, prefix, line))
     return facts
@@ -1907,6 +2389,35 @@ def resolve_all(facts, rel, ref):
     link = facts[rel]["imports"].get(ref[1]) if ref and ref[0] == "n" else None
     imported = find_object(facts, link[1], link[2], 0) if link and link[0] == "attr" and first == (rel, ref[1]) else None
     return [t for t in (first, imported) if isinstance(t, tuple)]
+
+
+def python_subcommands(text):
+    """([(name, line)], [(line, reason)]) for the argparse `X.add_parser(...)` calls of a Python file, else None
+    when the file does not parse (the line pattern then reads it).
+
+    The syntax tree sees a call however it is laid out, so `sub.add_parser(\n    "name", ...)` (black / ruff
+    style) gives the item `name`. A name that is not a string literal (`add_parser(name)` in a loop over a
+    registry, an f-string, `"run-" + name`, `*names`, `**spec`) exists only at run time: no item, a note.
+    Comments and strings that mention add_parser are not calls. The line is the one `.add_parser` is on.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    items, notes = [], []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_parser"):
+            continue
+        line = node.func.end_lineno or node.lineno
+        name = argument(node, 0, "name")
+        if name is None and not any(k.arg is None for k in node.keywords):
+            continue  # add_parser() names nothing: argparse refuses it
+        value = literal(name)
+        if value is None:
+            notes.append((line, "command name is computed"))
+        elif value.strip():
+            items.append((value.strip(), line))
+    return sorted(items, key=lambda item: item[1]), sorted(set(notes))
 
 
 def add_python_routes(pyfiles, found, seen, diagnostics):
@@ -1965,6 +2476,22 @@ def add_python_routes(pyfiles, found, seen, diagnostics):
             seen.add(("route", what, rel, line))
             found.append({"kind": "route", "what": what, "where": f"{rel}:{line}", "test": pyfiles[rel][0]})
 
+    included = {}  # Django URLconf file -> [(the file that includes it, route of the include)]
+    for rel, f in sorted(facts.items()):
+        for entry in [] if pyfiles[rel][0] or not f["django_urls"] else f["django"]:
+            if entry[0] == "include" and entry[2] in facts:
+                included.setdefault(entry[2], []).append((rel, entry[1]))
+
+    def django_bases(rel, seen_files=()):
+        """The URL prefixes the routes of a Django URLconf sit under: "/" for one nothing includes (a root URLconf),
+        else the prefix of each include of it, composed up to the root."""
+        if rel in seen_files:
+            return [UNRESOLVED + "/"]
+        if rel not in included:
+            return ["/"]
+        return list(dict.fromkeys(base + route for parent, route in included[rel]
+                                  for base in django_bases(parent, seen_files + (rel,))))
+
     unknown = set()  # apps and routers whose routes are listed without their full prefix
     for rel, f in sorted(facts.items()):
         for ref, methods, path, line in f["routes"]:
@@ -1985,8 +2512,15 @@ def add_python_routes(pyfiles, found, seen, diagnostics):
             for base in bases:
                 for method in methods:
                     add(rel, f"{method} {path_under(base, path)}", line)
-        for what, line in f["django"] if f["django_urls"] else []:
-            add(rel, what, line)
+        for entry in f["django"] if f["django_urls"] else []:
+            if entry[0] == "route":
+                for base in django_bases(rel):
+                    add(rel, f"ANY {base}{entry[1]}", entry[2])
+            elif entry[0] == "note":
+                note(rel, entry[2], "could not determine: " + entry[1])
+            elif entry[2] is None or entry[2] not in facts:
+                note(rel, entry[4], f"could not determine: the URLconf included here ({entry[3]}) is not a module of this "
+                     "project this scan can read; its routes are not listed")
     for key in sorted(unknown):
         kind, own, line = objects[key]
         computed = own is None or any(prefix is None for _, prefix, _ in incoming.get(key, []))
@@ -2145,6 +2679,7 @@ def scan(root, diagnostics=None, state=None, step=None):
             if lines is None:
                 continue
             text = "".join(lines)
+            subcommands = None  # (items, notes) of python_subcommands; None when the line pattern reads add_parser
             dsl = None  # reader of a server route DSL that owns this file's routes; the generic route patterns skip it
             if ext == ".rb" and "routes.draw" in text:
                 dsl = rails_items
@@ -2154,12 +2689,24 @@ def scan(root, diagnostics=None, state=None, step=None):
                 add_api_items(found, seen, diagnostics, rel, is_test, text, [dsl])
             elif ext == ".go":
                 add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [go_items])
+            elif ext in SPRING_EXT:
+                add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [spring_items])
             elif ext == ".cs":
-                masked = blank_comments(text)
+                undecided = []
+                masked = blank_cs_comments(text, undecided)
+                add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda t: ([], undecided)])
                 csfiles[rel] = (is_test, masked, cs_parse(masked))
             elif ext == ".py":
                 pyfiles[rel.replace(os.sep, "/")] = (is_test, text)
                 add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
+                subcommands = python_subcommands(text) if ".add_parser" in text else None
+                for what, number in (subcommands or ([], []))[0]:
+                    if once(("cli", what, rel, number)):
+                        found.append({"kind": "cli", "what": what, "where": f"{rel}:{number}", "test": is_test})
+                for number, reason in [] if is_test else (subcommands or ([], []))[1]:
+                    entry = {"path": f"{rel}:{number}", "reason": "could not determine: " + reason}
+                    if entry not in diagnostics:
+                        diagnostics.append(entry)
             elif ext in (".ts", ".js", ".mjs"):
                 what = nitro_route(root, rel, package_cache)
                 default = re.search(r"^[ \t]*export\s+default\b", text, re.M)
@@ -2167,8 +2714,10 @@ def scan(root, diagnostics=None, state=None, step=None):
                     add_api_items(found, seen, diagnostics, rel, is_test, text,
                                   [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
-                masked = blank_comments(text)
-                readers = [graphql_items, trpc_items, action_items, ws_items] + ([js_items] if ext in JS_ROUTE_EXT else [])
+                undecided = []
+                masked = blank_comments(text, regex=True, notes=undecided)
+                readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
+                    [js_items] if ext in JS_ROUTE_EXT else [])
                 add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
                 if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                     client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
@@ -2192,7 +2741,8 @@ def scan(root, diagnostics=None, state=None, step=None):
                         seen.add(("mcp_tool", tool.group(1), rel))
                         found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
                 for kind, pattern, label in PATTERNS:
-                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern):
+                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern) \
+                            or pattern is ADD_PARSER and subcommands is not None:
                         continue
                     for match in pattern.finditer(line):
                         try:

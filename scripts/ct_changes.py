@@ -13,9 +13,13 @@ Two levels:
   audit inputs a receipt depends on (flows.yaml, case cards, test files, shared
   test helpers). Outside Git it returns None: callers then compare `exact_state`
   on a longer interval.
+- `file_scan(root)` is the same shape outside Git (the size and modification time
+  of each product file and audit input), taken once a change is known, so that
+  `changed_paths` can name the files.
 - `exact_state(root)` is the product fingerprint receipts record plus a digest of
   the audit inputs that make a receipt stale. A flow's `status`, `last_run` and
   `finding` are left out, so a runner writing its result never counts as a change.
+  A file that vanishes while it is read makes it read the tree again.
 
 `changed_paths(before, after)` names the paths whose entry differs between two
 scans. It says what changed, never who changed it.
@@ -26,10 +30,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import (content_digest, identity, own_path, read_registry, run_inputs,  # noqa: E402
-                     support_digest, support_files, tool_output)
+from ct_core import (content_digest, identity, own_path, product_files, read_registry,  # noqa: E402
+                     run_inputs, support_digest, support_files, tool_output)
 
 # Markers in the Git folder while an operation leaves the tree half done.
 GIT_OPERATIONS = ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
@@ -122,11 +127,21 @@ def quick_scan(root):
     entries = _status_entries(root, NESTED_DEPTH)
     if entries is None:
         return None
+    return _scan(root, head.stdout.decode(errors='replace').strip() if head.returncode == 0 else 'none', entries)
+
+
+def file_scan(root):
+    """The shape of quick_scan outside Git: every product file's size and modification time, and the audit
+    inputs'. It reads no content: whether anything changed is for exact_state to say; this names the files."""
+    root = Path(root).resolve()
+    return _scan(root, 'none', {name: _signature(root / name) for name in product_files(root)})
+
+
+def _scan(root, head, entries):
     refs, _ = _registry_refs(root)
     for name in refs:
         entries['audit:' + name] = _signature(root / name)
-    return {'head': head.stdout.decode(errors='replace').strip() if head.returncode == 0 else 'none',
-            'entries': entries}
+    return {'head': head, 'entries': entries}
 
 
 def changed_paths(before, after, root=None):
@@ -182,9 +197,22 @@ def audit_digest(root, registry=None):
     return h.hexdigest()
 
 
+# How often exact_state reads the tree again when a file vanished (or was replaced) while it was read.
+EXACT_ATTEMPTS = 5
+
+
 def exact_state(root):
-    """{'product_sha256', 'audit_sha256'}: the product fingerprint receipts record, and audit_digest."""
-    return {'product_sha256': identity(root)['product_sha256'], 'audit_sha256': audit_digest(root)}
+    """{'product_sha256', 'audit_sha256'}: the product fingerprint receipts record, and audit_digest.
+    A file deleted or replaced between being listed and being read (an editor's temporary file, a build) is
+    an OSError from the reader: the tree is still moving, so it is read again a moment later. Only when it
+    keeps failing is the OSError raised."""
+    for attempt in range(EXACT_ATTEMPTS):
+        try:
+            return {'product_sha256': identity(root)['product_sha256'], 'audit_sha256': audit_digest(root)}
+        except OSError:
+            if attempt == EXACT_ATTEMPTS - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
 
 
 def compare(before, after):

@@ -115,7 +115,7 @@ write the same scenario in your own test tool.
 
 | To check | Step | Know this |
 |---|---|---|
-| a failed request, a lost answer, a slow save, no network | `fail_request`, `drop_response`, `delay_request`, `offline`/`online`, then `clear_faults` | Then assert what was saved (exactly one record, not two). A fault that never matched a request fails the flow. These act in the browser: they do not test server-side timeouts or a crash mid-write. |
+| a failed request, a lost answer, a slow save, a client timeout, no network | `fail_request`, `drop_response`, `delay_request` (longer than the page's own timeout, with `expect_errors`), `offline`/`online`, then `clear_faults` | Then assert what was saved (exactly one record, not two). A fault that never matched a request fails the flow. These act in the browser: they do not test server-side timeouts or a crash mid-write; for a failing or slow outside service use `ct-double.py` response sequences and count its requests. |
 | accessibility of a state (dialog open, error shown) | `accessibility` (axe-core, fails at `serious` unless `impact` says otherwise) | Covers only part of accessibility; keyboard use, focus order and screen readers still need a person. |
 | several people in one journey | `actors: [alice, bob]`, each step names its `actor` | Own browser context each; each still signs in through the product. |
 | a person must be refused | `denied` with `status`, `redirect_to` or `selector` + `value`, and `absent_text` taken from the protected item | `count` of 0 only shows an element is missing. A 403 from CSRF protection is not an ownership check. |
@@ -126,7 +126,7 @@ write the same scenario in your own test tool.
 | a double click on submit | `submit_twice` (optional `expect_status` for a refusal such as `409`) | The step decides nothing: follow it with `count` or `text` (exactly one record, after a reload). Timing is whatever the browser did in that run, so a pass shows that run only. |
 | the Back button, a lost or ended session | `back`, `forward`, `clear_cookies`, `save_cookies` then `restore_cookies` | `back` or `forward` with no app page to go to is not checked. `clear_cookies` empties the browser only; the server session stays. `restore_cookies` needs an earlier `save_cookies` by the same actor with the same label, and tests that the server really ended the session. |
 | a dropdown, a file upload | `select`, `upload` (1 to 5 `files`) | A fixture file must be project-relative and listed in `sandbox_files`. A generated file (`name`, `mime`, `bytes`) is repeating text, not a valid PDF or image, so it tests size, name and declared-type handling, not parsing. |
-| a page that scrolls sideways, a phone layout | `fits`; the flow's `viewports` (1 to 4, `"mobile": true` for a phone) | `fits` compares `scrollWidth` with `clientWidth`: it says nothing about overlap, clipped text or touch-target size. On a mobile viewport a page without a `width=device-width` meta viewport is laid out about 980 pixels wide, so `fits` can pass on a page that is unreadable. Mobile is Chromium emulation, not a real device. |
+| a page that scrolls sideways, a phone layout | `fits`; the flow's `viewports` (1 to 4, `"mobile": true` for a phone) | `fits` compares the document's `scrollWidth` with its `clientWidth`: it says nothing about overlap, clipped text or touch-target size, and misses a box that scrolls sideways inside the page and a page that hides its overflow with `overflow-x: hidden` on both `html` and `body`. On a mobile viewport a page without a `width=device-width` meta viewport is laid out about 980 pixels wide, so `fits` can pass on a page that is unreadable. Mobile is Chromium emulation, not a real device. |
 | signing in once, a password | top-level `sessions` and the flow's `signed_in`; `value_env` on `fill` | Never put a password in `value`. `value_env` names an environment variable (exit 2 if unset) and keeps the secret out of the steps, the report and the trace (the trace stops before that step), but a screenshot or video still shows a secret typed into a plain text field. |
 | data left by earlier journeys | `"isolation": "per_flow"` at the top of the configuration | Restarts the app with an empty `CT_DATA_DIR` for each journey. It resets only what the app keeps under `CT_DATA_DIR`; a database or service outside it is not reset. |
 
@@ -256,7 +256,14 @@ records no assertions: it counts any non-zero exit as caught. `missed` means
 the test exited 0 with the product broken, so that test is not evidence for
 the flow: fix the test. `not_applied` is not a catch. It covers only the faults you listed, runs only `local` flows, and
 changes no status or receipt. If the test talks to a server started from the
-original project, it cannot see the fault (`docs/test-the-tests.md`).
+original project, it cannot see the fault (`docs/test-the-tests.md`). It
+refuses (exit 2) when the test would import the product from the original
+project, for example through a `pip install -e` in the test's virtualenv, also
+one outside the project: uninstall the product from that environment and have
+the test import it from its working directory (`python3 -m pytest` from the
+project root, or `env PYTHONPATH=src`); a non-editable install does not help.
+`cannot_tell` means it could not rule that out for the interpreter the test
+uses, so the result is neither caught nor missed.
 
 ## Tests the project already has: `ct-adopt.py`
 

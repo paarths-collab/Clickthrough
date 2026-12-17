@@ -58,11 +58,21 @@ these exit 2.
 `init` refuses to overwrite a file. Configure `start` as an argument array,
 `base_url` as an unused `http://127.0.0.1:PORT`, and a `/health` endpoint returning
 200. The runner starts a fresh process, rejects an occupied port, and terminates
-the process group afterward. Use `CT_DATA_DIR` for disposable runtime storage.
+the process group afterward: SIGTERM, then SIGKILL for anything still running
+after 3 seconds, and it waits until the whole group has exited, so a server
+started by a wrapper such as `npm run` or `sh -c` is stopped too. The same
+happens when the run is stopped with Ctrl-C, SIGTERM or SIGHUP; the run is then
+recorded as `error`, not as a result. Under `ct.py run`, a stop or `--timeout`
+gives the check 10 seconds to stop its app before it is killed, and an app the
+check could not stop is then stopped by the runner (it carries the run's
+`CT_OWNER_TOKENS` token, which the app's minimal environment keeps). When the
+check could not run (the app did not start, the browser failed), the reason is
+printed as well as recorded in the report. Use `CT_DATA_DIR` for disposable runtime storage.
 The app receives a minimal environment, without inherited API/database credentials.
 Local mode still has host filesystem/network access: use only trusted code.
 
-Each flow has a unique `id`, a `title`, an optional `viewport` (or `viewports`,
+Each flow has a unique `id` (letters, digits, `-` and `_`; `data` is reserved for
+the app's data folder), a `title`, an optional `viewport` (or `viewports`,
 see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 
 | Action | Fields | What it does |
@@ -88,7 +98,7 @@ see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 | `online` | none | Bring the browser back online |
 | `fail_request` | `method`, `path`, optional `expect_errors`, `times` | Fail matching requests before they reach the server, until `clear_faults` |
 | `drop_response` | `method`, `path`, optional `expect_errors`, `times` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
-| `delay_request` | `method`, `path`, `ms` (1 to 10000), optional `times` | Hold matching requests for `ms` before they continue, until `clear_faults` |
+| `delay_request` | `method`, `path`, `ms` (1 to 10000), optional `expect_errors`, `times` | Hold matching requests for `ms` before they continue, until `clear_faults`. A request the page gives up on while it is held (its own timeout) is not sent on |
 | `error_response` | `method`, `path`, `status` (408, 429, 500, 502, 503 or 504), optional `expect_errors`, `times` | Answer matching requests with that status, without contacting the server, until `clear_faults` |
 | `clear_faults` | none | Remove every `fail_request`, `drop_response`, `delay_request` and `error_response` fault |
 | `denied` | `path`, and `status` (400-599), `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element. Follow a denied write with the owner checking the data is unchanged |
@@ -160,13 +170,30 @@ Playwright's mobile emulation for that run: touch input and mobile viewport
 rules (`is_mobile`, `has_touch`). It is Chromium emulating a phone, not a real
 device or a real mobile browser.
 
-`fits` fails when the document is wider than the viewport, naming both widths.
-It is the check for the commonest responsive defect, a page that scrolls
-sideways; it says nothing about overlap, clipped text or touch-target size
-(`usable` checks that one element can be reached). On a `mobile` viewport a page
+`fits` fails when the document is wider than the viewport, naming both widths:
+it compares `document.documentElement.scrollWidth` with `clientWidth` once, at
+that step. It is the check for the commonest responsive defect, a page that
+scrolls sideways; it says nothing about overlap, clipped text or touch-target
+size, and does not see a box that scrolls sideways inside the page or content
+pushed off the left edge (`usable` checks that one element can be reached). On a `mobile` viewport a page
 without `<meta name="viewport" content="width=device-width">` is laid out about
 980 pixels wide and then scaled down, so `fits` can pass on a page that is
-unreadable on a phone.
+unreadable on a phone. `fits` is also defeated by
+`html, body { overflow-x: hidden }`: with overflow hidden on both, the document
+measures as wide as the screen and the step passes while content is cut off.
+
+`examples/responsive/` runs two journeys at desktop, tablet and phone sizes (a
+sideways-scrolling toolbar and a hidden Save button, both planted for the phone
+only), plus a control page with no `width=device-width` meta viewport:
+
+```bash
+.venv/bin/python examples/responsive/verify_demo.py
+```
+
+Expected result: the two phone defects fail and the five other results pass
+(the same journeys at desktop and tablet, and the control laid out 980 pixels
+wide), then all seven pass in the corrected variant. Each screen size is a
+separate result. See [demos](demos.md#screen-sizes-examplesresponsive).
 
 ## Keyboard, duplicate submit and signed-in sessions
 
@@ -196,7 +223,9 @@ does nothing, as for a person. The step itself never decides the result: follow
 it with a `count` or `text` check, such as "exactly one note exists" after a
 reload. Without one the flow gets a warning. If your server refuses the second
 request, declare its status with `expect_status` (for example `409`): one such
-response and its console message are then expected, and a second one is not.
+response to a request sent during this step, and its console message, are then
+expected, and a second one is not. The answer may arrive while a later step runs;
+an error that answers a request a later step sent is still an error.
 The timing of the two clicks is whatever the browser does in that run, so a
 pass shows this run only.
 
@@ -362,6 +391,8 @@ are marked `expected_by` in `events.json`, never removed:
 - the exact request a `fail_request` or `drop_response` fault failed, and the
   browser's own "Failed to load resource: net::ERR_..." console message for it,
   one message per failed request;
+- the exact request a `delay_request` fault was holding when the page gave up on
+  it (a client timeout that aborts the request, `net::ERR_ABORTED`);
 - the response an `error_response` fault itself sent, matched by the request it
   answered, and the browser's "Failed to load resource: the server responded with
   a status of ..." console message for it, one message per injected response;
@@ -409,6 +440,20 @@ half-written by a real crash. `delay_request` holds the request before the serve
 sees it, so it does not make the server itself slow. Your own assertions (for
 example "exactly one record exists") are what decide the result.
 
+**Timeouts.** A `delay_request` longer than the page's own request timeout tests
+how the page recovers when the server does not answer in time: declare the page's
+message in `expect_errors`, then assert what it shows and what was saved. A request
+the page abandons while it is held is not sent on, so this models a request that
+never reached the server, not one the server handled late. `ms` is at most 10000,
+so a client timeout longer than about 9 seconds cannot be reached this way. For a
+slow or failing outside service behind your server (a provider that answers 429,
+disconnects, or answers after your server's own client timeout), point the server
+at `ct-double.py` with a response sequence (`docs/service-doubles.md`); the
+`examples/bad-day/` invite flows do this for a provider that answers 429 once
+(they do not demonstrate a disconnect or a server-side client timeout). A delayed
+request that the page waits for is sent on, and if it then fails at the server
+that failure is still an unexpected error.
+
 **Accessibility.** `accessibility` runs [axe-core](https://github.com/dequelabs/axe-core)
 4.10.3 against the current page state, so run it after opening a dialog or
 reaching an error state to check that state. It fails on violations at or above
@@ -436,18 +481,23 @@ accessibility step.
 
 A runnable example with seeded defects is in `examples/bad-day/` (a save that
 creates a duplicate record when the response is lost and retried, an unlabelled
-field and unnamed button in a dialog, a slow save with no progress message, and
-a double-clicked Save that creates two records), plus controls, one of which
-injects a single 503 and retries:
+field and unnamed button in a dialog, a slow save with no progress message, a
+double-clicked Save that creates two records, and five invite defects whose
+outbound email and webhook are counted at a `ct-double.py` the app starts: a
+double-clicked invite sends two emails, a webhook answered 429 once makes the whole
+invite run twice, a failed request offers no Retry, a request with no client
+timeout leaves the page waiting, and an app restart loses an invite that was
+already sent), plus controls, one of which injects a single 503 and retries:
 
 ```bash
 .venv/bin/python examples/bad-day/verify_demo.py
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the four seeded defects fail, the four control flows pass (one
-of them operates the settings dialog from the keyboard alone), then all eight
-pass in the corrected variant.
+Expected result: the nine seeded defects fail, the four control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all 13
+pass in the corrected variant, with exactly one invite email and one successful
+webhook per invite recorded by the double.
 
 ## Multi-user, permission, concurrency and time checks
 
@@ -455,13 +505,14 @@ pass in the corrected variant.
 opened by URL must be a real denial (status and absent content, not a missing
 element), a change becomes visible to a teammate after reload, two simultaneous
 saves must not both win, a session-expiry warning appears when the browser
-clock is moved forward, and signing out must end the session on the server:
+clock is moved forward, signing out must end the session on the server, and
+access an admin removes mid-journey must be refused on the user's next request:
 
 ```bash
 .venv/bin/python examples/multi-user/verify_demo.py
 ```
 
-Expected result: four seeded defects fail and the control passes, then all five
+Expected result: five seeded defects fail and the control passes, then all six
 pass in the corrected variant. Clock steps move the browser clock only; an
 assertion that follows a request made after the clock moved is flagged "browser
 clock only". See [multi-user.md](multi-user.md) for every field and limit.
@@ -800,6 +851,7 @@ product. Messages for 1 and 2 go to standard error and start with `Clickthrough:
 | `check` | the `--output` folder is not empty | 2 |
 | `check` | under `ct.py run` without `--flow`, or with another flow's ID | 2 |
 | `check` | unknown option | 2 |
+| `check` | stopped by Ctrl-C, SIGTERM or SIGHUP before it finished | 2 |
 | `init` | the file was created | 0 |
 | `init` | the file already exists | 2 |
 | `verify` | the run passed and every artifact matches its hash | 0 |
@@ -893,7 +945,9 @@ protects `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml`,
 `.clickthrough/bugs.yaml`, `.clickthrough/bin`, `.clickthrough/baselines`,
 `clickthrough-tests`, `userflow-tests`, `clickthrough.json` and
 `.github/workflows` by default, and keeps `.clickthrough/history.jsonl`
-append-only; `--path` adds more.
+append-only; `--path` adds more. In `flows.yaml` the results a run records
+(`status` set to `pass` or `fail`, `last_run`, `finding`) are not flagged; any
+other change to it is.
 The `protected-paths` job of the CI template (`.clickthrough/templates/ci-github.yml`) runs the base revision's
 copy on every pull request: see "Protected paths" in
 [pull requests](pull-requests.md).

@@ -289,12 +289,65 @@ class LedgerTests(GuardTestCase):
         write(self.root, LEDGER, LINES[0] + LINES[1].rstrip('\n') + 'tail\n')
         self.assertEqual(self.guard('--base', 'HEAD').returncode, 1)
 
-    def test_a_new_ledger_is_not_flagged(self):
+    def test_a_ledger_added_where_the_base_has_none_is_flagged(self):
+        # Every line of an added ledger is new; a fabricated one could claim facts no receipt showed.
+        self.installed_project()
+        write(self.root, LEDGER, ''.join(LINES))
+        result = self.guard('--base', 'HEAD')                       # untracked, not ignored
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(LEDGER + ' (not present at the base)', result.stdout)
+        self.assertIn('A\t' + LEDGER, result.stdout)
+        self.commit()                                               # committed by the pull request
+        result = self.guard('--base', 'HEAD~1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('A\t' + LEDGER, result.stdout)
+
+    def test_an_ignored_ledger_that_is_not_in_the_base_is_not_flagged(self):
+        write(self.root, '.gitignore', '/.clickthrough/history.jsonl\n')
         self.installed_project()
         write(self.root, LEDGER, ''.join(LINES))
         result = self.guard('--base', 'HEAD')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(LEDGER + ' (not present at the base)', result.stdout)
+
+    def fresh_clone(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        clone = Path(work.name).resolve() / 'clone'
+        git(work.name, 'clone', '-q', self.root.as_uri(), str(clone))
+        return clone
+
+    def test_an_unchanged_ledger_under_eol_crlf_is_not_flagged(self):
+        # Sweep N39: the checkout writes CRLF, the base blob holds LF. Both sides must be read the same way.
+        write(self.root, '.gitattributes', '* text=auto eol=crlf\n')
+        self.ledger_project()
+        clone = self.fresh_clone()
+        self.assertIn(b'\r\n', (clone / LEDGER).read_bytes())    # the fixture really converts
+        result = self.guard('--base', 'HEAD', cwd=clone)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(clone / LEDGER, 'ab') as handle:
+            handle.write(b'{"key": "c", "status": "pass"}\r\n')
+        result = self.guard('--base', 'HEAD', cwd=clone)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (clone / LEDGER).write_bytes(LINES[1].replace('\n', '\r\n').encode())   # the failing line removed
+        result = self.guard('--base', 'HEAD', cwd=clone)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\t' + LEDGER, result.stdout)
+
+    def test_an_unchanged_ledger_under_a_smudge_filter_is_not_flagged(self):
+        write(self.root, '.gitattributes', '*.jsonl filter=upper\n')
+        self.ledger_project()
+        clone = self.fresh_clone()
+        git(clone, 'config', 'filter.upper.smudge', 'tr a-z A-Z')
+        git(clone, 'config', 'filter.upper.clean', 'tr A-Z a-z')
+        (clone / LEDGER).unlink()
+        git(clone, 'checkout', '--', LEDGER)
+        self.assertIn(b'"KEY"', (clone / LEDGER).read_bytes())       # the fixture really smudges
+        result = self.guard('--base', 'HEAD', cwd=clone)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (clone / LEDGER).write_text(LINES[1].upper())
+        result = self.guard('--base', 'HEAD', cwd=clone)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
     def test_a_base_ledger_that_cannot_be_read_is_unverified_not_absent(self):
         # A blobless clone whose remote is gone has the base tree but not the base ledger's

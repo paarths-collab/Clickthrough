@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -499,6 +500,140 @@ class MutateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('loads code from the original project', result.stderr)
         self.assert_original_unchanged()
+
+    def write_outside_venv_with_editable_install(self, finder=False):
+        """A virtualenv OUTSIDE the project whose editable install puts the ORIGINAL project's src on the import
+        path, and a test that imports the product the way an installed package is imported."""
+        venv = Path(self.tmp.name) / 'outside-venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True)
+        python = venv / 'bin' / 'python'
+        site = Path(subprocess.run([str(python), '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'],
+                                   capture_output=True, text=True, check=True).stdout.strip())
+        (self.project / 'src').mkdir()
+        (self.project / 'src' / 'app.py').write_text(APP)
+        (self.project / 'app.py').unlink()
+        if finder:
+            # How setuptools writes a modern editable install: a .pth that only imports a finder module,
+            # whose MAPPING names the original source.
+            (site / '__editable___product_0_finder.py').write_text(
+                'import importlib.util, sys\n'
+                f'MAPPING = {{"app": {str(self.project / "src" / "app.py")!r}}}\n'
+                'class Finder:\n'
+                '    @staticmethod\n'
+                '    def find_spec(name, path=None, target=None):\n'
+                '        if name in MAPPING:\n'
+                '            return importlib.util.spec_from_file_location(name, MAPPING[name])\n'
+                'def install():\n    sys.meta_path.append(Finder)\n')
+            (site / '__editable__.product-0.pth').write_text('import __editable___product_0_finder; '
+                                                             '__editable___product_0_finder.install()\n')
+        else:
+            (site / 'product.pth').write_text(str(self.project / 'src') + '\n')
+        (self.project / 'clickthrough-tests/F001.py').write_text(GOOD_TEST.replace('sys.path.insert(0, os.getcwd())\n', ''))
+        self.before = identity(self.project)
+        self.app_before = (self.project / 'src/app.py').read_bytes()
+        faults = self.faults([{'id': 'M001', 'description': 'saving stops persisting', 'expect_caught_by': ['F001'],
+                               'file': 'src/app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}])
+        return venv, faults
+
+    def test_outside_virtualenv_with_editable_install_is_refused_not_reported_missed(self):
+        venv, faults = self.write_outside_venv_with_editable_install()
+        result, report = self.run_tool(faults, ['F001'], command=[str(venv / 'bin' / 'python'), '{test_file}'])
+        self.assertIsNone(report, report and json.dumps(report['faults'])[:500])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('cannot check faults honestly', result.stderr)
+        self.assertIn('product.pth -> src', result.stderr)
+        # The remedy names what works, not a non-editable install, which loads an unplanted copy too.
+        self.assertIn('pip uninstall', result.stderr)
+        self.assertIn('env PYTHONPATH=src', result.stderr)
+        self.assertIn('non-editable install does not help', result.stderr)
+        self.assertNotIn('Use a non-editable install', result.stderr)
+        # Through `env NAME=VALUE` and through a console script whose #! line runs that interpreter.
+        script = venv / 'bin' / 'run-flow'
+        script.write_text(f'#!{venv / "bin" / "python"}\nimport runpy, sys\nrunpy.run_path(sys.argv[1], run_name="__main__")\n')
+        script.chmod(0o755)
+        for command in (['env', 'CT_EXAMPLE=1', str(venv / 'bin' / 'python'), '{test_file}'], [str(script), '{test_file}']):
+            result, report = self.run_tool(faults, ['F001'], command=command)
+            self.assertEqual(result.returncode, 2, (command, result.stderr))
+            self.assertIn('product.pth -> src', result.stderr)
+        # A bare name is looked up on PATH, as the test run looks it up.
+        with mock_env(PATH=str(venv / 'bin') + os.pathsep + os.environ['PATH']):
+            result, report = self.run_tool(faults, ['F001'], command=['python', '{test_file}'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('product.pth -> src', result.stderr)
+        self.assert_original_unchanged()
+
+    def test_outside_virtualenv_editable_finder_is_refused(self):
+        venv, faults = self.write_outside_venv_with_editable_install(finder=True)
+        result, report = self.run_tool(faults, ['F001'], command=[str(venv / 'bin' / 'python'), '{test_file}'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('__editable___product_0_finder.py -> src/app.py', result.stderr)
+        self.assert_original_unchanged()
+
+    def test_unfollowable_command_with_leaking_python_on_path_reports_cannot_tell_not_missed(self):
+        venv, faults = self.write_outside_venv_with_editable_install()
+        with mock_env(PATH=str(venv / 'bin') + os.pathsep + os.environ['PATH']):
+            result, report = self.run_tool(faults, ['F001'], command=['sh', '-c', 'exec python3 "$1"', 'sh', '{test_file}'])
+        self.assertEqual(report['status'], 'complete', result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'cannot_tell')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(any('reported as cannot_tell' in w and 'product.pth -> src' in w for w in report['warnings']),
+                        report['warnings'])
+        self.assertIn('F001 cannot tell', result.stderr)
+        self.assert_original_unchanged()
+
+    def write_interpreter_that_cannot_be_asked(self):
+        """A `python` that runs test files but fails when asked where it imports from (`-c`)."""
+        bin_dir = Path(self.tmp.name) / 'unaskable-bin'
+        bin_dir.mkdir()
+        python = bin_dir / 'python'
+        python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then exit 3; fi\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+        return python
+
+    def test_interpreter_that_cannot_be_asked_reports_cannot_tell_even_with_clean_python_on_path(self):
+        # The python3/python on PATH (this test's own interpreter) load nothing from the project; ct-mutate must
+        # not ask them in place of the interpreter the test really runs, whose site folders it could not see.
+        python = self.write_interpreter_that_cannot_be_asked()
+        faults = self.faults([{**SAVE_FAULT, 'expect_caught_by': ['F002']}])
+        result, report = self.run_tool(faults, ['F002'], command=[str(python), '{test_file}'])
+        self.assertEqual(report['status'], 'complete', result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F002']['result'], 'cannot_tell')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        warning = next((w for w in report['warnings'] if 'could not ask the test interpreter' in w), None)
+        self.assertIsNotNone(warning, report['warnings'])
+        self.assertIn('not asked instead', warning)
+        self.assertIn('A missed result is reported as cannot_tell.', warning)
+        self.assertIn('pip uninstall', warning)
+        self.assertNotIn('.;', warning)
+        self.assertIn('cannot_tell', report['caught_means'])
+        self.assert_original_unchanged()
+
+    def test_caught_means_explains_cannot_tell(self):
+        for extra in ((), ('--exit-code-only',)):
+            result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'], *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('cannot_tell replaces missed', report['caught_means'], extra)
+            self.assertIn('could not ask it where it imports from', report['caught_means'], extra)
+
+    def test_docs_say_an_interpreter_that_cannot_be_asked_always_gives_cannot_tell(self):
+        # Docs and code must agree: an identified interpreter that cannot be asked is not replaced by PATH's python.
+        doc = (ROOT / 'docs/test-the-tests.md').read_text()
+        row = next(line for line in doc.splitlines() if line.startswith('| `cannot_tell`'))
+        self.assertIn('could not ask it where it imports from (always `cannot_tell`', row)
+        self.assertNotIn('or that interpreter could not be asked', row)
+        self.assertNotIn('or that interpreter cannot be asked, ct-mutate asks', ' '.join(doc.split()))
+        docstring = ' '.join(SCRIPT.read_text().split('"""')[1].split())
+        self.assertIn('could not ask it where it imports from (always cannot_tell', docstring)
+        self.assertNotIn('(or that interpreter could not be asked)', docstring)
+
+    def test_clean_outside_virtualenv_is_not_refused(self):
+        venv = Path(self.tmp.name) / 'clean-venv'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True)
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'],
+                                       command=[str(venv / 'bin' / 'python'), '{test_file}'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'caught')
+        self.assertEqual(report['warnings'], [])
 
     def test_workspace_link_and_project_path_entries_are_refused(self):
         (self.project / 'packages/ui').mkdir(parents=True)

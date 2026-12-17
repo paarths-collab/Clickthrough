@@ -1,6 +1,7 @@
 """Synthetic loopback demo for multi-user and time checks. --fixed enables corrections; never use as a real service.
 
-Three synthetic users: alice and carol are on team "acme", bob is on team "globex". Signing in is a bare
+Five synthetic users: alice, carol, erin and dana are on team "acme", bob is on team "globex". dana is acme's admin
+and can remove a member's access on /admin; everyone else is a member. Signing in is a bare
 /login?as=NAME link that sets a session cookie, or the form on /login with the fixed synthetic passphrase below:
 an illustration, not a real authentication implementation.
 
@@ -9,10 +10,13 @@ Seeded defects in the default (broken) mode:
   2. Lost update: two people saving the same note at once both "win"; the second silently overwrites the first.
   3. The page never warns that the session is about to expire; it only says so once it has.
   4. Signing out only removes the browser's cookie; the server keeps accepting the old session.
+  5. Removing a member's access does not affect a session that is already signed in: the server checks the role
+     copied into the session at sign-in, not the member's current role.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
 import json
+import os
 import secrets
 import sys
 import threading
@@ -20,14 +24,16 @@ import time
 from urllib.parse import urlparse, parse_qs
 
 fixed = '--fixed' in sys.argv
-TEAMS = {'alice': 'acme', 'carol': 'acme', 'bob': 'globex'}
+TEAMS = {'alice': 'acme', 'carol': 'acme', 'bob': 'globex', 'erin': 'acme', 'dana': 'acme'}
+ROLES = {name: 'member' for name in TEAMS} | {'dana': 'admin'}   # None once an admin removes the member's access
 SESSION_MS = 15 * 60 * 1000
 # Not a secret: a fixed value so the demo can show a credential that is read from the environment by the check.
 PASSPHRASE = 'synthetic-demo-passphrase'
 lock = threading.Lock()
 sessions = {}
 notes = {n: {'team': 'acme', 'text': text, 'version': 1, 'revisions': [text]}
-         for n, text in ((1, 'Acme salary review: confidential'), (2, 'Weekly agenda'), (3, 'Launch plan'))}
+         for n, text in ((1, 'Acme salary review: confidential'), (2, 'Weekly agenda'), (3, 'Launch plan'),
+                                (4, 'Q3 budget: draft'))}
 
 STYLE = '<style>body{font:20px system-ui;margin:40px;max-width:700px;color:#111;background:#fff}textarea,button{font:inherit;padding:10px}li{margin:10px 0}</style>'
 # Session timer. The expiry is counted from page load in the page's own clock, so a test can move it with clock steps.
@@ -83,11 +89,25 @@ class Handler(BaseHTTPRequestHandler):
                 return value
         return None
 
-    def user(self):
+    def session(self):
         session = sessions.get(self.token())
         if session and time.time() * 1000 - session['since'] < SESSION_MS:   # the server enforces real time
-            return session['user']
+            return session
         return None
+
+    def user(self):
+        session = self.session()
+        return session['user'] if session else None
+
+    def role(self):
+        """fixed: the member's current role. broken: the role copied into the session at sign-in."""
+        session = self.session()
+        return ROLES.get(session['user']) if fixed else session['role']
+
+    def sign_in(self, name):
+        token = secrets.token_hex(16)
+        sessions[token] = {'user': name, 'since': time.time() * 1000, 'role': ROLES.get(name)}
+        return ('Set-Cookie', f'sid={token}; Path=/; HttpOnly; SameSite=Lax')
 
     def login_page(self, error=''):
         links = ''.join(f'<li><a href="/login?as={n}">{n} ({t})</a></li>' for n, t in TEAMS.items())
@@ -97,15 +117,31 @@ class Handler(BaseHTTPRequestHandler):
         return page('Sign in', f'<h1>Sign in</h1><p>Synthetic demo · no real accounts</p><ul>{links}</ul>{form}')
 
     def do_POST(self):
-        if urlparse(self.path).path != '/login':
+        path = urlparse(self.path).path
+        if path not in ('/login', '/admin/revoke'):
             return self.send(404, '{}', 'application/json')
         form = parse_qs(self.rfile.read(int(self.headers.get('Content-Length', 0))).decode())
         name = form.get('name', [''])[0]
+        if path == '/admin/revoke':
+            admin = self.user()
+            if not admin:
+                return self.send(302, '', headers=[('Location', '/login')])
+            if self.role() != 'admin' or TEAMS.get(name) != TEAMS[admin] or name == admin:
+                return self.send(403, page('Not allowed', '<h1>Not allowed</h1>', admin))
+            with lock:
+                ROLES[name] = None
+            return self.send(303, '', headers=[('Location', f'/admin?removed={name}')])
         if name not in TEAMS or form.get('passphrase', [''])[0] != PASSPHRASE:
             return self.send(200, self.login_page('Wrong name or passphrase'))
-        token = secrets.token_hex(16)
-        sessions[token] = {'user': name, 'since': time.time() * 1000}
-        self.send(303, '', headers=[('Location', '/'), ('Set-Cookie', f'sid={token}; Path=/; HttpOnly; SameSite=Lax')])
+        self.send(303, '', headers=[('Location', '/'), self.sign_in(name)])
+
+    def admin_page(self, user, removed):
+        rows = ''.join(f'<li>{n} ({ROLES[n] or "no access"}) <form method="post" action="/admin/revoke" style="display:inline">'
+                       f'<input type="hidden" name="name" value="{n}"><button id="revoke-{n}">Remove access</button></form></li>'
+                       for n, t in TEAMS.items() if t == TEAMS[user] and n != user)
+        status = f"Removed {html.escape(removed)}'s access" if removed in TEAMS else ''
+        return page('Members', f'<h1>{TEAMS[user]} members</h1><ul id="members">{rows}</ul>'
+                               f'<p id="status" role="status">{status}</p>', user)
 
     def note_for(self, user, number):
         note = notes.get(number)
@@ -120,9 +156,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/login':
             name = parse_qs(url.query).get('as', [''])[0]
             if name in TEAMS:
-                token = secrets.token_hex(16)
-                sessions[token] = {'user': name, 'since': time.time() * 1000}
-                return self.send(302, '', headers=[('Location', '/'), ('Set-Cookie', f'sid={token}; Path=/; HttpOnly; SameSite=Lax')])
+                return self.send(302, '', headers=[('Location', '/'), self.sign_in(name)])
             return self.send(200, self.login_page())
         if url.path == '/logout':
             if fixed:
@@ -131,6 +165,12 @@ class Handler(BaseHTTPRequestHandler):
         user = self.user()
         if not user:
             return self.send(302, '', headers=[('Location', '/login')])
+        if not self.role():
+            return self.send(403, page('Access removed', '<h1>Access removed</h1><p>Your access to this team was removed.</p>', user))
+        if url.path == '/admin':
+            if self.role() != 'admin':
+                return self.send(403, page('Not allowed', '<h1>Not allowed</h1>', user))
+            return self.send(200, self.admin_page(user, parse_qs(url.query).get('removed', [''])[0]))
         if url.path == '/':
             mine = ''.join(f'<li><a href="/notes/{n}">{html.escape(x["text"])}</a></li>' for n, x in notes.items()
                            if x['team'] == TEAMS[user])
@@ -154,6 +194,8 @@ class Handler(BaseHTTPRequestHandler):
         user = self.user()
         if not user:
             return self.send(401, '{"error": "sign in"}', 'application/json')
+        if not self.role():
+            return self.send(403, '{"error": "access removed"}', 'application/json')
         if not (url.path.startswith('/api/notes/') and url.path[11:].isdigit()):
             return self.send(404, '{}', 'application/json')
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
@@ -168,4 +210,5 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, '{}', 'application/json')
 
 
-ThreadingHTTPServer(('127.0.0.1', 4320), Handler).serve_forever()
+# CT_DEMO_PORT lets tests/test_multi_user_demo.py run the app on a free port; the journeys use 4320.
+ThreadingHTTPServer(('127.0.0.1', int(os.environ.get('CT_DEMO_PORT', '4320'))), Handler).serve_forever()

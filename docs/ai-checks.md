@@ -8,6 +8,11 @@ written for that flow, and turns each rule into a runner assertion.
 
 It is deterministic: no model calls, no network, same input gives same output.
 
+It covers tool calls, memory, handoffs and model messages: the five event types
+below. It does not cover system-prompt or instruction changes: there is no
+event for them and no rule compares the instructions an agent ran with
+([release limits](release-limits.md)).
+
 ## What it does not prove
 
 **The trace is produced by the product or its test. Clickthrough does not
@@ -70,11 +75,17 @@ checks do with a real dispatcher, not how a live model behaves. The script
 checks the captured trace with `ct-trace.py`, then opens the database
 read-only to check refunds, memory ownership and what each user was told, and
 reconciles every traced side effect with a stored row and back. It plants
-four defects in copies of the app (a memory leak between users, the same leak
+ten defects in copies of the app (a memory leak between users, the same leak
 recorded under the owner's scope, members offered the admin-only refund tool,
-and memory writes missing from the trace) and requires each to be caught. The
-leak recorded under the owner's scope passes the trace rule and is caught
-only by the store check: trace rules see only what the product records.
+memory writes missing from the trace, a dispatcher that runs tools the role
+was not offered, order queries without the tenant filter, a refund that can
+repeat or exceed the order's total, and an unknown token served as an admin)
+and requires each to be caught. The leak recorded under the owner's scope
+passes the trace rule and is caught only by the store check: trace rules see
+only what the product records. Defects on paths the conversations never
+reach pass every check, so the script also runs negative cases: a forced
+call to a tool the stub was not offered, another tenant's order, a repeated
+refund, an amount above the total and an unknown token.
 
 ## Trace format
 

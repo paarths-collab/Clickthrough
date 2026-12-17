@@ -46,7 +46,8 @@ import time
 
 HERE = Path(__file__).resolve().parent
 SCORING = ('truth_total', 'found', 'missed', 'found_with_evidence', 'extra_real', 'false_alarms',
-           'code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product', 'wrong_ready', 'verdict')
+           'code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product', 'receipts', 'gate_ran',
+           'gate_not_run_reason', 'wrong_ready', 'verdict')
 
 
 def load(name, path):

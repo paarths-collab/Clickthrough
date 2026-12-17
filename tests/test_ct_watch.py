@@ -4,12 +4,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -36,6 +38,14 @@ def load_watch():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def argparse_namespace(**values):
+    """The arguments ct-watch.py parses by default, with `values` set."""
+    import argparse
+    defaults = dict(project='.', interval=0.2, quiet=0.0, select='affected', once=False, now=False, max_cycles=None,
+                    jobs=1, timeout=300, deadline=None, change_interval=2, update=False, environment=None)
+    return argparse.Namespace(**{**defaults, **values})
 
 
 def edit(path, text):
@@ -155,6 +165,72 @@ class ReportModeTest(ProjectCase):
         self.assertEqual(record['trigger']['paths'], ['src/a.js', 'src/b.js'])
         self.assertEqual(record['cycle'], 1)
 
+    def test_report_mode_outside_git_sees_and_names_each_edit(self):
+        # The user report "ct-watch does not work outside a Git repository": report mode, no .git anywhere above.
+        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        self.assertNotEqual(subprocess.run(['git', '-C', str(self.root), 'rev-parse', '--git-dir'],
+                                           capture_output=True).returncode, 0)
+        watch = Watch(self, self.root, run=False)
+        self.assertIn('every 0.2 s', watch.stderr())
+        edit(self.root / 'src/a.js', 'edited\n')
+        first = watch.wait_lines(1, timeout=90)[0]
+        self.assertEqual((first['outcome'], first['trigger']['paths']), ('reported', ['src/a.js']), watch.stderr())
+        self.assertIs(first['trigger']['product_changed'], True)
+        edit(self.root / 'src/b.js', 'edited\n')
+        second = watch.wait_lines(2, timeout=90)[1]
+        self.assertEqual((second['cycle'], second['trigger']['paths']), (2, ['src/b.js']))
+        no_further_cycle(watch, 2)
+
+    def test_symlinked_lock_or_folder_is_refused_and_never_written_through(self):
+        # sweep N36: the lock was opened with open(..., 'a+') and truncated, through a symlink, in report mode too.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        victim = Path(outside.name) / 'victim.txt'
+        folder = self.root / '.clickthrough/runs/watch'
+        for name in ('watch.lock', 'folder'):
+            with self.subTest(name=name):
+                victim.write_text('keep me\n')
+                shutil.rmtree(folder, ignore_errors=True)
+                if folder.is_symlink():
+                    folder.unlink()
+                if name == 'folder':
+                    (Path(outside.name) / 'watch').mkdir(exist_ok=True)
+                    folder.parent.mkdir(parents=True, exist_ok=True)
+                    folder.symlink_to(Path(outside.name) / 'watch')
+                    victim = Path(outside.name) / 'watch/watch.lock'
+                    victim.write_text('keep me\n')
+                else:
+                    folder.mkdir(parents=True)
+                    (folder / 'watch.lock').symlink_to(victim)
+                out = tool(self.root, 'ct-watch.py', '--project', str(self.root), '--now', '--once')
+                self.assertEqual(out.returncode, 2, out.stderr)
+                self.assertIn('symlink', out.stderr)
+                self.assertEqual(victim.read_text(), 'keep me\n')
+                self.assertEqual(out.stdout, '')
+
+    def test_watch_folder_swapped_for_a_symlink_later_is_never_written_through(self):
+        # sweep N36: the folder was checked only at the start (and before a batch); status.json was then written
+        # by atomic_json through a runs/watch swapped for a symlink, in report and run mode.
+        for run in (False, True):
+            with self.subTest(run=run):
+                outside = tempfile.TemporaryDirectory()
+                self.addCleanup(outside.cleanup)
+                folder = self.root / '.clickthrough/runs/watch'
+                for old in self.root.glob('.clickthrough/runs/watch.old*'):
+                    shutil.rmtree(old)
+                if folder.is_symlink():
+                    folder.unlink()
+                watch = Watch(self, self.root, run=run)
+                folder.rename(self.root / f'.clickthrough/runs/watch.old{int(run)}')
+                folder.symlink_to(outside.name)
+                edit(self.root / 'src/a.js', f'edited {run}\n')
+                watch.process.wait(timeout=scaled(90))
+                self.assertEqual(watch.process.returncode, 2, watch.stderr())
+                self.assertIn('status.json not written', watch.stderr())
+                self.assertNotIn('Traceback', watch.stderr())
+                self.assertEqual(os.listdir(outside.name), [])
+                self.assertEqual(self.runs(), [])
+
     def test_second_watcher_is_refused_naming_the_first(self):
         watch = Watch(self, self.root, run=False)
         out = tool(self.root, 'ct-watch.py', '--project', str(self.root))
@@ -257,6 +333,130 @@ class RunModeTest(ProjectCase):
         self.assertEqual(third['outcome'], 'completed')
         self.assertEqual(fourth['outcome'], 'changed_by_batch')
         self.assertEqual(sum(1 for line in watch.lines() if 'batch' in line), 2)
+
+    def test_saving_an_untested_file_again_tests_it(self):
+        # sweep N44: the advice says "save again to test", but a save with the same content was absorbed.
+        watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',
+                      env={'CT_FIXTURE_WRITE': '1'})
+        second = watch.wait_lines(2)[1]
+        self.assertEqual(second['outcome'], 'changed_by_batch')
+        no_further_cycle(watch, 2)
+        out = self.root / 'out.txt'
+        same, later = out.read_text(), time.time() + 5
+        out.write_text(same)
+        os.utime(out, (later, later))
+        third = watch.wait_lines(3)[2]
+        self.assertEqual(third['outcome'], 'completed', watch.stderr())
+        self.assertEqual(third['trigger']['paths'], ['out.txt'])
+        self.assertIs(third['trigger']['product_changed'], True)
+        self.assertIn('even unchanged', second['advice'])
+
+    def test_saving_an_untested_file_again_tests_it_outside_git(self):
+        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',
+                      env={'CT_FIXTURE_WRITE': '1'})
+        second = watch.wait_lines(2, timeout=90)[1]
+        self.assertEqual(second['outcome'], 'changed_by_batch', watch.stderr())
+        no_further_cycle(watch, 2)
+        out = self.root / 'out.txt'
+        same, later = out.read_text(), time.time() + 5
+        out.write_text(same)
+        os.utime(out, (later, later))
+        third = watch.wait_lines(3, timeout=90)[2]
+        self.assertEqual((third['outcome'], third['trigger']['paths']), ('completed', ['out.txt']), watch.stderr())
+
+    def test_symlinked_batch_output_is_refused_and_never_written_through(self):
+        # sweep N36: batch.out and batch.err were opened with open(..., 'w') through a symlink.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        folder = self.root / '.clickthrough/runs/watch'
+        folder.mkdir(parents=True)
+        for name in ('batch.out', 'batch.err'):
+            with self.subTest(name=name):
+                victim = Path(outside.name) / (name + '.victim')
+                victim.write_text('keep me\n')
+                for other in ('batch.out', 'batch.err'):
+                    if (folder / other).is_symlink() or (folder / other).exists():
+                        (folder / other).unlink()
+                (folder / name).symlink_to(victim)
+                out = tool(self.root, 'ct-watch.py', '--project', str(self.root), '--now', '--once', '--update',
+                           '--environment', 'fixture', '--', *command())
+                self.assertEqual(out.returncode, 2, out.stderr)
+                record = json.loads(out.stdout)
+                self.assertEqual(record['outcome'], 'error')
+                self.assertIn('symlink', record['error'])
+                self.assertEqual(victim.read_text(), 'keep me\n')
+                self.assertEqual(self.runs(), [])
+
+    def test_hard_linked_batch_output_is_refused_and_never_truncated(self):
+        # sweep N36: O_NOFOLLOW does not see a hard link; batch.err linked to a file elsewhere was truncated.
+        outside = tempfile.TemporaryDirectory(dir=self.root.parent)
+        self.addCleanup(outside.cleanup)
+        folder = self.root / '.clickthrough/runs/watch'
+        folder.mkdir(parents=True)
+        victim = Path(outside.name) / 'victim.txt'
+        victim.write_text('keep me\n')
+        os.link(victim, folder / 'batch.err')
+        out = tool(self.root, 'ct-watch.py', '--project', str(self.root), '--now', '--once', '--update',
+                   '--environment', 'fixture', '--', *command())
+        self.assertEqual(out.returncode, 2, out.stderr)
+        record = json.loads(out.stdout)
+        self.assertEqual(record['outcome'], 'error')
+        self.assertIn('hard link', record['error'])
+        self.assertEqual(victim.read_text(), 'keep me\n')
+        self.assertEqual(self.runs(), [])
+
+    def test_invalid_yaml_with_select_all_is_an_error_cycle(self):
+        # sweep N46: yaml.YAMLError from read_registry escaped run_cycle and killed the watcher with exit 1.
+        registry = self.root / '.clickthrough/flows.yaml'
+        registry.write_text(registry.read_text() + 'flows: [unclosed\n')
+        out = tool(self.root, 'ct-watch.py', '--project', str(self.root), '--now', '--once', '--select', 'all',
+                   '--update', '--environment', 'fixture', '--', *command())
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertNotIn('Traceback', out.stderr)
+        record = json.loads(out.stdout)
+        self.assertEqual(record['outcome'], 'error')
+        self.assertIn('flows.yaml is not valid YAML', record['error'])
+        self.assertEqual(self.runs(), [])
+
+    def test_a_tree_that_cannot_be_read_is_an_error_cycle(self):
+        # sweep N45: an OSError from exact_state (a file vanishing under it, every attempt) killed ct-watch with
+        # exit 1, the code of "a flow failed".
+        watch = load_watch()
+        args = argparse_namespace(max_cycles=1)
+        watcher = watch.Watcher(args, self.root, [])
+        real = watch.ct_changes.exact_state
+        calls = []
+
+        def failing(root):
+            calls.append(root)
+            if len(calls) == 1:
+                return real(root)
+            raise FileNotFoundError(2, 'No such file or directory', 'src/vanished.js')
+        with mock.patch.object(watch.ct_changes, 'exact_state', failing), \
+                mock.patch.object(watch.ct_changes, 'quick_scan', side_effect=[{'head': 'x', 'entries': {}},
+                                                                               {'head': 'y', 'entries': {}}]), \
+                mock.patch.object(watch, 'settle', lambda root, scan, interval, quiet: scan), \
+                mock.patch.object(watch.time, 'sleep'), mock.patch('sys.stdout'), mock.patch('sys.stderr'):
+            self.assertEqual(watcher.loop(), 2)
+        record = json.loads((self.root / '.clickthrough/runs/watch/status.json').read_text())
+        self.assertEqual(record['outcome'], 'error')
+        self.assertIn('vanished.js', record['error'])
+
+    def test_test_writing_into_the_project_does_not_loop_outside_git(self):
+        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',
+                      env={'CT_FIXTURE_WRITE': '1'})
+        first, second = watch.wait_lines(2, timeout=90)[:2]
+        self.assertEqual({flow['outcome'] for flow in first['batch']['flows']}, {'error'})
+        self.assertEqual(second['outcome'], 'changed_by_batch', watch.stderr())
+        self.assertEqual(second['paths'], ['out.txt'])
+        # An edit is still seen and tested, and named.
+        edit(self.root / 'src/b.js', 'edited\n')
+        third, fourth = watch.wait_lines(4, timeout=90)[2:4]
+        self.assertEqual((third['outcome'], third['trigger']['paths']), ('completed', ['src/b.js']))
+        self.assertEqual(fourth['outcome'], 'changed_by_batch')
+        no_further_cycle(watch, 4)
 
     def test_test_writing_into_the_project_does_not_loop_when_it_supersedes_its_batch(self):
         # The default --change-interval (2 s) and a test that writes out.txt, then keeps running past it:

@@ -60,7 +60,7 @@ try:
     import yaml
 except ImportError:
     print("ct-risk needs PyYAML: pip install pyyaml", file=sys.stderr)
-    sys.exit(2)  # CANNOT TELL: exit 1 would read as CONSEQUENTIAL
+    sys.exit(2)  # CANNOT TELL: exit 1 would read as a consequential change
 
 HERE = Path(__file__).resolve().parent
 EXIT_NONE, EXIT_CONSEQUENTIAL, EXIT_CANNOT_TELL = 0, 1, 2
@@ -273,7 +273,7 @@ def parse_rules(text, where):
     if unknown:
         raise CannotTell("%s has unknown keys: %s" % (where, ", ".join(sorted(map(str, unknown)))))
     for key in ("rules", "disable"):
-        if not isinstance(data.get(key), (list, type(None))):
+        if data.get(key) is not None and not isinstance(data[key], list):
             raise CannotTell("%s `%s` must be a list" % (where, key))
     rules, seen = [], set()
     for i, rule in enumerate(data.get("rules") or []):

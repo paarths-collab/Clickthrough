@@ -1,0 +1,12 @@
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/hooks/crm/f10",
+      "responses": [
+        {"status": 429, "headers": {"Retry-After": "1"}, "json": {"error": "rate_limited"}},
+        {"status": 200, "json": {"ok": true}}
+      ]
+    }
+  ]
+}

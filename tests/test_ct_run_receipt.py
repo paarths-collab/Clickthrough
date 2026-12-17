@@ -19,7 +19,8 @@ import test_ct_lifecycle  # noqa: E402  (its ready_project installs a project an
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import binding_change, command_binding, command_runs_test_file, identity, read_registry, support_digest  # noqa: E402
+from ct_core import (binding_change, command_binding, command_runs_test_file, evidence_errors, identity,  # noqa: E402
+                     read_registry, recorded_assertions_problem, support_digest)
 
 
 class RealReceiptTest(unittest.TestCase):
@@ -231,6 +232,29 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
         self.assertNotIn('binding_problem', self.receipt())
 
+    def test_an_inherited_bytecode_cache_folder_inside_the_project_does_not_make_the_run_stale(self):
+        # D12 (items 13, 64, 79, 92): a shell's PYTHONPYCACHEPREFIX that points inside the project made the runner's
+        # own imports write .pyc files into the product, so every run aborted with "run identity is stale". The run
+        # is started under the same environment, as a shell would; the runner writes nothing there.
+        prefix = self.root / 'py-cache-prefix'
+        env = {'PYTHONPYCACHEPREFIX': str(prefix)}
+        for where, extra in (('project folder', ()), ('another folder with --project', ('--project', str(self.root)))):
+            with self.subTest(where):
+                cwd = self.root if not extra else self.root.parent
+                new_run = self.call(cwd, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root),
+                                    '--mode', 'continue', env=env)
+                self.assertEqual(new_run.returncode, 0, new_run.stderr)
+                self.run_id = Path(new_run.stdout.strip()).name
+                before = sorted(p.relative_to(prefix).as_posix() for p in prefix.rglob('*'))
+                out = self.call(cwd, sys.executable, self.runner, *extra, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                                '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                                sys.executable, 'clickthrough-tests/F1.py', env=env)
+                self.assertNotIn('run identity is stale', out.stderr)
+                self.assertNotIn('changed during execution', out.stderr)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(self.receipt()['status'], 'pass')
+                self.assertEqual(sorted(p.relative_to(prefix).as_posix() for p in prefix.rglob('*')), before)
+
     def test_other_loader_variables_leave_a_run_unbound(self):
         for name, value in (('PYTHONPLATLIBDIR', 'lib'), ('_JAVA_OPTIONS', '-javaagent:x.jar'),
                             ('PYTHONWARNINGS', 'ignore::checks.Hook'), ('LD_AUDIT', 'x.so')):
@@ -252,6 +276,38 @@ class RealReceiptTest(unittest.TestCase):
         out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::DeprecationWarning'})
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn('binding_problem', self.receipt())
+
+    def test_a_suite_command_does_not_cover_an_inherited_variable(self):
+        # Sweep N22: --suite-command covers a command that names no test file, never an environment that loads
+        # other code before the test. The receipt records what was inherited, and the gate checks it first.
+        (self.root / 'clickthrough-tests/suite.py').write_text(
+            "import runpy\nrunpy.run_path('clickthrough-tests/F1.py', run_name='__main__')\n")
+        for command in ('clickthrough-tests/suite.py', 'clickthrough-tests/F1.py'):
+            with self.subTest(command):
+                out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                                '--target', 'local', '--environment', 'local fixture v1', '--suite-command', '--update',
+                                '--', sys.executable, command, env={'PYTHONOPTIMIZE': '1'})
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('PYTHONOPTIMIZE', out.stderr)
+                receipt = self.receipt()
+                self.assertEqual(receipt.get('inherited_code_loading_env'), ['PYTHONOPTIMIZE'], receipt)
+                if command.endswith('F1.py'):
+                    self.assertNotIn('suite_command', receipt)  # the command names the test: not a suite command
+                code, data = self.gate('--accept-suite-command')
+                self.assertEqual(code, 2, data)
+                self.assertEqual(data['verdict'], 'CANNOT TELL (passes run in an environment that sets PYTHONOPTIMIZE, '
+                                                  'which can load other code before the test: F1; rerun them with that '
+                                                  'variable unset)')
+                self.assertEqual(list(data['environment_unbound']), ['F1'])
+        # Unset, the declared suite command counts again under --accept-suite-command, and says so.
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--suite-command', '--update',
+                        '--', sys.executable, 'clickthrough-tests/suite.py')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn('inherited_code_loading_env', self.receipt())
+        code, data = self.gate('--accept-suite-command')
+        self.assertEqual(code, 0, data)
+        self.assertIn('accepted with --accept-suite-command', data['verdict'])
 
     def test_only_the_installed_quick_check_is_bound_as_the_quick_check(self):
         from ct_core import bound_as_quick_check
@@ -322,6 +378,96 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(code, 1, data)
         self.assertTrue(any('result.json records exit code 0, output.txt records 1' in e for e in data['errors']),
                         data['errors'])
+
+    def test_a_timed_out_run_is_a_valid_failed_receipt_not_an_edited_one(self):
+        # The timeout assertion is the runner's own: the gate, status and the history read the receipt as an
+        # honest failure, whether the test wrote its assertions before it hung or wrote none.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + "if os.environ.get('CT_FIXTURE_HANG_AFTER'): time.sleep(60)\n")
+        timeout = {'expected': 'test command completes within --timeout 2 s',
+                   'observed': 'timed out; the command was stopped', 'passed': False, 'source': 'runner'}
+        for label, env in (('wrote assertions, then hung', {'CT_FIXTURE_HANG_AFTER': '1'}),
+                           ('hung before writing any', {'CT_FIXTURE_HANG': '1'})):
+            with self.subTest(label):
+                out = self.run_flow('local', '--timeout', '2', env=env)
+                self.assertEqual(out.returncode, 124, out.stdout + out.stderr)
+                receipt = self.receipt()
+                self.assertEqual((receipt['status'], receipt['exit_code']), ('fail', 124))
+                self.assertIsNone(recorded_assertions_problem(self.root, receipt, self.flow()['last_run']['result']))
+                self.assertEqual(evidence_errors(self.root, self.flow(), identity(self.root)), [])
+                _, data = self.gate()
+                self.assertFalse([e for e in data['errors'] if 'does not match what its run recorded' in e],
+                                 data['errors'])
+                self.assertEqual(data['failing_flows'], ['F1'], data)
+                status = self.call(self.root, sys.executable, self.runner, 'status')
+                self.assertNotIn('does not match what its run recorded', status.stdout + status.stderr)
+                history = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-history.py'), 'flows', '--json')
+                self.assertEqual(history.returncode, 0, history.stderr)
+                self.assertNotIn('does not match what its run recorded', history.stdout + history.stderr)
+                self.assertIn(timeout, receipt['assertions'])
+
+    def test_an_empty_assertions_file_left_by_a_stopped_or_crashed_test_is_a_failure_not_an_edit(self):
+        # The test opened CT_ASSERTIONS_FILE and then hung or crashed before writing it. The run is an honest failure:
+        # the receipt lists assertions.json among its hashed artifacts, so the gate does not read it as edited.
+        test = self.root / 'clickthrough-tests/F1.py'
+        for label, body, extra, code in (
+                ('hung after opening it', "open(os.environ['CT_ASSERTIONS_FILE'], 'w').close(); time.sleep(60)\n",
+                 ('--timeout', '2'), 124),
+                ('crashed before writing it', "json.dump(object(), open(os.environ['CT_ASSERTIONS_FILE'], 'w'))\n",
+                 (), 1)):
+            with self.subTest(label):
+                test.write_text('import json, os, time\n' + body)
+                out = self.run_flow('local', *extra)
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertNotIn('empty file', out.stderr)
+                receipt = self.receipt()
+                self.assertEqual((receipt['status'], receipt['exit_code']), ('fail', code))
+                self.assertEqual(receipt['assertions'][0]['expected'], 'test records its observed assertions')
+                self.assertIn('assertions file is not valid JSON', receipt['assertions'][0]['observed'])
+                folder = Path(self.flow()['last_run']['result']).parent
+                listed = [a['path'] for a in receipt['artifacts']]
+                self.assertIn(str(folder / 'assertions.json'), listed)
+                self.assertIn('left this file empty', (self.root / folder / 'assertions.json').read_text())
+                self.assertIsNone(recorded_assertions_problem(self.root, receipt, self.flow()['last_run']['result']))
+                self.assertEqual(evidence_errors(self.root, self.flow(), identity(self.root)), [])
+                _, data = self.gate()
+                self.assertFalse([e for e in data['errors'] if 'does not match what its run recorded' in e
+                                  or 'artifact' in e], data['errors'])
+                self.assertEqual(data['failing_flows'], ['F1'], data)
+                history = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-history.py'), 'flows', '--json')
+                self.assertEqual(history.returncode, 0, history.stderr)
+                self.assertNotIn('does not match what its run recorded', history.stdout + history.stderr)
+
+    def test_a_timeout_still_records_not_checked_from_another_test_as_a_failure(self):
+        # Only the quick check may say "could not run"; a timeout does not change that for any other test.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text("import json, os, time\n"
+                        "open(os.environ['CT_ASSERTIONS_FILE'], 'w').write(json.dumps([{'expected': 'saved value is "
+                        "correct', 'observed': 'not reached', 'passed': False, 'outcome': 'not_checked'}]))\n"
+                        "time.sleep(60)\n")
+        out = self.run_flow('local', '--timeout', '2')
+        self.assertEqual(out.returncode, 124, out.stdout + out.stderr)
+        self.assertIn('the test marked assertions outcome "not_checked"', out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'fail')
+        self.assertFalse([a for a in receipt['assertions'] if 'outcome' in a], receipt['assertions'])
+        self.assertIsNone(recorded_assertions_problem(self.root, receipt, self.flow()['last_run']['result']))
+
+    def test_an_empty_file_the_test_left_is_not_an_artifact_but_a_named_one_must_have_content(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + "Path(os.environ['CT_EVIDENCE_DIR'], 'server.log').write_text('')\n")
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertFalse([a for a in receipt['artifacts'] if a['path'].endswith('/server.log')], receipt['artifacts'])
+        self.assertEqual(self.gate()[0], 0)
+        # A file named with --artifact is still refused when empty.
+        empty = f'.clickthrough/runs/{self.run_id}/empty.log'
+        (self.root / empty).write_text('')
+        out = self.run_flow('local', '--artifact', empty)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('empty file: ' + empty, out.stderr)
 
     def test_stubs_recorded_by_a_real_run_are_compared(self):
         self.edit_registry(lambda d: d['run'].update(stubs=[{'name': 'payments', 'port': 4010}]))
@@ -1346,6 +1492,8 @@ exit "$CONVERT"
                                    'py.test on the runner line': "holds 'py.test' on line 11",
                                    'another program on the runner line': "runs 'behave' on line 11",
                                    'a program given with a path': "runs './node_modules/.bin/mocha' on line 11",
+                                   # The text with CRLF: its reason names the line endings, not the word.
+                                   'CRLF line endings': 'except for its line endings, CRLF',
                                    }.get(label, "holds 'python'"), str(reason))
                     self.assertIn('which the gate cannot check', str(reason))
                     self.assertEqual(binding_change(reason), 'the test file')
@@ -1408,6 +1556,43 @@ exit "$CONVERT"
                 {'runner': 'pytest', 'path': 'tests/test_a.py', 'config': '../outside.ini'}, None, 'F1', ['S1-C1'], []))
             reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
             self.assertIn('-c ../outside.ini: not a file inside the project', str(reason))
+
+    def test_an_adopted_wrapper_keeps_lf_line_endings_in_a_crlf_checkout(self):
+        """The installer keeps clickthrough-tests/*.sh at LF, so a wrapper still binds after a checkout Git converts to
+        CRLF (core.autocrlf). Without that rule, the CRLF wrapper is told to fix its line endings, not its words."""
+        for rule in (True, False):
+            with self.subTest(rule=rule):
+                self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+                attributes = self.root / 'clickthrough-tests/.gitattributes'
+                self.assertIn('*.sh text eol=lf', attributes.read_text())
+                if not rule:
+                    attributes.unlink()
+                (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+                self.git(self.root, 'add', '-A')
+                self.git(self.root, 'commit', '-qm', 'adopted')
+                self.git(self.root, 'config', 'core.autocrlf', 'true')
+                self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+                self.git(self.root, 'reset', '--hard', '-q')
+                self.assertIn(b'\r\n', (self.root / 'tests/test_value.py').read_bytes())
+                wrapper = (self.root / 'clickthrough-tests/F1-adopted.sh').read_bytes()
+                if rule:
+                    self.assertNotIn(b'\r', wrapper)
+                    self.run_wrapper()
+                    continue
+                self.assertIn(b'\r\n', wrapper)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn('except for its line endings', str(reason))
+                self.assertIn('*.sh text eol=lf', str(reason))
+                self.assertNotIn('take those words out', str(reason))
+                self.assertEqual(binding_change(reason), 'the test file')
+        with tempfile.TemporaryDirectory() as tmp:
+            # A hand-written wrapper copied without its last line break is told the same.
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            (root / 'clickthrough-tests/F1.sh').write_text(self.HAND_WRITTEN.rstrip('\n'))
+            reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+            self.assertIn('except for its line endings', str(reason))
 
     def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
         import importlib.util
@@ -1626,9 +1811,11 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 self.assertTrue(command_runs_test_file(root, command, T), command)
             for command in no:
                 self.assertFalse(command_runs_test_file(root, command, T), command)
-            # A program given with a path binds only as the interpreter running ct.py.
+            # A program given with a path binds only as the interpreter running ct.py. (The other Python is one in a
+            # folder of this temporary project: a fixed path such as /usr/bin/python3.11 is the running one on some
+            # machines.)
             self.assertTrue(command_runs_test_file(root, [sys.executable, '-u', T, '--fast'], T))
-            for command in (['/usr/bin/python3.11', '-u', T], ['./python3', T], ['bin/pytest', T],
+            for command in ([str(root / 'venv/bin/python3.11'), '-u', T], ['./python3', T], ['bin/pytest', T],
                             ['/usr/bin/env', 'node', T], ['./env', 'CI=1', 'node', T], ['tools/npx', 'jest', T],
                             ['uv', 'run', './python', T], ['uv', 'run', '.venv/bin/pytest', T]):
                 self.assertIn('given with a path', command_binding(root, command, T), command)
@@ -2035,14 +2222,22 @@ class CommandNamesTestFileTest(unittest.TestCase):
             root = Path(tmp)
             (root / 'clickthrough-tests').mkdir()
             test = root / 'clickthrough-tests/F1'
+            # A Python given with a path outside /usr/bin and /bin that is not the one running these tests: one in
+            # a folder of this temporary project, which no machine runs the tests with (a fixed path such as
+            # /usr/local/bin/python3 is the running Python on some machines, and that one binds).
+            other_python = str(root / 'venv/bin/python3')
             for line, change in (('#!/bin/bash', 'the command'), ('#!/usr/bin/env node', 'the command'),
                                  ('#!/usr/bin/env -S python3 -I', "the test file's first line"),
-                                 ('#!/opt/clickthrough-fixture/bin/python3', "the test file's first line"),
+                                 ('#!' + other_python, "the test file's first line"),
                                  ('#!/opt/tool', "the command or the test file's first line")):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
                     reason = command_binding(root, ['clickthrough-tests/F1'], 'clickthrough-tests/F1')
                     self.assertEqual(binding_change(reason), change, reason)
+            if ' ' not in sys.executable:
+                # The Python running Clickthrough, wherever it lives, is bound on the first line.
+                test.write_text('#!' + sys.executable + '\nprint(1)\n')
+                self.assertIsNone(command_binding(root, ['clickthrough-tests/F1'], 'clickthrough-tests/F1'))
             test.write_text('#!/bin/sh\npython3 -X pycache_prefix=/tmp/x check.py\n')
             self.assertEqual(binding_change(command_binding(root, ['sh', 'clickthrough-tests/F1'], 'clickthrough-tests/F1')),
                              'the test file')

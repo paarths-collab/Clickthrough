@@ -18,6 +18,7 @@ fast test_ct_evals
 fast test_ct_export
 fast test_ct_identity_submodule
 fast test_ct_intent
+fast test_ct_intent_context
 fast test_ct_inventory
 fast test_ct_inventory_review
 fast test_ct_mcp_wording
@@ -36,10 +37,13 @@ fast test_demo_docs
 fast test_doc_references
 fast test_exit_codes
 fast test_install_python
+fast test_multi_user_demo
 fast test_pack_workflow
 fast test_plugin_manifest
 fast test_quickstart_recipes
+fast test_release_limits_docs
 fast test_report_template
+fast test_responsive_demo
 fast test_run_cost
 fast test_skill_guidance
 fast test_skill_references
@@ -58,10 +62,12 @@ slow test_ct_affected_receipts
 slow test_ct_applicable
 slow test_ct_benchmark
 slow test_ct_check
+slow test_ct_compare
 slow test_ct_dashboard
 slow test_ct_env
 slow test_ct_github
 slow test_ct_guard
+slow test_ct_guard_flows
 slow test_ct_history
 slow test_ct_hook
 slow test_ct_imported_helpers
@@ -93,7 +99,11 @@ slow test_ct_watch
 slow test_ct_github_app
 slow test_ct_isolate
 slow test_ct_isolate_real
+slow test_ct_run_process_group
 fast test_ct_quick_oom
+slow test_ct_quick_stop
+slow test_ct_run_quick_stop
+slow test_ct_cancel_lifecycle
 slow test_ct_quick_docker_real
 slow test_ct_risk
 slow test_ci_risk_template

@@ -233,9 +233,13 @@ was refused (see below) is an `error`: its receipt is kept and named in `reason`
 ## Ctrl-C
 
 Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes; under nohup SIGHUP
-stays ignored) stops every running flow: ct-parallel signals each runner's
-process group, and each `ct.py run` kills its test command's process group
-before exiting, including when the signal lands while the test is starting.
+stays ignored) stops every running flow: ct-parallel sends SIGTERM to each
+runner's process group, and each `ct.py run` stops its test command's process
+group (SIGTERM, then SIGKILL after 10 seconds) and then what the test started
+elsewhere (see runner.md), before exiting, including when the signal lands
+while the test is starting. A runner still running 23 seconds later is killed,
+and ct-parallel then stops every process still carrying the batch's
+`CT_OWNER_TOKENS` token; nothing else is signalled.
 The summary is still printed, with exit code 130.
 
 What an interrupted `ct.py run` may leave behind is exact:
@@ -278,13 +282,22 @@ The message names the receipt so the result can be merged by hand.
 
 ## Resource limits
 
+The limits are concurrency, timeouts/deadlines and Docker quick-check
+resources; there are no host CPU or memory limits
+([release limits](release-limits.md)).
+
 What Clickthrough enforces:
 
 - **Concurrency:** `ct-parallel.py --jobs N` runs at most N flows at once;
   `ct-mcp.py` answers at most 4 requests at a time.
 - **Time:** `ct.py run --timeout` stops the test's whole process group;
   `ct-parallel.py --timeout` passes it to each run, and `--deadline` stops the
-  batch.
+  batch. The group is signalled until it is empty, so a child forked while the
+  stop lands is stopped too.
+- **Leftover processes:** when the test command exits, anything it left running
+  in its process group (a background server, a stray child) is stopped, and the
+  transcript says so. The verdict does not change. A process that left the group
+  with `setsid` or `setpgid` is not reached; nothing on the host can find it.
 - **Memory, CPU and processes, in the Docker quick check only:**
   `ct.py check --mode docker` runs the browser check with `--memory=2g
   --memory-swap=2g --cpus=2 --pids-limit=256` (no swap on top of the 2g). When Docker reports the container was killed
@@ -292,8 +305,12 @@ What Clickthrough enforces:
   2g memory limit", instead of an unexplained exit 137. When Docker cannot say,
   the result is judged as before.
 
-What it does not do: Clickthrough does not cap CPU or memory for tests run on
-the host, including every `ct.py run` and `ct-parallel.py` run. It does not
+What it does not do: Clickthrough does not cap CPU, memory or the number of
+processes for tests run on the host, including every `ct.py run` and
+`ct-parallel.py` run, with or without an `isolation:` block (`sandbox-exec`
+limits files, network and services, not resources). A test that forks or
+allocates without bound is stopped only by `--timeout`, and only if the machine
+is still responsive by then. It does not
 measure how much memory a test used, and it does not pick `--jobs` for you.
 An `isolation:` block that asks for `limits` is refused
 ([isolation](isolation.md)).

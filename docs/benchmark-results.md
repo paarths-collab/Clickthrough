@@ -7,10 +7,17 @@
 > evidence for or against the pack's main claim. See "The procedure was not
 > followed" below.
 
-No measured gain yet. This page reports every comparable cohort in
-`experiment/scorecard.csv`. So far there is one: a small pilot on the hard demo
-app. In it, the agent found almost every planted problem with or without the
-pack, and the pack cost more.
+No measured gain, and no comparison yet. `experiment/scorecard.csv` holds no
+comparison-ready cohort. This page reports the one cohort that was run on
+purpose: a pilot of 4 headless runs on the hard demo app, 2 per condition.
+
+The treatment did not execute the procedure. Both skills runs record
+`flows_listed` 0 and `flows_run` 0, and neither kept receipts or ran the
+`ct-check.py --require-ready` gate. So the pilot does not compare the pack with
+no pack, and no comparison is claimed. `ct-benchmark.py` leaves both skills runs
+out and reports the cohort as not comparison-ready. What the runs do show: the
+agent found almost every planted problem in all 4 runs, and the skills runs
+cost more.
 
 ## Pilot cohort 20261209T144905Z: first audit of sample-app-hard
 
@@ -46,19 +53,19 @@ pack, and the pack cost more.
 
 ### Per run
 
-| Run | Condition | Found (of 25) | False alarms | Extra real | Tokens | Wall minutes | Cost (USD, as reported) |
-|---|---|---|---|---|---|---|---|
-| 01 | baseline | 25 | 0 | 5 | 546,474 | 2.29 | 0.389 |
-| 02 | skills | 25 | 0 | 1 | 1,862,324 | 2.87 | 0.564 |
-| 03 | baseline | 24 | 0 | 5 | 491,092 | 1.45 | 0.309 |
-| 04 | skills | 24 | 0 | 1 | 1,580,573 | 3.04 | 0.523 |
+| Run | Condition | Found (of 25) | False alarms | Extra real | Flows run | Tokens | Wall minutes | Cost (USD, as reported) |
+|---|---|---|---|---|---|---|---|---|
+| 01 | baseline | 25 | not checked | 5 | - | 546,474 | 2.29 | 0.389 |
+| 02 | skills | 25 | not checked | 1 | 0 | 1,862,324 | 2.87 | 0.564 |
+| 03 | baseline | 24 | not checked | 5 | - | 491,092 | 1.45 | 0.309 |
+| 04 | skills | 24 | not checked | 1 | 0 | 1,580,573 | 3.04 | 0.523 |
 
-### Per condition (mean of two runs)
+### Per condition (mean of two runs, descriptive only)
 
-| Condition | Found (of 25) | False alarms | Tokens | Output tokens | Wall minutes | Cost (USD, as reported) |
-|---|---|---|---|---|---|---|
-| baseline | 24.5 | 0 | 518,783 | 12,151 | 1.87 | 0.349 |
-| skills | 24.5 | 0 | 1,721,449 | 16,001 | 2.96 | 0.544 |
+| Condition | Found (of 25) | Tokens | Output tokens | Wall minutes | Cost (USD, as reported) |
+|---|---|---|---|---|---|
+| baseline | 24.5 | 518,783 | 12,151 | 1.87 | 0.349 |
+| skills | 24.5 | 1,721,449 | 16,001 | 2.96 | 0.544 |
 
 How the columns were counted:
 
@@ -84,25 +91,35 @@ How the columns were counted:
 - **Extra real** counts only problems that the answer key or the earlier
   recorded baseline run confirms as real. Other extra claims were not
   checked by hand, and they are counted neither way.
+- **False alarms** are not checked, because not every extra claim was
+  classified. The scorecard leaves `false_alarms` blank for these rows, so
+  precision is unknown. An earlier version of this page and the scorecard
+  showed 0, which overstated what was checked.
+- **Cost** is the `cost_usd` column, back-filled from the cost the CLI
+  reported for each run, as recorded in the row's notes.
 
 `python3 scripts/ct-benchmark.py experiment/scorecard.csv` reports this cohort
-as comparison-ready, with a recall difference of 0.0.
+as not comparison-ready. It lists both skills runs under `excluded_runs`
+(flows_listed 0, flows_run 0, no receipts, no gate) and gives no difference
+between conditions.
 
 ### What it shows
 
-- **Same recall.** On this app, with this model, both conditions found almost
-  everything: 24 or 25 of 25. The first audit of `sample-app-hard` is at
-  ceiling without the pack, so it cannot show a recall gain.
-- **Higher cost with the pack.** The skills condition used about 3.3 times
-  the tokens, about 1.6 times the wall minutes and about 1.6 times the
-  reported cost. It found nothing more for that.
 - **The procedure was not followed.** Both headless skills runs loaded
   `ct-run` by themselves and started a run folder. Neither built a flow list,
   wrote per-flow tests, kept receipts or ran the `ct-check.py` gate, and each
   said so in its answer. So this cohort did not exercise the pack's main
-  claim: flows, evidence and a gate.
-- **Direction only.** Two runs per condition show a direction, not a
-  difference, in either direction.
+  claim (flows, evidence and a gate), and it is not a comparison of the pack
+  with no pack.
+- **Recall at ceiling.** On this app, with this model, all 4 runs found
+  almost everything: 24 or 25 of 25. The first audit of `sample-app-hard` is
+  at ceiling without the pack, so it could not show a recall gain anyway.
+- **Loading the pack cost more.** The skills runs used about 3.3 times the
+  tokens, about 1.6 times the wall minutes and about 1.6 times the reported
+  cost, and found nothing more. That is the cost of loading the pack without
+  following it, not of using it.
+- **Too few runs.** Two runs per condition would show a direction at most,
+  even with a valid treatment.
 
 ### What it does not show
 

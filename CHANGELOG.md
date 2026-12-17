@@ -64,7 +64,12 @@ records is read by the gate. `examples/env-recipe/` is a tested recipe using
 every `run:` key except `install`.
 
 `ct-mutate.py` does not link `node_modules` or `.venv` into its copies unless
-`--link-deps` is given. `ct-env.py` runs `run.stop` only when it is an argument
+`--link-deps` is given. It also asks the test's Python interpreter for its site
+folders and refuses to run when an editable install there (`.pth`, `.egg-link`,
+`__editable__` finder) points into the project, also from a virtualenv outside
+it. A would-be `missed` is reported as `cannot_tell` when it finds that
+interpreter but cannot ask it, or when it cannot follow the command to an
+interpreter and the `python3` or `python` on `PATH` has such an install. `ct-env.py` runs `run.stop` only when it is an argument
 array; a string is treated as a description and skipped. A capture for an
 agent-reported receipt must be an image or video inside the run folder.
 
@@ -184,6 +189,11 @@ copies the gate verdict. It is not an OS service and starts only when someone
 runs it. `ct-parallel.py --stop-on-change` stops a batch when the product or a
 flow's test inputs change while it runs; it never records or removes a receipt.
 `ct-new-run.py --keep-current` creates a run without moving `runs/CURRENT`.
+The watcher refuses to write through a symlinked `runs/watch` folder, lock or
+batch output, also when the folder is swapped for a link while it runs (it then
+stops with exit 2), and into a hard-linked lock or batch output; a file vanishing while the tree is hashed, or a half-edited
+flows.yaml under `--select all`, is an `error` cycle (exit 2), not a crash; and
+saving a `changed_by_batch` file again, even unchanged, tests it.
 
 A target can declare `isolation:` in flows.yaml. With `env` (required, any OS)
 the test command `ct.py run` starts gets only the listed variables, the base
@@ -493,7 +503,12 @@ commit, then `git rm --cached -r -q . && git reset --hard`): the committed
 inventory can match only one of them, so regenerating it in each checkout does
 not help. The gate's "inventory is stale" error now gives these steps. The installer writes
 `.clickthrough/bin/.gitattributes` (`*.sh text eol=lf`), so `new-run.sh` and
-`collect-run.sh` still run in a checkout Git converts to CRLF, and `ct.py`
+`collect-run.sh` still run in a checkout Git converts to CRLF, and
+`clickthrough-tests/.gitattributes` with the same rule when that folder has
+none, so a wrapper `ct-adopt.py wrap` writes stays the exact text the gate
+recognises; a new file there changes the helper hash once, so rerun the flows
+after reinstalling. A shell test that is such a wrapper except for CRLF line
+endings or a missing last line break is told to fix its line endings. `ct.py`
 names `python3 .clickthrough/bin/ct-new-run.py` when a run is missing.
 
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
@@ -532,7 +547,7 @@ The service double starts without a machine-name lookup. `scripts/verify`
 gains `--fast`, `--slow` and per-module timings.
 
 The minimum supported Python is now 3.11 (3.10 reached end of life in October
-2026); CI tests 3.11 and 3.15. `install.sh` gains opt-in `--with-hook` (the Stop
+2026); CI tests 3.11 through 3.15. `install.sh` gains opt-in `--with-hook` (the Stop
 hook, merged into the project's `.claude/settings.json`) and `--with-mcp` (the
 read-only MCP server, in the project's `.mcp.json`); without a flag no Claude
 Code settings are touched. `ct-hook.py` gains an opt-in SessionStart note that
@@ -553,6 +568,14 @@ assertion is not checked rather than failed, a malformed `sandbox_files` is a
 configuration error, and a used-up fault no longer excuses errors after the app
 recovered. The quickstart gains bad-day recipes. With `CI` set, `scripts/verify`
 fails when any step did not run.
+
+In the quick check, `delay_request` accepts `expect_errors`, and a request the page
+gives up on while it is held (its own client timeout) is traced to the fault and
+not sent on, so a timeout scenario no longer fails as an unexpected error. The
+bad-day demo grows from 8 to 13 flows: invite flows whose email and webhook go to
+a `ct-double.py` the app starts check a double submit, a provider answering 429
+then 200, a request failed before it reaches the server, a client timeout and an
+app restart, counting outbound requests at the double.
 
 Change-aware selection follows imports (JS/TS and Python) from a changed file
 to the surfaces that use it, and `ct-affected.py --since-receipts` compares
@@ -674,9 +697,9 @@ a denied folder that holds the workspace is denied to the Read tool entry by
 entry. The protocol's inline reference
 runner, which waited for ever in that case, is replaced by it, and the protocol
 says how a headless run differs from an interactive session.
-The first comparable benchmark cohort, a headless pilot on the hard demo with
-two runs per condition, is in `experiment/scorecard.csv` and
-`docs/benchmark-results.md`. It is preliminary: its skills runs did not follow the
-complete Clickthrough verification procedure, so it measured loading the pack,
-not using it. It shows no measured gain: both conditions found 24 or 25 of 25
-planted problems, and the pack cost about three times the tokens.
+A headless benchmark pilot on the hard demo with two runs per condition is in
+`experiment/scorecard.csv` and `docs/benchmark-results.md`. It is preliminary
+and not a comparison-ready cohort: the treatment did not execute the procedure
+(both skills runs ran no flows, kept no receipts and did not run the gate), so
+it measured loading the pack, not using it. `ct-benchmark.py` leaves the skills
+runs out and no comparison is claimed.

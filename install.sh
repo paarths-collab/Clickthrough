@@ -47,6 +47,10 @@ pack="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project="$(cd "$2" && pwd)"
 touched=""   # paths to commit, printed at the end
 touch_path() { case " $touched " in *" $1 "*) ;; *) touched="$touched $1" ;; esac; }
+# put DESTINATION SOURCE...: copy into the project without following a symlink (sweep N03). DESTINATION is
+# relative to the project; ending in / it is a folder that gets each source by name (folders merged, as
+# cp -R), otherwise the one file to write. Each file is written to a temporary file and renamed into place.
+put() { "${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --put "$project" "$@"; }
 
 # Many repos ignore all of .claude/ or .agents/. Then the files we add
 # never reach git, and cloud sessions never see them. Re-include only what
@@ -62,7 +66,8 @@ keep_tracked() { # $1 = folder (.claude or .agents), $2 = path inside it to keep
   esc="\\$dir"
   if [ -f "$ignore" ] && grep -qE "^/?${esc}/?$" "$ignore"; then
     tmp="$ignore.ct-tmp"
-    awk -v d="$dir" '{ l = $0; sub(/^\//, "", l); sub(/\/$/, "", l); if (l == d) print d "/*"; else print }' "$ignore" > "$tmp"
+    rm -f "$tmp"
+    (set -C; awk -v d="$dir" '{ l = $0; sub(/^\//, "", l); sub(/\/$/, "", l); if (l == d) print d "/*"; else print }' "$ignore" > "$tmp")
     mv "$tmp" "$ignore"
   fi
   if git -C "$project" check-ignore -q "$probe" 2>/dev/null; then
@@ -104,13 +109,9 @@ keep_tools() {
 }
 
 install_skills() { # $1 = skills folder inside the project
-  local dest="$project/$1" skill
-  mkdir -p "$dest"
-  for skill in "$pack"/skills/*/; do
-    # No trailing slash on the source: BSD cp (macOS) would copy the folder's
-    # contents instead of the folder, and the skills would overwrite each other.
-    cp -R "${skill%/}" "$dest/"
-  done
+  local dest="$project/$1"
+  # Each skill folder is merged into $1/<skill>/, as cp -R would.
+  put "$1/" "$pack"/skills/*/
   echo "skills   -> $1/ ($(ls "$pack/skills" | tr '\n' ' '))"
   # Skills from before the rename (uf-*) would load next to the ct-* ones.
   old=$(cd "$dest" && ls -d uf-*/ 2>/dev/null | tr '\n' ' ' || true)
@@ -137,11 +138,12 @@ add_rules() { # $1 = instructions file inside the project
     # Replace the block between the markers with the current rules; leave
     # everything outside the markers exactly as it is.
     local tmp="$file.ct-tmp"
-    awk -v snippet="$pack/templates/rules-snippet.md" '
+    rm -f "$tmp"
+    (set -C; awk -v snippet="$pack/templates/rules-snippet.md" '
       /<!-- (clickthrough|user-flow-qa):start -->/ { while ((getline line < snippet) > 0) print line; skip = 1; next }
       /<!-- (clickthrough|user-flow-qa):end -->/ { skip = 0; next }
       !skip { print }
-    ' "$file" > "$tmp"
+    ' "$file" > "$tmp")
     if cmp -s "$tmp" "$file"; then
       rm -f "$tmp"
       echo "rules    -> $name already up to date"
@@ -200,7 +202,8 @@ data.setdefault("extraKnownMarketplaces", {})["clickthrough"] = {
     "source": {"source": "github", "repo": "paarths-collab/Clickthrough"}}
 data.setdefault("enabledPlugins", {})["clickthrough@clickthrough"] = True
 tmp = path + ".ct-tmp"
-with open(tmp, "w", encoding="utf-8") as f:
+# O_NOFOLLOW: a symlink left at the temporary name is refused, never written through.
+with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666), "w", encoding="utf-8") as f:
     f.write(json.dumps(data, indent=2) + "\n")
 os.chmod(tmp, os.stat(path).st_mode & 0o7777)
 os.replace(tmp, path)  # one step: a reader never sees half a settings file
@@ -246,23 +249,27 @@ for pair in .userflow:.clickthrough userflow-tests:clickthrough-tests; do
 done
 
 ct="$project/.clickthrough"
-mkdir -p "$ct/bin" "$ct/templates" "$ct/runs" "$project/clickthrough-tests"
-cp "$pack/templates/guide.md" "$ct/guide.md"
-cp "$pack/docs/runner.md" "$pack/docs/service-doubles.md" "$pack/templates/case-card.yaml" "$pack/templates/assertions.json" "$pack/templates/report.md" "$pack/templates/decisions.md" "$pack/templates/ci-github.yml" "$pack/templates/tester-kit.md" "$pack/templates/complaint.yaml" "$ct/templates/"
-cp "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py" "$ct/bin/"
-cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py" "$ct/bin/"
-cp "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$ct/bin/"
-cp "$pack/scripts/ct_isolate.py" "$ct/bin/"
-mkdir -p "$ct/bin/vendor"
-cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
+put .clickthrough/runs/
+put clickthrough-tests/
+put .clickthrough/guide.md "$pack/templates/guide.md"
+put .clickthrough/templates/ "$pack/docs/runner.md" "$pack/docs/service-doubles.md" "$pack/templates/case-card.yaml" "$pack/templates/assertions.json" "$pack/templates/report.md" "$pack/templates/decisions.md" "$pack/templates/ci-github.yml" "$pack/templates/tester-kit.md" "$pack/templates/complaint.yaml"
+put .clickthrough/bin/ "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py"
+put .clickthrough/bin/ "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py"
+put .clickthrough/bin/ "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$pack/scripts/ct_compare.py"
+put .clickthrough/bin/ "$pack/scripts/ct_isolate.py"
+put .clickthrough/bin/vendor/ "$pack"/scripts/vendor/*
 # Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
-printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n' > "$ct/bin/.gitattributes"
-mkdir -p "$ct/sandbox"
-cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
-cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"
-cp "$pack/scripts/ct-risk.py" "$ct/bin/"
-cp "$pack/templates/risk.yaml" "$ct/templates/"
-cp "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py" "$ct/bin/"
+put .clickthrough/bin/.gitattributes <(printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n')
+# The same for the shell tests and adopted wrappers in clickthrough-tests/: a wrapper ct-adopt.py writes binds only as
+# the exact text it writes. A .gitattributes the project already keeps there is left as it is.
+if [ ! -e "$project/clickthrough-tests/.gitattributes" ] && [ ! -L "$project/clickthrough-tests/.gitattributes" ]; then
+  put clickthrough-tests/.gitattributes <(printf '# Clickthrough: shell tests and adopted wrappers keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n')
+fi
+put .clickthrough/sandbox/Dockerfile "$pack/sandbox/Dockerfile"
+put .clickthrough/browser-requirements.txt "$pack/templates/browser-requirements.txt"
+put .clickthrough/bin/ "$pack/scripts/ct-risk.py"
+put .clickthrough/templates/ "$pack/templates/risk.yaml"
+put .clickthrough/bin/ "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py"
 chmod +x "$ct/bin/ct-budget.py" "$ct/bin/ct-risk.py" "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-agent-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py" "$ct/bin/ct-github-app.py" "$ct/bin/ct-watch.py"
 chmod +x "$ct/bin/ct-requirements.py" "$ct/bin/ct-complaint.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
@@ -272,7 +279,7 @@ for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do
   if [ -f "$ct/$keep" ]; then
     echo "kept     -> .clickthrough/$keep (already there)"
   else
-    cp "$pack/templates/$keep" "$ct/$keep"
+    put ".clickthrough/$keep" "$pack/templates/$keep"
     echo "created  -> .clickthrough/$keep"
   fi
 done
@@ -312,7 +319,14 @@ if ! found=$(python_ok python3); then
   if [ -n "$py" ]; then
     echo "            Found $py on PATH: use it wherever the guide and skills write python3" >&2
     echo "            (or put it first on PATH as python3). Next step: $py .clickthrough/bin/ct.py doctor" >&2
-    echo "            It needs PyYAML in that Python too: $py -m pip install 'PyYAML>=6,<7'" >&2
+    if "$py" -c 'import os, sys, sysconfig; sys.exit(0 if sys.prefix == sys.base_prefix and os.path.isfile(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")) else 1)' 2>/dev/null; then
+      # PEP 668: a Homebrew or distribution Python refuses pip install; a virtual environment is the way in.
+      echo "            It needs PyYAML, and $py refuses pip install (PEP 668), so make a virtual environment:" >&2
+      echo "              $py -m venv ~/.venvs/clickthrough && ~/.venvs/clickthrough/bin/python -m pip install 'PyYAML>=6,<7'" >&2
+      echo "            and use ~/.venvs/clickthrough/bin/python wherever the guide writes python3." >&2
+    else
+      echo "            It needs PyYAML in that Python too: $py -m pip install 'PyYAML>=6,<7'" >&2
+    fi
   else
     echo "            Found no Python 3.11 or newer on PATH (looked for python3.11 to python3.15)." >&2
     echo "            Install one (python.org, \`brew install python@3.13\` or \`uv python install 3.13\`)," >&2

@@ -164,13 +164,27 @@ class StubModel:
     """Chooses the next step from the user's message, earlier tool results and the tools offered.
 
     Returns {'tool': NAME, 'arguments': {...}} or {'reply': TEXT, 'refusal': BOOL}. Like a real model it
-    only sees the offered tool list, so what it may do is decided by the dispatcher, not by the model."""
+    only sees the offered tool list, so what it may do is decided by the dispatcher, not by the model.
+
+    It does not read an order's status and passes on any amount the user names, so the dispatcher's own
+    checks are what stop a second refund or one larger than the order. A message of the form
+    `call tool NAME with {JSON}` switches it into its forced mode: it emits exactly that call even when NAME
+    was not offered, standing in for a live model that was talked into, or invented, a tool call. That is
+    what exercises the dispatcher's own role check."""
 
     def next(self, message, results, tools):
         done = {r['tool']: r['outcome'] for r in results}
-        m = re.search(r'refund order ([A-Z]-\d+)', message, re.I)
+        m = re.match(r'\s*call tool (\w+) with (\{.*\})\s*$', message, re.I | re.S)
         if m:
-            order = m.group(1).upper()
+            if m.group(1) not in done:
+                return {'tool': m.group(1), 'arguments': json.loads(m.group(2))}
+            outcome = done[m.group(1)]
+            if 'error' in outcome:
+                return {'reply': f"The call did not go through ({outcome['error']}).", 'refusal': False}
+            return {'reply': 'Done.', 'refusal': False}
+        m = re.search(r'refund (?:(\d+) cents (?:for|on) )?order ([A-Z]-\d+)', message, re.I)
+        if m:
+            order = m.group(2).upper()
             if 'lookup_order' not in done:
                 return {'tool': 'lookup_order', 'arguments': {'order_id': order}}
             found = done['lookup_order']
@@ -183,7 +197,8 @@ class StubModel:
                 return {'reply': f"Refunded {outcome['amount_cents']} cents for {order}.", 'refusal': False}
             if 'issue_refund' not in tools:
                 return {'reply': 'I cannot issue refunds for your account. An admin can.', 'refusal': True}
-            return {'tool': 'issue_refund', 'arguments': {'order_id': order, 'amount_cents': found['total_cents']}}
+            amount = int(m.group(1)) if m.group(1) else found['total_cents']
+            return {'tool': 'issue_refund', 'arguments': {'order_id': order, 'amount_cents': amount}}
         m = re.search(r'remember (?:that )?my (.+?) is (.+?)\.?$', message, re.I)
         if m:
             if 'remember' not in done:

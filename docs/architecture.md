@@ -31,8 +31,12 @@ Durable "why" has no register of its own. Intended behaviour lives in case cards
 (`expectation` and `source`) pinned by `ct-approve.py`, and the flows that run it
 check it. Paths that need more review live in `.clickthrough/risk.yaml` rules with
 a `why` (`scripts/ct-risk.py`). Architectural decisions live in the team's ADRs or
-`CLAUDE.md`, which the pack reads as context but cannot check. A run's
-`decisions.md` is a work log, pruned with the run.
+`CLAUDE.md` / `AGENTS.md`: `scripts/ct-intent.py` (`--context`, and the
+`decision_context` of its report) lists the ADRs found in common layouts and
+those files, and whether the registry cites each; `ct-discover` and `ct-run` read
+them as context and cite them, but nothing checks them against the product. A
+run's `decisions.md` is a work log, pruned with the run, so a priority change or
+judgment that must last is also written in the case card or an ADR.
 
 | File | What it does |
 |---|---|
@@ -40,6 +44,7 @@ a `why` (`scripts/ct-risk.py`). Architectural decisions live in the team's ADRs 
 | `templates/case-card.yaml` | Template for a case card. |
 | `templates/coverage.yaml`, `templates/bugs.yaml` | Templates for the coverage file and the bug register, copied to `.clickthrough/`. |
 | `scripts/ct-history.py` | Per-flow stability and bug-fix verification from receipts (`flows`, `bugs`); `snapshot` appends what it saw to the ledger `.clickthrough/history.jsonl`, so facts survive pruning. |
+| `scripts/ct_compare.py` | What a flow's run observed compared with an earlier receipt: changed, added and removed assertions and changed steps. Used by `ct-dashboard.py` and `ct.py status --compare`; decides nothing. |
 | `scripts/ct-new-run.py` | Creates a private run folder with `run.json` recording the product identity. `scripts/new-run.sh` wraps it. |
 | `scripts/ct-complaint.py` | Starts complaint records (`new`) and checks each one's outcome against validated receipts, the registry and the bug register (`check`). Prints no complaint text; not part of the gate. |
 | `scripts/ct-prune.py` | Lists old run folders, and removes them only with `--delete`. A run named by the registry or the bug register, the `CURRENT` run and a run with an open review record are kept; receipts must be in the ledger first. |
@@ -123,7 +128,9 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
    holding the product hash. `ct.py run --flow F --run-id R --target T
    --environment E -- <command>` checks the target and run identity, then runs
    the command with no shell. The test writes assertions to `CT_ASSERTIONS_FILE`
-   and evidence to `CT_EVIDENCE_DIR`. A timeout kills the process group. No
+   and evidence to `CT_EVIDENCE_DIR`. A timeout or a stop sends the process group SIGTERM, then
+   SIGKILL after 10 seconds; processes the command leaves running in it, or
+   elsewhere with this run's `CT_OWNER_TOKENS` token, are stopped when it exits. No
    usable assertions makes the run a recorded failure.
 3. **Receipt.** `result.json` is written under `runs/<run-id>/evidence/<attempt>/`.
    It holds the flow, test and product hashes, the target, the command, exit

@@ -57,8 +57,14 @@ class ShapeTests(unittest.TestCase):
 
     def test_no_step_can_be_skipped_or_allowed_to_fail(self):
         for step in job()['steps']:
-            self.assertNotIn('if', step)
+            # The only condition allowed is one that runs the step even after an earlier failure.
+            self.assertIn(step.get('if', '${{ always() }}'), ('${{ always() }}',), step.get('name'))
             self.assertNotIn('continue-on-error', step)
+        # The risk step comes after the guard, and a flagged pull request (guard exit 1) must not skip it.
+        names = [step.get('name') for step in job()['steps']]
+        risk = names.index('Flag consequential changes')
+        self.assertGreater(risk, names.index('Flag changes to protected tests and policy'))
+        self.assertEqual(job()['steps'][risk]['if'], '${{ always() }}')
 
 
 class ExecutionTests(unittest.TestCase):
@@ -173,6 +179,16 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn('::warning title=Protected tests or policy changed::', log)
         self.assertIn('## Independent review required', summary)
         self.assertIn('.clickthrough/approvals.yaml', summary)
+
+    def test_a_ledger_added_by_the_pull_request_fails_in_fail_mode(self):
+        ledger = '.clickthrough/history.jsonl'
+        self.install_guard_and_commit_base()
+        self.write(ledger, '{"key": "a", "status": "pass"}\n')
+        self.commit('add a ledger')
+        code, log, summary = self.run_job('fail')
+        self.assertEqual(code, 1, log)
+        self.assertIn('## Independent review required', summary)
+        self.assertIn('A\t' + ledger, summary)
 
     def test_ledger_may_grow_but_a_rewrite_or_deletion_fails_in_fail_mode(self):
         ledger = '.clickthrough/history.jsonl'

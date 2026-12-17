@@ -202,8 +202,8 @@ class BadDayConfigTests(unittest.TestCase):
             {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
             {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
         self.assertEqual(len(data['flows'][0]['steps']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 8)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 13)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 13)
 
     def test_invalid_fault_and_accessibility_steps_are_rejected(self):
         bad = [
@@ -430,6 +430,76 @@ class FaultBookkeepingTests(unittest.TestCase):
         faults.step = 5
         faults.record({'kind': 'console', 'message': 'Save failed: HTTP 503', 'url': ''})
         self.assertEqual(faults.resolve()[0], [])
+
+    def delayed(self, abandon_after=None, **fault):
+        """Run one request through the real router with a delay_request declared. abandon_after: the number of waits
+        after which the page gives up on the request, as a page whose own timeout aborts its fetch."""
+        app = FakeApp()
+        faults, clocks = quick.Faults(), quick.Clocks()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        context, page = quick.open_actor(FakeBrowser(app), {'id': 'F001', 'steps': []}, Path(tmp.name), 'user', faults,
+                                         clocks, app.origin)
+        faults.step = 2
+        faults.declare(dict({'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 300}, **fault))
+        route = FakeRoute(FakeApp.origin + '/items', 'POST')
+        route.request.failure = None
+        waits = []
+
+        def wait_for_timeout(ms):
+            waits.append(ms)
+            if abandon_after is not None and len(waits) >= abandon_after and route.request.failure is None:
+                route.request.failure = 'net::ERR_ABORTED'
+                faults.record({'kind': 'console', 'message': 'Save failed: no answer in time', 'url': ''})
+                faults.record({'kind': 'network', 'url': route.request.url, 'message': 'net::ERR_ABORTED'}, route.request)
+        page.wait_for_timeout, page.is_closed = wait_for_timeout, lambda: False
+        faults.step = 3
+        context.route_handler(route)
+        return route, faults, waits
+
+    def test_a_delayed_request_the_page_gives_up_on_is_a_timeout_caused_by_the_fault(self):
+        # The page's own timeout aborts the held request (items 26): it is not sent on, the route is settled, and the
+        # abort and the app's own message are traced to the fault instead of failing the flow as unexpected errors.
+        route, faults, waits = self.delayed(abandon_after=2, expect_errors=['Save failed'])
+        self.assertEqual(route.outcome, 'aborted')
+        self.assertEqual(len(waits), 2)                     # stopped waiting as soon as the page gave up
+        unexpected, unused = faults.resolve()
+        self.assertEqual((unexpected, unused), ([], []))
+        self.assertEqual([e.get('expected_by') for e in faults.events if e['kind'] in ('console', 'network')], [1, 1])
+        # Without expect_errors the app's own message is still an unexpected error; the abort itself is not.
+        route, faults, _ = self.delayed(abandon_after=1)
+        self.assertEqual([e['kind'] for e in faults.resolve()[0]], ['console'])
+
+    def test_a_delayed_request_the_page_waits_for_is_sent_on_after_the_delay(self):
+        route, faults, waits = self.delayed(ms=250)
+        self.assertEqual(route.outcome, 'continued')
+        self.assertGreaterEqual(len(waits), 3)              # held for the whole delay, in short waits
+        self.assertEqual(faults.resolve(), ([], []))
+        self.assertEqual(faults.summary()[0]['hits'], 1)
+
+    def test_a_delayed_request_sent_on_that_then_fails_is_still_unexpected(self):
+        # The delay ended and the request reached the server, which then reset the connection: that failure is not
+        # caused by the delay, so it fails the flow as it did before delay_request traced abandoned requests.
+        route, faults, _ = self.delayed(ms=50, expect_errors=['Save failed'])
+        self.assertEqual(route.outcome, 'continued')
+        faults.record({'kind': 'network', 'url': route.request.url, 'message': 'net::ERR_CONNECTION_RESET'},
+                      route.request)
+        unexpected, _ = faults.resolve()
+        self.assertEqual([(e['kind'], e['message']) for e in unexpected], [('network', 'net::ERR_CONNECTION_RESET')])
+
+    def test_delay_request_accepts_expect_errors(self):
+        data = read_steps([{'action': 'goto', 'path': '/'},
+                           {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 4000, 'times': 1,
+                            'expect_errors': ['Save failed']},
+                           {'action': 'count', 'selector': 'li', 'value': 1}])
+        self.assertEqual(data['flows'][0]['steps'][1]['expect_errors'], ['Save failed'])
+
+    def test_delay_request_expect_errors_follow_the_shared_length_rule(self):
+        # Not a delay_request rule: every expect_errors string must be at least 6 characters, for every fault.
+        with self.assertRaises(ValueError):
+            read_steps([{'action': 'goto', 'path': '/'},
+                        {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 10, 'expect_errors': ['e']},
+                        {'action': 'count', 'selector': 'li', 'value': 1}])
 
     def test_invalid_error_response_fields_are_rejected(self):
         base = {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503}
@@ -782,7 +852,7 @@ class MultiUserConfigTests(unittest.TestCase):
     def test_example_journeys_are_valid_and_existing_journeys_are_unchanged(self):
         for variant in ('broken', 'fixed'):
             flows = quick.read_config(ROOT / f'examples/multi-user/{variant}.json')['flows']
-            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004', 'F005'])
+            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004', 'F005', 'F006'])
         flow = quick.read_config(ROOT / 'examples/quickstart/broken.json')['flows'][0]
         self.assertEqual(quick.flow_actors(flow), [quick.DEFAULT_ACTOR])
         self.assertEqual(quick.step_actors(flow, flow['steps'][0]), [quick.DEFAULT_ACTOR])
@@ -1045,9 +1115,27 @@ class ConcurrencyAndDenialTests(unittest.TestCase):
         faults = quick.Faults()
         faults.events = events
         self.assertEqual(len(faults.resolve()[0]), 4)   # everything else is still an unexpected error
-        late = [{'kind': 'http', 'step': 8, 'status': 409}, {'kind': 'http', 'step': 9, 'status': 409}]
+        late = [{'kind': 'http', 'step': 8, 'status': 409, 'sent_at_step': 7},
+                {'kind': 'http', 'step': 9, 'status': 409, 'sent_at_step': 7}]
         quick.expect_status_events(late, 7, 409, limit=1, later=True)
         self.assertEqual([e.get('expected_by') for e in late], ['step 7', None])   # at most n - 1 losers
+
+    def test_a_late_expected_status_counts_only_answers_to_requests_sent_during_that_step(self):
+        """sweep N14: the answer to a released click may arrive while a later step runs, but a 409 or 500 that a
+        later step's own request got is a real error, not the refusal the earlier step declared."""
+        message = 'Failed to load resource: the server responded with a status of 409 (Conflict)'
+        events = [{'kind': 'http', 'step': 8, 'status': 409, 'url': 'u/b', 'sent_at_step': 8},     # step 8's own request
+                  {'kind': 'console', 'step': 8, 'message': message, 'url': 'u/b'},
+                  {'kind': 'http', 'step': 9, 'status': 409, 'url': 'u/c'},                        # sent before routing
+                  {'kind': 'http', 'step': 6, 'status': 409, 'url': 'u/a', 'sent_at_step': 6}]     # an earlier step's
+        self.assertEqual(quick.expect_status_events(events, 7, 409, limit=1, later=True), 0)
+        self.assertEqual([e.get('expected_by') for e in events], [None] * 4)   # no refusal from step 7 at all
+        events = [{'kind': 'console', 'step': 8, 'message': message, 'url': 'u/b'},
+                  {'kind': 'http', 'step': 8, 'status': 409, 'url': 'u/b', 'sent_at_step': 8},
+                  {'kind': 'http', 'step': 8, 'status': 409, 'url': 'u/a', 'sent_at_step': 7},
+                  {'kind': 'console', 'step': 8, 'message': message, 'url': 'u/a'}]
+        self.assertEqual(quick.expect_status_events(events, 7, 409, limit=1, later=True), 1)
+        self.assertEqual([e.get('expected_by') for e in events], [None, None, 'step 7', 'step 7'])
 
 
 class FakeClock:
@@ -1106,6 +1194,9 @@ class FakeElement:
 
     def evaluate(self, expression):
         self.page.app.clicks.append((self.page.actor, self.selector))
+        after = self.page.app.after_click.get(self.selector)
+        if after:
+            after(self.page)
 
 
 class FakeLocator:
@@ -1122,6 +1213,9 @@ class FakeLocator:
     def click(self, trial=False):
         if not trial:
             self.page.app.clicks.append((self.page.actor, self.selector))
+            after = self.page.app.after_click.get(self.selector)
+            if after:
+                after(self.page)
 
     def select_option(self, value):
         self.page.app.selected.append((self.selector, value))
@@ -1360,8 +1454,9 @@ class NoClockBrowser(FakeBrowser):
         return context
 
 
-def run_main_with_fakes(test, flows, browser_cls=FakeBrowser, app=None, args=(), env=None, extra=None):
-    """Run quick.main('check') in a temporary project with run_browser replaced by fakes. Returns (summary, exit, root)."""
+def run_main_with_fakes(test, flows, browser_cls=FakeBrowser, app=None, args=(), env=None, extra=None, pre_existing=()):
+    """Run quick.main('check') in a temporary project with run_browser replaced by fakes. Returns (summary, exit, root).
+    pre_existing: files that appear in the project once the run has started (after its empty-output check)."""
     import os
     tmp = tempfile.TemporaryDirectory()
     test.addCleanup(tmp.cleanup)
@@ -1372,6 +1467,9 @@ def run_main_with_fakes(test, flows, browser_cls=FakeBrowser, app=None, args=(),
     app = app or FakeApp()
 
     def fake_run_browser(config_data, project, out, report):
+        for name in pre_existing:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text('x')
         browser = browser_cls(app)
         states = quick.sign_in(browser, fake_expect, config_data, app.origin, out, report, None)
         for flow in config_data['flows']:
@@ -1663,6 +1761,69 @@ class MultiUserRunTests(unittest.TestCase):
         self.assertEqual(result['step_log'][0]['status'], 'not checked')
         self.assertEqual(result['step_log'][1]['status'], 'not run')
 
+    def test_a_journey_whose_setup_crashes_is_never_reported_as_passed(self):
+        """sweep N16: the result is listed before the journey is set up; a crash there must not leave it a pass."""
+        class BrokenBrowser(FakeBrowser):
+            def new_context(self, **options):
+                raise RuntimeError('Target page, context or browser has been closed')
+        flow = {'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}
+        for case in ('context', 'folder'):
+            with self.subTest(case=case):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    if case == 'context':
+                        summary, code, root = run_main_with_fakes(self, [flow], BrokenBrowser)
+                    else:      # the journey's evidence folder cannot be made
+                        summary, code, root = run_main_with_fakes(self, [flow], pre_existing=['out/F001/x'])
+                self.assertEqual(code, 2)
+                self.assertEqual(summary['status'], 'error')
+                result = summary['flows'][0]
+                self.assertEqual(result['status'], 'not_checked')
+                self.assertIn('could not be set up, so none of its steps ran', result['error'])
+                self.assertEqual([e['status'] for e in result['step_log']], ['not run', 'not run'])
+                html = (root / 'out/report.html').read_text()
+                self.assertIn('0 passed', html)
+                entries = quick.flow_assertions(summary, 'F001')
+                self.assertFalse(any(e['passed'] for e in entries))
+
+    def test_a_journey_stopped_by_a_signal_is_not_checked_and_the_run_exits_2(self):
+        class Interrupting(FakeBrowser):
+            def new_context(self, **options):
+                context = super().new_context(**options)
+                original = context.new_page
+
+                def new_page():
+                    page = original()
+                    page.goto = lambda url: (_ for _ in ()).throw(quick.Stopped('SIGTERM'))
+                    return page
+                context.new_page = new_page
+                return context
+        flow = {'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            summary, code, root = run_main_with_fakes(self, [flow], Interrupting)
+        self.assertEqual(code, 2)
+        self.assertIn('Clickthrough: stopped by SIGTERM before the run finished', stderr.getvalue())
+        self.assertEqual(summary['status'], 'error')
+        self.assertIn('stopped by SIGTERM', summary['error'])
+        result = summary['flows'][0]
+        self.assertEqual(result['status'], 'not_checked')
+        self.assertEqual([e['status'] for e in result['step_log']], ['not checked', 'not run'])
+
+    def test_flow_id_data_is_reserved_for_the_app_data_folder(self):
+        """sweep N16: the app's CT_DATA_DIR is data/ in the run folder, so a journey with that ID could never run."""
+        for fid in ('data', 'Data', 'DATA'):
+            with self.subTest(fid=fid), tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / 'config.json'
+                file.write_text(json.dumps(dict(config_with([GOTO, TITLE]), flows=[{'id': fid, 'title': 't', 'steps': [GOTO, TITLE]}])))
+                with self.assertRaises(ValueError) as caught:
+                    quick.read_config(file)
+                self.assertIn('flow ID "data" is reserved', str(caught.exception))
+        for fid in ('data2', 'my-data', 'F001'):
+            with tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / 'config.json'
+                file.write_text(json.dumps(dict(config_with([GOTO, TITLE]), flows=[{'id': fid, 'title': 't', 'steps': [GOTO, TITLE]}])))
+                quick.read_config(file)
+
     def test_not_checked_run_exits_2_and_real_failure_exits_1(self):
         not_checked = {'id': 'F001', 'title': 'no clock', 'steps': [
             {'action': 'clock_install'}, {'action': 'goto', 'path': '/'}, {'action': 'count', 'selector': 'li', 'value': 1}]}
@@ -1926,6 +2087,15 @@ class MultiUserRunTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     return self.run_main(root, stub, ['--output', str(root / 'out')], {})
 
+        def stopped():
+            def stub(config, root, out, report):
+                raise KeyboardInterrupt      # Ctrl-C; SIGTERM and SIGHUP raise the same way
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / 'clickthrough.json').write_text(json.dumps(dict(config_with([]), flows=[good])))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return self.run_main(root, stub, ['--output', str(root / 'out')], {})
+
         def verified(status='pass', summary=True):
             with tempfile.TemporaryDirectory() as tmp:
                 out, artifacts = Path(tmp), {}
@@ -1955,6 +2125,7 @@ class MultiUserRunTests(unittest.TestCase):
                 fakes([good], env={'CT_ASSERTIONS_FILE': str(Path(tempfile.mkdtemp()) / 'a.json')}),
                 fakes([good], args=['--flow', 'F001'], env={'CT_FLOW_ID': 'F002'})),
             ('check', 'unknown option'): lambda: cli('check', '--no-such-option'),
+            ('check', 'stopped by Ctrl-C, SIGTERM or SIGHUP before it finished'): stopped,
             ('init', 'the file was created'): lambda: cli('init'),
             ('init', 'the file already exists'): lambda: cli('init', files={'clickthrough.json': valid}),
             ('verify', 'the run passed and every artifact matches its hash'): verified,
@@ -1990,6 +2161,14 @@ class MultiUserRunTests(unittest.TestCase):
 
 GOTO = {'action': 'goto', 'path': '/'}
 TITLE = {'action': 'text', 'selector': 'h1', 'value': 'Notes'}
+
+
+def send_refusal(page, path, status):
+    """A request the page sends now (through the context's route, as every request in the browser) and the error
+    status the server answers it with."""
+    route = FakeRoute(FakeApp.origin + path, 'POST')
+    page.context.route_handler(route)
+    page.handlers['response'](FakeResponse(route.request.url, status, request=route.request))
 
 
 class KeyboardAndDuplicateSubmitTests(unittest.TestCase):
@@ -2075,7 +2254,7 @@ class KeyboardAndDuplicateSubmitTests(unittest.TestCase):
         def refuse(count):
             def after(page):
                 for _ in range(count):
-                    page.handlers['response'](FakeResponse(FakeApp.origin + '/items', 409))
+                    send_refusal(page, '/items', 409)
             return after
         for refusals, status in ((1, 'pass'), (2, 'fail')):
             with self.subTest(refusals=refusals):
@@ -2091,6 +2270,59 @@ class KeyboardAndDuplicateSubmitTests(unittest.TestCase):
         flow, _, _, tmp = run_fake(self.submit_flow(TITLE), app)
         self.addCleanup(tmp.cleanup)
         self.assertEqual(flow['status'], 'fail')
+
+    def test_together_expect_status_counts_only_refusals_of_the_released_clicks(self):
+        """sweep N14, for together: one refusal of the released clicks is expected; a 409 that a later step's own
+        request got is not, even though at most n - 1 = 1 refusal was allowed and none came from the release."""
+        steps = [{'actor': 'alice', 'action': 'goto', 'path': '/'}, {'actor': 'bob', 'action': 'goto', 'path': '/'},
+                 {'action': 'together', 'expect_status': 409, 'steps': [{'actor': 'alice', 'action': 'click', 'selector': '#save'},
+                                                                        {'actor': 'bob', 'action': 'click', 'selector': '#save'}]},
+                 {'actor': 'alice', 'action': 'click', 'selector': '#other'},
+                 {'actor': 'alice', 'action': 'text', 'selector': 'h1', 'value': 'Notes'}]
+        for refused_release, status in ((True, 'pass'), (False, 'fail')):
+            with self.subTest(refused_release=refused_release):
+                app = self.app()
+                if refused_release:
+                    app.after_click['#save'] = lambda page: page.actor == 1 and send_refusal(page, '/items', 409)
+                else:
+                    app.after_click['#other'] = lambda page: send_refusal(page, '/items/other', 409)
+                flow, out, _, tmp = run_fake(multi_flow(steps), app)
+                self.addCleanup(tmp.cleanup)
+                self.assertEqual(flow['status'], status, flow.get('error'))
+                http = [e for e in json.loads((out / 'M001/events.json').read_text()) if e['kind'] == 'http']
+                self.assertEqual([(e['sent_at_step'], e.get('expected_by')) for e in http],
+                                 [(3, 'together step 3')] if refused_release else [(4, None)])
+
+    def test_expect_status_does_not_absorb_an_error_that_a_later_step_got(self):
+        """sweep N14: the declared refusal is tied to the duplicate request the step sent. A 409 answering a later
+        step's own request is a real error, so the journey fails."""
+        later_click = {'action': 'click', 'selector': '#other'}
+        app = self.app()
+        app.after_click['#other'] = lambda page: send_refusal(page, '/items/other', 409)
+        flow, out, _, tmp = run_fake(self.submit_flow(later_click, TITLE, expect_status=409), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail', flow.get('error'))
+        self.assertIn('Browser errors were observed (1 not caused by an injected fault)', flow['error'])
+        http = [e for e in json.loads((out / 'F001/events.json').read_text()) if e['kind'] == 'http']
+        self.assertEqual([(e['sent_at_step'], e.get('expected_by')) for e in http], [(3, None)])
+
+    def test_the_refusal_of_the_duplicate_still_counts_when_its_answer_arrives_during_the_next_step(self):
+        sent = []
+
+        def send(page):     # the duplicate request leaves during step 2
+            route = FakeRoute(FakeApp.origin + '/items', 'POST')
+            page.context.route_handler(route)
+            sent.append(route.request)
+
+        def answer(page):   # and its refusal arrives while step 3 runs
+            page.handlers['response'](FakeResponse(sent[0].url, 409, request=sent[0]))
+        app = self.app()
+        app.after_click.update({'#save': send, '#other': answer})
+        flow, out, _, tmp = run_fake(self.submit_flow({'action': 'click', 'selector': '#other'}, TITLE, expect_status=409), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        http = [e for e in json.loads((out / 'F001/events.json').read_text()) if e['kind'] == 'http']
+        self.assertEqual([(e['step'], e['sent_at_step'], e['expected_by']) for e in http], [(3, 2, 'submit_twice step 2')])
 
 
 class HistoryAndCookieTests(unittest.TestCase):

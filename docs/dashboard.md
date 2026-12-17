@@ -125,6 +125,21 @@ From `ct-history.py` (imported, not re-implemented; see [history.md](history.md)
   reading: `flaky` (nothing but the result changed) or `changed` with what
   changed. The product fingerprint is compared per flow's receipts, so a run
   made on a changed product is visible even for flows that did not change.
+  Below that, **Observed assertions and steps** (`scripts/ct_compare.py`): for
+  every flow with a valid receipt in both runs, whatever its status did, the
+  assertions whose observed value, `passed` or `outcome` changed (previous and
+  latest observed value), assertions added or removed (matched by their
+  `expected` text and, when several share it, by occurrence), and, when both
+  receipts are agent-reported walks, the steps whose `do` or `saw` changed (by
+  position). An executed receipt's assertions are those in result.json, which
+  ct-history only accepts when they match the assertions.json its run wrote; an
+  agent-reported receipt's assertions and steps come from the observations.json
+  its receipt lists among its artifacts, or from result.json when it lists none.
+  Flows whose assertions and steps did not change are
+  counted, not listed. A flow whose receipt is known from the ledger only, or
+  cannot be read, is named with the reason and not compared. Flows with a
+  receipt in only one of the two runs are counted as before. This text is
+  redacted with `ct_core.redact` like the rest of the page.
 - **Per flow**, a strip of the valid receipts oldest to newest (`P` pass, `F`
   fail, `*` agent-reported, at most the last 30), the stability label with the
   counts behind it (`stable_pass`, `flaky`, `passing_agent_reported_only` and so

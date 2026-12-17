@@ -29,7 +29,9 @@ Every command takes `--project DIR` (before the command) and `--json`.
   `gherkin`. It writes nothing.
 - `add` writes a record to `.clickthrough/requirements.yaml` only when the quote
   is found in the cited file. Both sides are compared after Markdown
-  flattening (list, quote and heading markers removed, wrapped lines joined,
+  flattening (list, quote and heading markers removed, a heading's closing
+  `#`s dropped only when a space comes before them, as in CommonMark, so
+  "## Support C#" keeps its `#`; wrapped lines joined,
   emphasis, code ticks and link targets removed, link text kept, table cells
   read one by one), whitespace collapsing and case folding. The quote must
   start and end on a whole word or number: "at most 10" is not found in "at

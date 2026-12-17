@@ -84,7 +84,7 @@ import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import flow_digest, read_registry  # noqa: E402
+from ct_core import RUNNER_STOP_SECONDS, flow_digest, owner_env, read_registry, stop_owned  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RANK = {'pass': 0, 'fail': 1, 'error': 2, 'not_run': 2}
@@ -329,7 +329,7 @@ def not_runnable(flow, target):
     return None
 
 
-def launch(job, args, root, folder, command):
+def launch(job, args, root, folder, command, env=None):
     """Start one flow. Its command is built from flows.yaml as read now, not at
     startup, and `ct.py run` refuses if the flow changes after this read, so the
     receipt always names the test file the command ran. Returns False (with a
@@ -360,7 +360,7 @@ def launch(job, args, root, folder, command):
               '--', *argv]
     with job['stdout'].open('w') as out, job['log'].open('w') as err:
         # Own process group, so stopping it never touches this tool or its siblings.
-        job['process'] = subprocess.Popen(runner, cwd=root, stdout=out, stderr=err, start_new_session=True)
+        job['process'] = subprocess.Popen(runner, cwd=root, stdout=out, stderr=err, start_new_session=True, env=env)
     job['started'], job['clock'] = datetime.now(timezone.utc), time.monotonic()
     return True
 
@@ -390,8 +390,9 @@ def finish(job, root):
         job['reason'] = lines[-1] if lines else f'runner exited {process.returncode} without a result'
 
 
-def stop_all(running):
-    """Ask every runner to stop (it kills its test's process group), then force it."""
+def stop_all(running, owner=None):
+    """Ask every runner to stop (it stops its test and what the test started), then force it, then stop what a
+    forced runner left behind: only processes carrying this batch's owner token."""
     running = [job for job in running if 'process' in job]
     # PermissionError too: macOS answers "not permitted", not "no such process", for a
     # group whose processes have all exited but are not collected yet. Without it one
@@ -401,7 +402,8 @@ def stop_all(running):
             os.killpg(job['process'].pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             pass
-    deadline = time.monotonic() + 10
+    # Long enough for a runner to stop its test gracefully and then what the test left running.
+    deadline = time.monotonic() + RUNNER_STOP_SECONDS
     for job in running:
         try:
             job['process'].wait(timeout=max(0.1, deadline - time.monotonic()))
@@ -411,6 +413,8 @@ def stop_all(running):
             except (ProcessLookupError, PermissionError):
                 pass
             job['process'].wait()
+    if owner is not None:
+        stop_owned(owner)
 
 
 def main():
@@ -524,6 +528,7 @@ def main():
     folder = root / '.clickthrough/runs' / args.run_id / 'parallel'
     folder.mkdir(mode=0o700, exist_ok=True)
     pending = [job for job in jobs if job['reason'] is None]
+    owner, env = owner_env(dict(os.environ))     # marks every process the batch starts, at any depth
     running = []
     interrupted = False
     error = None
@@ -548,7 +553,7 @@ def main():
                     continue
                 pending.remove(job)
                 running.append(job)     # before launching, so an interrupt always finds it
-                if not launch(job, args, root, folder, command):
+                if not launch(job, args, root, folder, command, env):
                     running.remove(job)
                     continue
                 if job['flow'].get('serial_group') is not None:   # flows with no group never wait for each other
@@ -575,7 +580,7 @@ def main():
             error = f'{type(exc).__name__}: {exc}'
             why = 'stopped after a ct-parallel error'
             print('ct-parallel: ' + error + '; stopping every running flow', file=sys.stderr)
-        stop_all(running)
+        stop_all(running, owner)
         for job in running:
             if 'process' not in job:
                 job['outcome'], job['reason'] = 'error', why + ' while starting'

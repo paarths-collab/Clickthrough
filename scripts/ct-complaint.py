@@ -154,6 +154,21 @@ def load_yaml(path, what):
         raise Invalid(f"cannot read {what}: {str(exc).splitlines()[0]}")
 
 
+def type_name(value):
+    """A YAML-facing name for a value's type, for shape messages (never the value itself)."""
+    if isinstance(value, bool):
+        return "a true/false value"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, list):
+        return "a list"
+    if isinstance(value, dict):
+        return "an object"
+    return f"a {type(value).__name__}"
+
+
 def load_complaint(path):
     doc = load_yaml(path, path.name)
     if not isinstance(doc, dict):
@@ -268,14 +283,16 @@ def shape_problems(doc, stem):
                                  "keep one", f"complaint.{key}"))
     for key in ("final", "links"):
         if doc.get(key) is not None and not isinstance(doc[key], dict):
-            found.append(problem("shape", f"{key} must be an object", key))
+            found.append(problem("shape", f"{key} must be an object (a mapping of fields), not "
+                                 f"{type_name(doc[key])}", key))
     final = doc.get("final") if isinstance(doc.get("final"), dict) else {}
     if final.get("outcome", "") not in OUTCOMES:
         found.append(problem("shape", "final.outcome must be empty, reproduced, not_reproduced or cannot_tell",
                              "final.outcome"))
     attempts = doc.get("attempts", [])
     if attempts is not None and not isinstance(attempts, list):
-        found.append(problem("shape", "attempts must be a list", "attempts"))
+        found.append(problem("shape", "attempts must be a list of attempt objects, not "
+                             f"{type_name(attempts)}", "attempts"))
     for n, attempt in enumerate(as_list(attempts)):
         where = f"attempts[{n}]"
         if not isinstance(attempt, dict):

@@ -22,6 +22,13 @@ python3 .clickthrough/bin/ct-applicable.py --json     # everything, as JSON
 python3 .clickthrough/bin/ct-applicable.py --dry-run  # print it, write nothing
 ```
 
+It reports framework and dependency signals (manifests, imports, file kinds),
+not an environment inventory: a database driver counts as a `persistence`
+signal without naming the database, and compose services are not listed.
+Databases and services are identified by the agent skill (`ct-discover`, then
+`ct-env` for the local stack), not by a deterministic tool
+([release limits](release-limits.md)).
+
 It is deterministic, makes no network or model calls, and writes exactly one
 file: `.clickthrough/applicability.yaml`, a proposal. It refuses to write when
 `.clickthrough` or that file is a symbolic link (a link committed in a
@@ -160,8 +167,10 @@ uploads in its pattern tables.
 Not read for signals (and, apart from the silent folders above, named under
 `blocked_by` as not inert): test code (same rule as `ct-inventory.py`; read
 only to check it shows no interface or server), minified files, the rest of
-`ct-inventory.py`'s skip list (`dist`, `build`, `out`, `target`, `env`, `obj`, `vendor`,
-`generated`, `third_party`, hidden folders other than `.github`), generated
+the skip list (`ct-inventory.py`'s `dist`, `build`, `out`, `target`, `env`, `obj`, `vendor`
+and hidden folders other than `.github`, plus `generated`, `third_party` and
+`_build`, which this scan adds; `ct-inventory.py` run on its own still reads
+`generated` and `third_party` and lists what it finds there), generated
 API documentation pages (pdoc, Sphinx, Javadoc, TypeDoc, Doxygen, rustdoc,
 ...), generic templates that hold no element (configuration and code
 templates; each one is read to decide), and development requirements files

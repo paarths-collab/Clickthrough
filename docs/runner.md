@@ -20,6 +20,14 @@ inside the project, the installer edits (and backs up) that file and leaves the
 link as it is; a link that points outside the project or at nothing is refused
 before anything changes.
 
+Any other symlink on a path the installer writes is refused before anything
+changes: inside `.clickthrough/bin/`, `templates/` or `sandbox/`, inside an
+installed skill folder, at `browser-requirements.txt`, `guide.md`, `runs/`,
+`clickthrough-tests/`, `.clickthrough-backups/` or `.gitignore`, or at any
+folder above them. Every file is copied to a temporary file and renamed into
+place, so a link is replaced or refused, never written through, and the
+installer cannot change a file outside the project.
+
 `new-run.sh` and `ct-new-run.py` start the run in the nearest folder, from the
 current one upward, that contains `.clickthrough/`. Pass `--project` to choose
 another.
@@ -282,8 +290,9 @@ imports that module at start), `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
 `RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`,
 `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `LD_PRELOAD`, `LD_AUDIT`,
 `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH` or `DYLD_FRAMEWORK_PATH`. The
-receipt records why as `binding_problem`, the runner warns to unset the
-variable, and the gate answers `CANNOT TELL (passes run in an environment that
+receipt records why as `binding_problem` and the variables in
+`inherited_code_loading_env` (whatever else is wrong with the command), the
+runner warns to unset the variable, and the gate answers `CANNOT TELL (passes run in an environment that
 sets PYTHONWARNINGS, which can load other code before the test: F1; rerun them
 with that variable unset)`. The test is started with no standard input. Left out on purpose: `LD_LIBRARY_PATH`, which many CI images and conda
 environments set, and `PYTHONIOENCODING` and `PYTHONBREAKPOINT`, which load no
@@ -293,7 +302,13 @@ Python loads compiled bytecode from `__pycache__` folders, which are not
 product content, so a `.pyc` there could change what runs without changing any
 hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 `PYTHONPYCACHEPREFIX` folder of the run's own, replacing any inherited one, and
-removes it afterwards. A program the test starts with an environment of its
+removes it afterwards. When the inherited `PYTHONPYCACHEPREFIX` (or `-X
+pycache_prefix`) is a folder inside the project, `ct.py` itself writes no
+bytecode (its own imports would otherwise write `.pyc` files there, changing the
+product fingerprint under the run, which then aborted as stale) and takes the
+variable out of the environment of the programs it starts. Python writes the
+bytecode of its own start-up modules there before `ct.py` starts, so start the
+run (`new-run.sh`) with the same environment as `ct.py run`. A program the test starts with an environment of its
 own (a product started with only `PATH` set) does not get that folder, so
 before the test `ct.py run` also deletes the compiled files in the project's
 `__pycache__` folders: every `.pyc` Git ignores or does not track, except, in a
@@ -357,7 +372,11 @@ exception is a wrapper `ct-adopt.py wrap` writes, kept exactly as it writes it:
 the gate reads the test, case and ids back from its runner and report lines,
 writes the wrapper again, and binds the file only when the two are the same
 text (the comment line naming the test may differ, since the shell never runs
-it). A comment that says the file was generated does not count by itself. A
+it). Line endings count: a wrapper checked out with CRLF, or one without a
+line break at its end, is not that text, and the reason says to fix its line
+endings. The installer writes `clickthrough-tests/.gitattributes`
+(`*.sh text eol=lf`, unless the folder already has a `.gitattributes`), so
+Git keeps the wrappers at LF in a checkout with `core.autocrlf`. A comment that says the file was generated does not count by itself. A
 wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
 built-in runner) binds when it is that same text with only its comment line
 and its runner line changed, the runner line names no Python (none of the
@@ -481,7 +500,9 @@ result, and a failure still counts. It warns, naming the word that kept the
 command from binding, and records `test_file_in_command: false`. Such a pass
 does not count, since it would be another file's outcome under this flow's
 test. If one suite command runs every flow's test without naming the file,
-pass `--suite-command`: the receipt records `suite_command: true`. Such a pass
+pass `--suite-command`: the receipt records `suite_command: true` (only for a
+command that does not name the test file; never for an inherited variable,
+which the gate checks first, so `--accept-suite-command` never covers it). Such a pass
 still does not show that the flow's own test ran, so by default the gate
 answers `CANNOT TELL (N of M passes ran a suite command that does not name the
 flow's test file, ...)`. `ct-check.py --accept-suite-command` lets them count
@@ -574,8 +595,20 @@ because its `assertions.json` says so. A receipt folder with no
 `assertions.json` (agent-reported walks) is not compared; deleting that file
 together with its artifact entry is a consistent forgery, which only the
 ledger and the guard catch.
-Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
-group, exits 130 and records no result. Once the receipt is being written,
+Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test, exits 130 and
+records no result. The runner sends SIGTERM to the test's whole process group
+first, so a test can stop what it started (the quick check stops its app),
+and SIGKILL to whatever is left after 10 seconds. `--timeout` stops the test
+the same way; the receipt then records exit 124 and a failing assertion "test
+command completes within --timeout" with `source: "runner"`. Every process
+the test starts carries this run's token in `CT_OWNER_TOKENS`, also one in a session of its own (the
+quick check's app, a daemon): when the test ends or is stopped, whatever still
+carries the token gets SIGTERM, then SIGKILL after 3 seconds, and `output.txt`
+says how many were stopped. A process that does not carry the token, such as
+one another run or the user started, is never signalled. The attempt folder
+keeps what the test wrote so far; empty files in it are not listed as
+artifacts, except an empty `assertions.json`: the runner writes into it a
+line saying the test left it empty, records that as a failure, and lists it. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so
 a run that wrote a receipt always reports it.
 These records detect drift and missing evidence; they cannot certify the truth
@@ -627,7 +660,10 @@ One policy applies to reports and CI:
 - Invalid/missing/stale evidence, inventory, cards or coverage prevents READY.
 - Confirmed open critical/high bugs block readiness regardless of flow priority.
   `wont_fix` does not waive a critical/high finding. Unconfirmed serious findings
-  produce CANNOT TELL, likely NOT READY. A critical/high bug marked `fixed` is
+  produce CANNOT TELL, likely NOT READY, unless a run observed a failure: a
+  failing P0 flow is NOT READY whatever else is open, and the unconfirmed bugs
+  are named next to it (`Also open, not confirmed by a run: ...`, in `--json`
+  `unconfirmed_serious_bugs`). A critical/high bug marked `fixed` is
   invalid data unless it lists at least one flow and `fixed_in.run` holds a
   valid executed pass of one of those flows (a live receipt `ct-history.py`
   accepts, or that receipt in its ledger once the folder is pruned). A
@@ -636,12 +672,46 @@ One policy applies to reports and CI:
   fix, and `ct-history.py bugs` must not read the flow as regressed, unstable
   or unproven. When the only failure before the fix is agent-reported (no
   executed test failed before it), the fix counts only with
-  `--accept-agent-reported`, and the gate warns that it did. A bug only
-  traced or read is closed by adding the flow that proves the fix and running it.
+  `--accept-agent-reported`, and the gate warns that it did; for a bug found
+  by running (below) READY also names it (`1 bug(s) found by running closed
+  with only an agent-reported failure before the fix, ...`, in `--json`
+  `fixed_against_agent_reported_failure`). A bug only
+  traced or read (`how_known: traced` or `read`) is closed by adding the flow
+  that proves the fix and running it: nothing needs to have failed before. A
+  bug found by running was seen failing, so its flow's test must be too. A bug
+  counts as found by running when `how_known` is `ran`, and also when
+  `bugs.yaml` now says `traced` or `read` but `found_in.run` names a run (a
+  `found_in` that is not a mapping is read as naming one), it has `proof`
+  files, a ledger snapshot (`ct-history.py snapshot`) recorded it as
+  `how_known: ran`, or the last commit's `bugs.yaml` says `how_known: ran`:
+  relabelling it when marking it fixed does not avoid the rule. For such a bug, with no failing receipt of the flow on record before
+  `fixed_in.run`, the bug's `fixed` is invalid data. Record an executed
+  failing run of the flow before the fix (run the new test on the unfixed
+  product), or have a person accept the fix without one in
+  `.clickthrough/approvals.yaml`:
+
+  ```yaml
+  fix_without_failing_run:
+    B001:
+      accepted_by: Dana Lee
+      accepted_on: 2026-12-08
+      reason: the failure was seen in a walk before the flow had a test
+      run: RUN_ID           # the bug's fixed_in.run; another run is not covered
+  ```
+
+  The acceptance must name who, why and the bug's `fixed_in.run`. The gate
+  then warns, READY names the bug, the person and the reason (`READY (1
+  bug(s) found by running closed with no failing run on record before the
+  fix, accepted: B001 by Dana Lee (...))`), and `--json` lists it under
+  `fixed_without_failing_run`. The gate cannot prove a person wrote it, so
+  guard `approvals.yaml` with `ct-guard.py`.
 - A bug marked `duplicate` leaves the verdict, so its `duplicate_of` must
   name a bug that is not itself a duplicate (two bugs that point at each
   other are invalid data) and that is at least as severe: a critical bug
-  cannot be a duplicate of a low one. An open bug whose listed flows all pass
+  cannot be a duplicate of a low one. A bug whose severity was lowered below
+  `high` since a ledger snapshot recorded it as `critical` or `high` is
+  judged at the recorded severity, as a duplicate and as `fixed` (its fix
+  proof), also when the same edit lowers it and marks it fixed or duplicate. An open bug whose listed flows all pass
   is a warning: record the fix, or list a flow that reproduces it.
 - A `fixed` bug keeps its `flows` and their tests as its regression check. A
   fixed bug found by running (`how_known: ran`) that lists no flow, or whose
@@ -859,6 +929,20 @@ value alone, otherwise the rest of the line (after `=`, up to `&` or the next
 spread over several lines; use `--redact-pattern` for those. It copies only
 `.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
 and report pages stay private. It never overwrites an existing file.
+
+Each flow in a summary names the receipt its registry entry points to (`receipt`),
+so `--compare` also lists, under `assertion_changes`, every flow in both
+summaries whose receipt changed and whose run observed something different:
+assertions whose observed value, `passed` or `outcome` changed (`changed`, with
+`before` and `after`), assertions `added` or `removed` (matched by their
+`expected` text and, when several share it, by occurrence), and changed `steps`
+when both receipts are agent-reported walks. The text is redacted with
+`ct_core.redact`, as `export` does. A flow that cannot be compared is under
+`assertions_not_compared` with the reason: the previous summary names no
+receipt (it was saved by an older version), the flow has no receipt now, a
+receipt is gone (pruned) or unreadable, or its result.json no longer matches the
+assertions.json its run wrote. A flow that points to the same receipt in both
+summaries was not run again and is not listed.
 
 The browser quick check's `report.html` links its screenshots, recordings and
 traces, so it is not shareable as it is. For a version that is:

@@ -4,19 +4,47 @@
 Commands execute only when explicitly supplied to `run -- ...`. `record` writes
 a receipt for a walk an agent did with its own tools; it executes nothing.
 """
+import os
+import sys
+
+
+def _no_bytecode_in_project(argv):
+    """Keep this process from writing compiled bytecode into the project. An inherited PYTHONPYCACHEPREFIX (or
+    -X pycache_prefix) that resolves inside the project would make every import below, and any later one, write a
+    .pyc file there: the product fingerprint changes under the run, which then aborts as stale. Then nothing is
+    written (sys.dont_write_bytecode) and the variable is taken out of the environment programs started from here
+    inherit (a test still gets the run's own folder). Runs before any other import; `--project` is read as main does."""
+    prefix = sys.pycache_prefix
+    if not prefix:
+        return False
+    project = '.'
+    for index, arg in enumerate(argv):
+        if arg == '--project' and index + 1 < len(argv):
+            project = argv[index + 1]
+        elif arg.startswith('--project='):
+            project = arg.split('=', 1)[1]
+        elif arg == '--':  # the test command follows
+            break
+    project, prefix = os.path.realpath(project), os.path.realpath(prefix)
+    if os.path.commonpath([project, prefix]) != project:
+        return False
+    sys.dont_write_bytecode = True
+    os.environ.pop('PYTHONPYCACHEPREFIX', None)
+    return True
+
+
+_no_bytecode_in_project(sys.argv[1:])
 import argparse
 import atexit
 import contextlib
 import signal
 from datetime import datetime, timezone
 import json
-import os
 import re
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import uuid
 try:
@@ -26,7 +54,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
+                         registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
@@ -39,12 +67,43 @@ try:
     import ct_isolate
 except ImportError:  # an install that predates isolation copied no ct_isolate.py
     ct_isolate = None
+try:
+    import ct_compare
+except ImportError:  # an install that predates assertion comparison copied no ct_compare.py
+    ct_compare = None
 
 HERE = Path(__file__).resolve().parent
 QUICK = ('init', 'check', 'verify')
 # Install commands name this interpreter: `python3` on PATH can be another one than the one running ct.py.
 PYTHON = shlex.quote(sys.executable or 'python3')
-PYYAML_FIX = PYTHON + " -m pip install 'PyYAML>=6,<7'"
+
+
+def externally_managed():
+    """True when this Python refuses `pip install` (PEP 668: a Homebrew or Linux distribution Python) and is not a
+    virtual environment, so an install command must make one first."""
+    if sys.prefix != sys.base_prefix:
+        return False
+    try:
+        import sysconfig
+        return os.path.isfile(os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED'))
+    except Exception:  # an unusual layout: assume pip works, as before
+        return False
+
+
+MANAGED = externally_managed()
+VENV_PYTHON = '~/.venvs/clickthrough/bin/python'
+MANAGED_NOTE = (' This Python is managed by the system and refuses pip install (PEP 668), so the fix makes a virtual '
+                'environment in ~/.venvs/clickthrough: use ' + VENV_PYTHON + ' wherever the guide writes python3.')
+
+
+def pip_fix(packages):
+    """The command that installs `packages` into a Python that runs Clickthrough."""
+    if MANAGED:
+        return f'{PYTHON} -m venv ~/.venvs/clickthrough && {VENV_PYTHON} -m pip install {packages}'
+    return f'{PYTHON} -m pip install {packages}'
+
+
+PYYAML_FIX = pip_fix("'PyYAML>=6,<7'") + (f' && {VENV_PYTHON} .clickthrough/bin/ct.py doctor' if MANAGED else '')
 INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
                '&& bash /tmp/clickthrough/install.sh both .')
 # Every line install.sh adds to .gitignore: run logs, proof and complaints can hold private data, the
@@ -129,7 +188,8 @@ def doctor(root):
     version = '.'.join(str(part) for part in tuple(sys.version_info)[:3])
     add('python', tuple(sys.version_info)[:2] >= (3, 11), f'Python {version} ({sys.executable})',
         'Clickthrough needs Python 3.11 or newer: install it, then run this command with that python3')
-    add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python', PYYAML_FIX)
+    add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python.' + (MANAGED_NOTE if MANAGED else ''),
+        PYYAML_FIX)
     ct = root / '.clickthrough'
     rules = [name for name in ('CLAUDE.md', 'AGENTS.md')
              if (root / name).is_file() and '<!-- clickthrough:start -->' in (root / name).read_text(errors='replace')]
@@ -168,7 +228,8 @@ def doctor(root):
         ('exists' if (ct / 'coverage.yaml').is_file() else 'is missing'),
         'Reinstall to restore the template, then fill it in: ' + INSTALL_FIX, required=False)
     # The browser quick check (ct.py check) is optional; the audit runs without it.
-    browser_fix = f'{PYTHON} -m pip install playwright=={BROWSER_PIN} && {PYTHON} -m playwright install chromium'
+    browser_fix = (f'{pip_fix("playwright==" + BROWSER_PIN)} && {VENV_PYTHON if MANAGED else PYTHON} -m playwright '
+                   'install chromium')
     try:
         from importlib import metadata
         found = metadata.version('playwright')
@@ -370,12 +431,19 @@ def main():
             summary['next_action'] = 'Resolve validation/stale evidence errors before trusting prior passes'
         else:
             summary['next_action'] = 'Execute next_flows, then require-ready' if summary['next_flows'] else 'Review verdict and unresolved checks'
+        # The receipt each flow points to, so a later --compare can say what its run observed differently.
+        receipts = {f['id']: (f.get('last_run') or {}).get('result') for f in registry['flows']
+                    if isinstance(f.get('last_run'), dict)}
+        for f in summary.get('flows', []):
+            if isinstance(receipts.get(f.get('id')), str):
+                f['receipt'] = receipts[f['id']]
         if args.compare:
             previous = json.loads(local_file(root, args.compare).read_text())
             before = {f['id']: f['status'] for f in previous.get('flows', [])}
             summary['changes'] = [{'id': f['id'], 'before': before.get(f['id'], 'not_catalogued'), 'after': f['status']}
                                   for f in summary.get('flows', []) if before.get(f['id']) != f['status']]
             summary['removed_flows'] = sorted(set(before) - {f['id'] for f in summary.get('flows', [])})
+            summary['assertion_changes'], summary['assertions_not_compared'] = compare_assertions(root, previous, summary)
         if args.save:
             path = safe_output(root, args.save)
             if not path.is_relative_to(root / '.clickthrough/runs'):
@@ -453,11 +521,16 @@ def main():
     # does not count such a pass unless --suite-command declared it.
     binding_kind = {}
     binding_problem = command_binding(root, command, flow.get('test_file'), kind=binding_kind)
+    command_unbound = binding_problem is not None  # the command itself, whatever the environment
     inherited = code_loading_env(os.environ)
     if binding_problem is None and inherited:
         # Set in the runner's own environment, these load other code before or instead of the test.
         binding_problem = (f'{ENV_UNBOUND}{", ".join(inherited)}, which can load other code before the test')
     names_test = binding_problem is None
+    if inherited and command_unbound:
+        print(f'Clickthrough: warning: {ENV_UNBOUND}{", ".join(inherited)}, which can load other code before the '
+              f'test, so a pass will not count toward READY, also with --suite-command. Unset them and run again '
+              f'({BINDING_DOC})', file=sys.stderr)
     if inherited and binding_problem.startswith(ENV_UNBOUND):
         print(f'Clickthrough: warning: {binding_problem}, so a pass will not count toward READY. Unset '
               f'{", ".join(inherited)} and run again ({BINDING_DOC})', file=sys.stderr)
@@ -522,7 +595,8 @@ def main():
                    'unresolved': [{'path': flow.get('test_file'), 'reason': f'imports could not be read: {exc}'}]}
     # A Python file the reading did not read because it is not UTF-8 text with LF or CRLF line endings may import
     # anything: the run is not bound (the gate checks the files again).
-    by_suite = args.suite_command and not names_test  # --suite-command covers only a command that names no test file
+    # --suite-command covers only a command that names no test file, never an inherited variable that loads code.
+    by_suite = args.suite_command and command_unbound
     text_problem = imports_text_problem(imports)
     if text_problem and names_test:
         binding_problem, names_test = text_problem, False
@@ -544,6 +618,9 @@ def main():
     env['PYTHONPYCACHEPREFIX'] = pycache
     if probes and probes.get('env') is not None:
         probes['env']['PYTHONPYCACHEPREFIX'] = pycache
+    # Every process the test starts carries this run's owner token, also one that leaves the test's process group
+    # (the quick check starts its app in a session of its own): what the test leaves running is found and stopped.
+    owner, env = owner_env(env)
     # Under isolation the test gets only the listed variables, and a sandbox profile checked before it starts.
     argv, env = isolation.start(attempt, env, command) if isolation else (command, env)
     try:
@@ -555,6 +632,7 @@ def main():
         if isolation:
             isolation.close()  # the private TMPDIR is removed on every path
         raise
+    timed_out = False
     with stream:
         process = None
         try:
@@ -567,19 +645,33 @@ def main():
                                            stderr=subprocess.STDOUT,
                                            start_new_session=True, preexec_fn=unblock_interrupts)
             code = process.wait(timeout=args.timeout)
+            # Processes the test started in its group and left running would outlive the receipt.
+            with interrupts_held():
+                if stop_process_group(process.pid):
+                    stream.write('\nClickthrough: the command left processes running in its process group; '
+                                 'they were stopped.\n')
+                left = stop_owned(owner)
+                if left:
+                    stream.write(f'\nClickthrough: the command left {len(left)} process(es) it started running '
+                                 'outside its process group; they were stopped.\n')
         except BaseException as exc:
             # The command runs in its own session, so a Ctrl-C or SIGTERM sent to
-            # this runner never reaches it: stop its whole process group here.
+            # this runner never reaches it: stop it here. SIGTERM first, so it can stop
+            # what it started (the quick check stops its app), then SIGKILL; then
+            # anything it started that is still running (it carries the owner token).
             if process is not None:
                 with interrupts_held():
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait()
+                    stream.write('\nClickthrough: ' + ('timeout' if isinstance(exc, subprocess.TimeoutExpired)
+                                                         else 'stopping') + ': sent SIGTERM to the command\n')
+                    stream.flush()
+                    stop_group_gracefully(process)
+                    left = stop_owned(owner)
+                    if left:
+                        stream.write(f'\nClickthrough: the command left {len(left)} process(es) it started running '
+                                     'outside its process group; they were stopped.\n')
             if isinstance(exc, subprocess.TimeoutExpired):
-                code = 124
-                stream.write('\nClickthrough: command exceeded timeout; process group stopped.\n')
+                code, timed_out = 124, True
+                stream.write(f'\nClickthrough: command exceeded timeout ({args.timeout:g} s); process group stopped.\n')
             elif isinstance(exc, KeyboardInterrupt):
                 stream.write('\nClickthrough: interrupted; process group stopped, no result recorded.\n')
                 raise
@@ -611,7 +703,7 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
-    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
+    if any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
             names_test and binding_kind.get('quick_check') is True and quick_check_not_checked(attempt, code)):
         # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
         # check's own not-checked result may say it, and only when the bound command is that quick check;
@@ -621,6 +713,12 @@ def main():
               'not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); they are recorded as '
               'failures', file=sys.stderr)
         assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
+    if code == 124 and timed_out:
+        # Named as what happened, whatever the stopped test wrote before it was stopped. The runner observed it,
+        # so it carries source "runner" like the other assertions the runner appends.
+        assertions = assertions + [{'expected': f'test command completes within --timeout {args.timeout:g} s',
+                                    'observed': 'timed out; the command was stopped', 'passed': False,
+                                    'source': 'runner'}]
     trace_checks = None
     if trace_spec is not None:
         checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
@@ -634,8 +732,17 @@ def main():
     status = 'pass' if code == 0 and all(a['passed'] for a in assertions) else 'fail'
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})
+    if assertion_path.is_file() and not assertion_path.is_symlink() and not assertion_path.stat().st_size:
+        # A test stopped or crashed after creating its assertions file but before writing it. The receipt records
+        # that as the runner's failure above; the file is still listed and hashed (the gate reads a receipt folder
+        # whose assertions.json is not among its artifacts as edited), so it says what happened instead of nothing.
+        assertion_path.write_text('Clickthrough: the test left this file empty; the run recorded that as a '
+                                  'failure.\n', encoding='utf-8')
     paths = {str(output.relative_to(root)), *args.artifact}
-    paths.update(str(p.relative_to(root)) for p in attempt.rglob('*') if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES)
+    # An empty file the test left (a quiet app's server.log) holds nothing to hash and must not stop the receipt;
+    # a file named with --artifact still has to have content. An empty assertions.json was replaced above.
+    paths.update(str(p.relative_to(root)) for p in attempt.rglob('*')
+                 if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES and p.stat().st_size)
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
@@ -648,6 +755,8 @@ def main():
                                                               for w in command) else {}),
                **({'binding_problem': binding_problem} if binding_problem else {}),
                **({'suite_command': True} if by_suite else {}),
+               # Recorded whatever binding_problem says, so a suite command cannot hide it (the gate checks it first).
+               **({'inherited_code_loading_env': inherited} if inherited else {}),
                **({'isolation': isolation.record} if isolation else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': (registry.get('run') or {}).get('stubs', []),
@@ -914,6 +1023,39 @@ def export_browser_run(root, args):
                       'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
                                          'text and error messages are copied as recorded. Captures remain private.'}))
     return 0
+
+
+def compare_assertions(root, previous, summary):
+    """For each flow in both summaries: what its latest receipt observed differently from the one the previous
+    summary named (ct_compare), redacted with ct_core.redact. Returns (changes, {flow id: why not compared})."""
+    if ct_compare is None:
+        return [], {f['id']: 'ct_compare.py is not installed; reinstall Clickthrough' for f in summary.get('flows', [])}
+    earlier = {f.get('id'): f.get('receipt') for f in previous.get('flows', []) if isinstance(f, dict)}
+    changes, skipped = [], {}
+    for f in summary.get('flows', []):
+        if f['id'] not in earlier:
+            continue  # only in this summary: reported by changes as not_catalogued
+        old, new = earlier[f['id']], f.get('receipt')
+        if not isinstance(old, str) or not isinstance(new, str):
+            skipped[f['id']] = ('the previous summary names no receipt for it (saved before receipts were recorded '
+                                'in summaries, or the flow had not run)' if not isinstance(old, str)
+                                else 'it has no receipt now')
+            continue
+        if old == new:
+            continue  # the same receipt: nothing was observed again
+        records = []
+        for side, path in (('previous', old), ('latest', new)):
+            found, problem = ct_compare.recorded(root, path)
+            if problem:
+                skipped[f['id']] = f'the {side} receipt: {problem}'
+                break
+            records.append(found)
+        if len(records) < 2:
+            continue
+        found = ct_compare.diff(*records)
+        if not ct_compare.unchanged(found):
+            changes.append(redact({'id': f['id'], 'before_receipt': old, 'after_receipt': new, **found}))
+    return changes, redact(skipped)
 
 
 def safe_output(root, relative):

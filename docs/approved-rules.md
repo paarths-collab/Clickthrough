@@ -104,7 +104,20 @@ adding or removing a coverage check, or adding, removing or re-wording a
 not-applicable or excluded entry, does.
 
 The approval is kept in `approvals.yaml`, not in `flows.yaml`, because
-`flows.yaml` changes on every run and so cannot be a protected path.
+`flows.yaml` changes on every run: a file written only by `ct-approve.py` can be
+protected byte for byte. `flows.yaml` is protected too, by content:
+`ct-guard.py` lets a change through only when it sets what a run writes (for an
+existing flow, its `last_run` and `finding`, and its `status` when the new
+status is `pass` or `fail`), so a pull request that commits rerun results
+passes the guard. Values are compared by type as well as content (`true` is
+not `1`, `0` is not `false`, a list is not a `!!pairs` or `!!omap` entry). Any other change is a protected change: a flow added,
+removed or reordered, a step, expectation, priority, target or any other flow
+field, a status set by hand to anything but `pass` or `fail`, an excluded
+surface or area, and everything else outside `flows`. A `flows.yaml` the guard
+cannot parse is a protected change as well, and one it cannot read through
+(a recursive YAML alias, aliases that expand to more than a million values,
+nesting too deep to parse) is "cannot verify", exit 2. See "Protected paths" in
+[pull requests](pull-requests.md).
 
 | Situation | Result |
 |---|---|
@@ -220,11 +233,21 @@ approval or an edit that unlocked it says so in the verdict line itself:
 
 - each changed test of a flow with a failure on record (or of a fixed bug)
   that was approved, with approver and date, as above;
+- each critical or high bug found by running (`how_known: ran`, or a bug
+  relabelled `traced` or `read` that `found_in.run`, `proof` or a ledger
+  snapshot marks as run) closed with
+  no failing run of its flow on record before the fix, with who accepted that
+  under `fix_without_failing_run` and why (`docs/runner.md`). `--json` lists
+  these under `fixed_without_failing_run`; and each such bug closed with
+  only an agent-reported failure before the fix under
+  `--accept-agent-reported` (`fixed_against_agent_reported_failure`);
 - failing flows below P0, with who approved the plan that set those
   priorities and when: `READY (1 lower-priority flow failing: F002, under the
   plan approved by product owner on 2026-01-03)`;
-- each bug that is open or `wont_fix` with a severity below `high` while an
-  earlier `ct-history.py snapshot` recorded it as `critical` or `high`:
+- each bug with a severity below `high`, whatever its status, while an
+  earlier `ct-history.py snapshot` recorded it as `critical` or `high` (a bug
+  marked `fixed` or `duplicate` is also judged at that recorded severity, so
+  lowering it in the same edit does not skip its fix proof):
   `bug B007 lowered from high to low since the ledger snapshot of
   2026-01-02`. `--json` lists these under `severity_lowered`. A snapshot
   records every bug's severity and status in the ledger whenever they changed
@@ -248,7 +271,11 @@ no step could run observed nothing: it is no failure for the flaky rule, a bug
 coming back or the fix proof, before and after pruning. A bug that came back is
 fixed again once the flow passes on the current product, which is not the one
 that failed, with an unchanged or approved test; a failure a person excused
-under `flaky` does not count. `ct.py run` lists each attempt in its run's
+under `flaky` does not count. The gate's way out follows the latest pass after
+the failure: a pass on the product that failed is a flaky result (fix it, or
+have a person excuse the failure under `flaky`); a pass on another product that
+is no longer the current one is no flaky result, only out of date, so the flow
+must be rerun on the current product. `ct.py run` lists each attempt in its run's
 `run.json`, with the flow it ran for (`attempt_flows`); a listed receipt that is
 not in the ledger and is gone, no longer reads as a valid receipt (emptied,
 broken) or names another flow makes the verdict CANNOT TELL (snapshot before
@@ -262,7 +289,14 @@ missing and the ledger file records an executed failure of one of the bug's
 flows, that record stands in for them and the gate only warns. When
 the last commit holds the ledger, the ledger on disk must be that file plus new
 lines, compared line by line (so a CRLF checkout reads the same), whatever the
-Git index says; a rewrite that was itself committed is
+Git index says. Inside a Git repository git must answer: when it refuses (a
+checkout owned by another user that git does not trust, a damaged repository
+such as a branch ref holding garbage or a lost object store), or when HEAD is a
+branch with no commit while other refs have commits (an orphan branch), the
+ledger cannot be compared, which is an error and CANNOT TELL, not a pass;
+outside a repository, or before the first commit (no ref names any commit),
+nothing is compared. A
+rewrite that was itself committed is
 caught only by `ct-guard.py` against a trusted base. The guard keeps
 `.clickthrough/history.jsonl` append-only by default (new lines at its end pass,
 a removed or altered line is a change), so run it against a trusted base, as the
@@ -310,8 +344,9 @@ Any change to the file then needs independent review. An edit to an
 approved case (its expectation, source or flow) or to the approved scope
 (flow ids and priorities, coverage checks, skips and exclusions) shows up as
 a pin mismatch or a stale plan. That does not make the other files safe to
-leave unreviewed. `flows.yaml` changes on every run, so it cannot be a
-protected path, and not everything in it is pinned: which surfaces a flow
+leave unreviewed. `flows.yaml` changes on every run, so the guard protects it
+by content, not byte for byte (run results pass, every other change is
+flagged), and not everything in it is pinned: which surfaces a flow
 touches, which card a surface or goal points to, and which goal a flow
 serves all change which cases count as P0, and none of them is in a pin.
 Review changes to `flows.yaml` in the pull request like code. Nothing here

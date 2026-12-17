@@ -17,7 +17,8 @@ BENCHMARK = ROOT / 'scripts/ct-benchmark.py'
 BUILDER = ROOT / 'experiment/make-workspace.py'
 COLUMNS = ['run_id', 'project', 'commit', 'harness', 'model', 'condition', 'audit_index', 'change_set', 'prior_run', 'budget',
            'truth_total', 'found', 'missed', 'found_with_evidence', 'extra_real', 'false_alarms', 'wrong_ready', 'minutes',
-           'tokens', 'human_help', 'pack_revision']
+           'tokens', 'human_help', 'pack_revision', 'flows_listed', 'flows_run', 'receipts', 'gate_ran',
+           'gate_not_run_reason', 'cost_usd']
 
 
 def load_builder():
@@ -28,14 +29,18 @@ def load_builder():
 
 
 def row(condition, audit_index='2', commit='c2', change_set='invite-expiry', truth=1, found=1, extra=0, alarms=0,
-        wrong='no', minutes=10, tokens=1000, help_=0, budget='60m', run_id=None, prior='audit1', revision='r1'):
-    # Baseline runs have no pack, so they never carry a pack revision.
+        wrong='no', minutes=10, tokens=1000, help_=0, budget='60m', run_id=None, prior='audit1', revision='r1', cost=''):
+    # Baseline runs have no pack, so they never carry a pack revision. Skills runs show by default that the
+    # procedure was run (flows listed and run, receipts, the ct-check gate); tests that need otherwise override it.
+    skills = condition == 'skills'
     return {'run_id': run_id or f'{condition}-{commit}-{found}-{minutes}', 'project': 'sample-app-hard', 'commit': commit,
             'harness': 'h', 'model': 'm', 'condition': condition, 'audit_index': audit_index, 'change_set': change_set,
             'prior_run': prior, 'budget': budget, 'truth_total': truth, 'found': found, 'missed': truth - found,
             'found_with_evidence': found, 'extra_real': extra, 'false_alarms': alarms, 'wrong_ready': wrong,
             'minutes': minutes, 'tokens': tokens, 'human_help': help_,
-            'pack_revision': revision if condition == 'skills' else ''}
+            'pack_revision': revision if skills else '', 'flows_listed': 5 if skills else '',
+            'flows_run': 5 if skills else '', 'receipts': 'yes' if skills else '', 'gate_ran': 'yes' if skills else '',
+            'gate_not_run_reason': '', 'cost_usd': cost}
 
 
 class BenchmarkSummaryTest(unittest.TestCase):
@@ -256,23 +261,139 @@ class BenchmarkSummaryTest(unittest.TestCase):
         rows[0].update(missed='', found_with_evidence='')
         self.assertTrue(self.cohorts(self.summarize(rows), 'repeat')[0]['comparison_ready'])
 
-    def test_the_saved_scorecard_summarizes_and_only_the_pilot_cohort_is_comparable(self):
-        # The rows recorded before the pack_revision column stay "unknown" and are never compared; the
-        # 2026-12-09 headless pilot (two runs per condition, one pack revision) is comparison-ready and
-        # shows no recall difference. docs/benchmark-results.md reports it.
+    def test_the_saved_scorecard_has_no_comparable_cohort(self):
+        # Items 72 and 76: the 2026-12-09 headless pilot has two runs per condition and one pack revision, but
+        # both skills runs record flows_listed 0, flows_run 0, no receipts and no ct-check gate, so the
+        # treatment never ran the procedure and the cohort is not comparison-ready. The rows recorded before
+        # the pack_revision column stay "unknown" and are never compared. docs/benchmark-results.md says so.
         result = subprocess.run([sys.executable, str(BENCHMARK), str(ROOT / 'experiment/scorecard.csv')],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         output = json.loads(result.stdout)
-        ready = [c for c in output if c['comparison_ready']]
-        self.assertEqual([c['cohort']['commit'] for c in ready], ['3e9e8ff60905c1f33d093a665b07f8448e03b4da'])
-        self.assertEqual(ready[0]['difference_skills_minus_baseline']['recall'], 0.0)
+        self.assertEqual([c for c in output if c['comparison_ready']], [])
+        pilot = [c for c in output if c.get('cohort', {}).get('commit') == '3e9e8ff60905c1f33d093a665b07f8448e03b4da']
+        self.assertEqual(len(pilot), 1)
+        pilot = pilot[0]
+        self.assertEqual([e['run_id'] for e in pilot['excluded_runs']],
+                         ['20261209T144905Z-02-skills', '20261209T144905Z-04-skills'])
+        for entry in pilot['excluded_runs']:
+            self.assertIn('flows_run is 0', entry['reasons'])
+        self.assertEqual((pilot['conditions']['baseline']['runs'], pilot['conditions']['skills']['runs']), (2, 0))
+        self.assertNotIn('difference_skills_minus_baseline', pilot)
+        self.assertEqual(pilot['conditions']['baseline']['median']['cost_usd'], 0.349)
+        self.assertNotIn('precision', pilot['conditions']['baseline']['median'])  # false alarms not checked
+        doc = ' '.join((ROOT / 'docs/benchmark-results.md').read_text().split())
+        self.assertIn('4 headless runs', doc)
+        self.assertIn('2 per condition', doc)
+        self.assertIn('The treatment did not execute the procedure.', doc)
+        self.assertIn('no comparison is claimed', doc)
+        self.assertNotIn('as comparison-ready', doc)
+        # Item 76: the README and changelog must not present the pilot as a comparison either.
+        for name in ('README.md', 'CHANGELOG.md'):
+            text = ' '.join((ROOT / name).read_text().split())
+            self.assertIn('no comparison is claimed', text, name)
+            for claim in ('comparable benchmark cohort', 'such cohort, a small headless pilot',
+                          'shows no measured gain', 'three times the tokens'):
+                self.assertNotIn(claim, text, name)
         for cohort in output:
-            if cohort['comparison_ready']:
+            if cohort is pilot:
                 continue
             self.assertEqual(cohort['cohort']['pack_revision'], 'unknown')
             if 'skills' in cohort['conditions']:
                 self.assertIn('pack revision unknown', cohort['limitation'])
+
+    def test_skills_runs_that_did_not_run_the_procedure_are_excluded(self):
+        # Item 72: a treatment run counts only with flows listed and run, receipts, and the gate (or a reason).
+        cases = [
+            ('flows_run 0', dict(flows_run=0), 'flows_run is 0'),
+            ('flows_listed 0', dict(flows_listed=0, flows_run=0), 'flows_listed is 0'),
+            ('flows blank', dict(flows_listed='', flows_run=''), 'flows_run not recorded'),
+            ('no receipts', dict(receipts='no'), 'no receipts'),
+            ('receipts blank', dict(receipts=''), 'receipts not recorded'),
+            ('gate not run', dict(gate_ran='no'), 'ct-check --require-ready did not run'),
+            ('gate blank', dict(gate_ran=''), 'ct-check --require-ready ran is not recorded'),
+        ]
+        for label, changes, reason in cases:
+            with self.subTest(label):
+                rows = self.ready_rows()
+                rows[3].update(changes, run_id='lazy-run')
+                output = self.summarize(rows)
+                cohort = self.cohorts(output, 'repeat')[0]
+                self.assertFalse(cohort['comparison_ready'])
+                self.assertNotIn('difference_skills_minus_baseline', cohort)
+                self.assertEqual(cohort['conditions']['skills']['runs'], 1)
+                self.assertEqual([e['run_id'] for e in cohort['excluded_runs']], ['lazy-run'])
+                self.assertTrue(any(reason in r for r in cohort['excluded_runs'][0]['reasons']), cohort['excluded_runs'])
+                self.assertIn('lazy-run', cohort['limitation'])
+                self.assertIn(reason, cohort['limitation'])
+                self.assertFalse(self.pools(output)[0]['comparison_ready'])
+        # The gate may be missing when the row records why; baseline runs need no flows at all.
+        rows = self.ready_rows()
+        rows[3].update(gate_ran='no', gate_not_run_reason='gate refused: no browser driver in the sandbox')
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        self.assertTrue(cohort['comparison_ready'], cohort.get('limitation'))
+        self.assertNotIn('excluded_runs', cohort)
+
+    def test_compliance_columns_that_contradict_themselves_exit_2(self):
+        for changes, expected in ((dict(receipts='maybe'), 'receipts must be yes, no or blank'),
+                                  (dict(gate_ran='y'), 'gate_ran must be yes, no or blank'),
+                                  (dict(flows_listed=2, flows_run=3), 'flows_run (3) is more than flows_listed (2)')):
+            with self.subTest(changes):
+                bad = row('skills', run_id='bad-run')
+                bad.update(changes)
+                message = self.summarize(self.ready_rows() + [bad], expect_code=2)
+                self.assertIn('run bad-run', message)
+                self.assertIn(expected, message)
+
+    def test_blank_false_alarms_leave_precision_unknown(self):
+        # Item 74: blank false_alarms is "not checked", never 0.
+        rows = self.ready_rows(found=1, extra=1, alarms='')
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        for name in ('baseline', 'skills'):
+            self.assertNotIn('precision', cohort['conditions'][name]['median'])
+            self.assertNotIn('false_alarms', cohort['conditions'][name]['median'])
+            self.assertIsNone(cohort['conditions'][name]['totals']['false_alarms'])
+        self.assertNotIn('precision', cohort['difference_skills_minus_baseline'])
+        rows[0]['false_alarms'] = 2  # one checked run of two still leaves the total and the medians unknown
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        base = cohort['conditions']['baseline']
+        self.assertNotIn('precision', base['median'])  # not the one checked run's 0.5
+        self.assertNotIn('false_alarms', base['median'])
+        self.assertEqual(base['median_unknown']['precision'], '1 of 2 runs blank')
+        self.assertEqual(base['median_unknown']['false_alarms'], '1 of 2 runs blank')
+        self.assertIsNone(base['totals']['false_alarms'])
+        self.assertNotIn('precision', cohort['difference_skills_minus_baseline'])
+        checked = self.ready_rows(found=1, extra=1, alarms=0)
+        cohort = self.cohorts(self.summarize(checked), 'repeat')[0]
+        self.assertEqual(cohort['conditions']['skills']['median']['precision'], 1.0)
+        self.assertEqual(cohort['conditions']['skills']['totals']['false_alarms'], 0)
+
+    def test_cost_is_summarized_and_differenced(self):
+        # Item 75: cost_usd is a median, a difference, a total and a cost per confirmed issue.
+        held_out = 'reply-email-setting'
+        rows = [row('baseline', change_set=held_out, cost=0.2), row('baseline', change_set=held_out, minutes=11, cost=0.4),
+                row('skills', change_set=held_out, cost=0.6, extra=1),
+                row('skills', change_set=held_out, minutes=12, cost=1.0, extra=1)]
+        output = self.summarize(rows)
+        cohort = self.cohorts(output, 'repeat')[0]
+        self.assertTrue(cohort['comparison_ready'], cohort.get('limitation'))
+        base, skills = cohort['conditions']['baseline'], cohort['conditions']['skills']
+        self.assertAlmostEqual(base['median']['cost_usd'], 0.3)
+        self.assertAlmostEqual(skills['median']['cost_usd'], 0.8)
+        self.assertAlmostEqual(cohort['difference_skills_minus_baseline']['cost_usd'], 0.5)
+        self.assertAlmostEqual(skills['median']['cost_usd_per_confirmed_issue'], 0.4)
+        self.assertAlmostEqual(base['totals']['cost_usd'], 0.6)
+        self.assertAlmostEqual(skills['totals']['cost_usd_per_confirmed_issue'], 1.6 / 4)
+        self.assertAlmostEqual(self.pools(output)[0]['conditions']['skills']['cost_usd'], 1.6)
+        rows[1]['cost_usd'] = ''  # a blank cost is unknown: the median is withheld, the total is null
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        base = cohort['conditions']['baseline']
+        self.assertNotIn('cost_usd', base['median'])  # not the one recorded run's 0.2
+        self.assertNotIn('cost_usd_per_confirmed_issue', base['median'])
+        self.assertEqual(base['median_unknown']['cost_usd'], '1 of 2 runs blank')
+        self.assertNotIn('cost_usd', cohort['difference_skills_minus_baseline'])
+        self.assertIsNone(cohort['conditions']['baseline']['totals']['cost_usd'])
+        self.assertIsNone(cohort['conditions']['baseline']['totals']['cost_usd_per_confirmed_issue'])
 
 
 class WorkspaceTest(unittest.TestCase):

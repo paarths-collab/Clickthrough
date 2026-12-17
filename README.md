@@ -136,7 +136,8 @@ rerun and passing, gives READY. Weakened tests are caught elsewhere: `ct-guard.p
 detect drift, not forgery: someone who rewrites every file consistently is not
 caught locally. The enforcement boundary is the guard run from the base revision
 in CI (the template's `protected-paths` job), with required reviewers on the
-protected paths.
+protected paths. [Release limits](docs/release-limits.md) lists the known trust
+assumptions and narrowed claims a release decision has to accept.
 
 ```bash
 python3 .clickthrough/bin/ct.py doctor
@@ -170,26 +171,26 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) (`install.sh … --with-mcp`) |
 | Optional Claude Code Stop hook (`install.sh … --with-hook`) and SessionStart note | `ct-hook.py` | [hooks](docs/hooks.md) |
 | Optional Cursor and Codex rule, MCP and finish-check examples | `ct-agent-hook.py`, `integrations/` | [Cursor and Codex](docs/integrations.md) |
-| Gaps and mechanical conflicts between requirements and flows | `ct-intent.py` | [requirements check](docs/requirements-check.md) |
+| Mechanical requirements review: questions, gaps and textual conflicts between requirements and flows (it does not infer unstated requirements) | `ct-intent.py` | [requirements check](docs/requirements-check.md) |
 | Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
-| Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
+| Check what an AI agent inside the product did, from a recorded trace: tool calls, memory, handoffs and model messages (not system-prompt or instruction changes) | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
 | Select, run and gate the flows a change affects in one command (a change check: READY still needs every flow rerun) | `ct-parallel.py --affected-since REF --new-run --gate` | [parallel runs](docs/parallel.md) |
-| Rerun affected flows while you edit (stops a batch the code has moved past) | `ct-watch.py` | [watch](docs/watch.md) |
+| Rerun affected flows first while you edit (stops a batch the code has moved past; READY still needs every flow rerun) | `ct-watch.py` | [watch](docs/watch.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
 | Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |
 | Post that verdict as your own GitHub App (check run or status; once the App is pinned as the expected source, people without the key cannot post it, but the key's owner and a coding agent on that machine can) | `ct-github-app.py` | [GitHub checks](docs/github-checks.md) |
-| Which check categories apply to this repository, with the evidence | `ct-applicable.py` | [applicability](docs/applicability.md) |
+| Which check categories apply to this repository, from framework and dependency signals, with the evidence (databases and services are identified by the agent, not this tool) | `ct-applicable.py` | [applicability](docs/applicability.md) |
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
 | Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
-| Three runnable browser demos | `examples/` | [demos](docs/demos.md) |
+| Four runnable browser demos | `examples/` | [demos](docs/demos.md) |
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
 | Record stated requirements as checked quotes and map each to a flow | `ct-requirements.py` | [requirements import](docs/requirements-import.md) |
 | Turn a user complaint into a reproduction (`ct-repro` skill) and check its outcome against the receipts | `ct-complaint.py` | [complaints](docs/complaints.md) |
-| Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (not a sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |
+| Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (env-only is a hygiene filter, not a secret boundary; no sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |
 | A token or minute cap a person sets, counted from the session log; an optional Claude Code hook stops new work at it | `ct-budget.py` | [budgets](docs/budgets.md) |
 | Which changed files are consequential (path rules), and a gate that then requires a current independent review | `ct-risk.py` | [consequential changes](docs/risk.md) |
 
@@ -200,12 +201,11 @@ Raw recordings stay private and Git-ignored. Share reviewed sanitized exports.
 The recorded hard-demo baseline and treatment both found 25/25 planted issues;
 the treatment produced a reusable flow/test record at higher initial cost. These
 exploratory runs do not establish a detection improvement. The benchmark tooling
-requires repeated comparable cohorts before presenting a comparison. The first
-such cohort, a small headless pilot, is preliminary: its skills runs did not follow
-the complete Clickthrough verification procedure (no flow list, per-flow tests,
-receipts or gate), so it measured loading the pack, not using it. In it both
-conditions found 24 or 25 of 25, and the pack cost about three times the
-tokens. See [benchmark results](docs/benchmark-results.md).
+requires repeated comparable cohorts before presenting a comparison, and there
+is none yet. A small headless pilot (4 runs, 2 per condition) is preliminary and
+not one: the treatment did not execute the procedure (no flow list, per-flow
+tests, receipts or gate), so it measured loading the pack, not using it, and no
+comparison is claimed. See [benchmark results](docs/benchmark-results.md).
 
 ## License
 
