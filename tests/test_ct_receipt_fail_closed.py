@@ -475,7 +475,7 @@ class FailClosedReceiptTest(unittest.TestCase):
         # sweep N01 (append): with output.txt itself rewritten to carry runner header lines and rehashed, the gate
         # still refuses runner trace or probe results for a flow (pinned by flow_sha256) that declares no
         # trace_rules or probes: ct.py run never checks those for it.
-        from ct_core import run_trace_rules, runner_checks_header
+        from ct_core import run_trace_rules, runner_checks_header, trace_read_line
         result = self.cover_only_s1()
         rel = os.path.dirname(result)
         folder = self.root / rel
@@ -490,7 +490,9 @@ class FailClosedReceiptTest(unittest.TestCase):
         added, checks = run_trace_rules(self.root, spec, folder, sha)
         command, rest = transcript.split('\n', 1)
         rest = rest.split('\n', 1)[1]  # past the runner's own end line
-        output.write_text(command + '\n' + runner_checks_header(spec, sha, None) + rest)
+        checks['trace_sha256'] = hashlib.sha256((folder / 't.jsonl').read_bytes()).hexdigest()
+        output.write_text(command + '\n' + runner_checks_header(spec, sha, None) + rest
+                          + trace_read_line('t.jsonl', checks['trace_sha256']))
 
         def change(r):
             r['assertions'] += added

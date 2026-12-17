@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -951,6 +952,9 @@ def run_trace_rules(root, spec, evidence_dir, rules_sha256, rules_path=None, kee
         data = source.read_bytes()
         if hashlib.sha256(data).hexdigest() != rules_sha256:
             raise tool.InputError('the rules file changed while the test ran')
+        if os.path.islink(Path(evidence_dir) / spec['file']):
+            # Only a regular file the test wrote is checked (and its hash recorded, trace_file_sha256).
+            raise tool.InputError(f"the trace {spec['file']} is a link, not a file the test wrote")
         if keep_copy:
             copy.write_bytes(data)
         results = tool.evaluate(tool.load_rules(str(copy if keep_copy else source)),
@@ -979,6 +983,44 @@ RUNNER_END = 'Clickthrough: the test output follows'
 RUNNER_LINES_REWRITTEN = 'Clickthrough: the test rewrote the runner lines above; ct.py run wrote them again'
 REWRITTEN_ASSERTION = {'expected': 'the runner lines in output.txt stay as ct.py run wrote them',
                        'observed': 'the test rewrote them', 'passed': False}
+
+
+# After the test and the trace-rule check, ct.py run ends output.txt with the hash of the trace file it checked the
+# rules against (null when there was no regular file to read: none written, a folder, a link), and keeps the same in
+# trace_checks.trace_sha256. The gate requires the receipt folder's trace file to still have that hash (or still be
+# no regular file): a trace written, removed or swapped after the run cannot back a recomputed pass. This also covers
+# a trace file whose extension is not hashed among the artifacts (.ndjson).
+TRACE_READ = 'Clickthrough: the runner checked the trace file '
+
+
+def trace_file_sha256(path):
+    """The sha256 of the regular file at path (not followed through a link), or None when there is none to read."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def trace_read_line(name, sha256):
+    return TRACE_READ + json.dumps({'file': name, 'sha256': sha256}, sort_keys=True) + '\n'
+
+
+def runner_trace_read(text):
+    """The {file, sha256} ct.py run recorded on the last line of output.txt for the trace it checked, or None."""
+    last = text.rstrip('\n').rsplit('\n', 1)[-1]
+    if not last.startswith(TRACE_READ):
+        return None
+    try:
+        record = json.loads(last[len(TRACE_READ):])
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or set(record) != {'file', 'sha256'} or not isinstance(record['file'], str) \
+            or not (record['sha256'] is None or (isinstance(record['sha256'], str)
+                                                 and re.fullmatch(r'[0-9a-f]{64}', record['sha256']))):
+        return None
+    return record
 
 
 def runner_probes_planned(probes):
@@ -2245,10 +2287,11 @@ def recorded_assertions_problem(root, receipt, result_path):
                                              if not (k == 'outcome' and v == NOT_CHECKED)}:
                     return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
             extra = result[len(written):]
-    return runner_assertions_problem(root, receipt, folder, result, extra, runner_checks_declared(transcript))
+    return runner_assertions_problem(root, receipt, folder, result, extra, runner_checks_declared(transcript),
+                                     runner_trace_read(transcript))
 
 
-def runner_assertions_problem(root, receipt, folder, result, extra, declared=(None, False, False)):
+def runner_assertions_problem(root, receipt, folder, result, extra, declared=(None, False, False), trace_read=None):
     """Why the assertions ct.py run appended after the test's own disagree with what it recorded, or None.
 
     In order: the trace-rule results (source "runner", recomputed from the trace file in the receipt folder and the
@@ -2258,7 +2301,9 @@ def runner_assertions_problem(root, receipt, folder, result, extra, declared=(No
     output.txt says the runner checked (runner_checks_declared): those results must be there, with the rules hash
     it names, and no runner result (trace_checks, outcome_checks, a runner probes.json) it does not name. When it
     says the test rewrote the runner lines, REWRITTEN_ASSERTION takes the exit-code assertion's place, and must be
-    there."""
+    there. trace_read is what the last line of output.txt records about the trace file the runner checked
+    (runner_trace_read): when trace rules were checked it must be there, trace_checks must name the same hash, and the
+    trace file in the receipt folder must still have it."""
     code = receipt.get('exit_code')
     declared_trace, declared_probes, rewritten = (tuple(declared) + (False,))[:3]
     trace, probes, rest = [], [], list(extra)
@@ -2289,7 +2334,20 @@ def runner_assertions_problem(root, receipt, folder, result, extra, declared=(No
             return ('its trace_checks are not the trace rules output.txt records the runner checked (rules file, trace '
                     'file and rules hash)')
     if declared_trace is not None:
-        problem = _trace_checks_problem(root, receipt, folder, trace)
+        name = declared_trace.get('file')
+        if not isinstance(name, str) or not isinstance(trace_read, dict) or trace_read.get('file') != name:
+            return ('output.txt does not end with the record of the trace file the runner checked its trace rules '
+                    'against (ct.py run writes it after the check)')
+        if not isinstance(checks.get('trace_sha256', ''), (str, type(None))) \
+                or checks.get('trace_sha256', '') != trace_read['sha256']:
+            return 'its trace_checks do not name the trace file hash output.txt records the runner checked'
+        trace_file = os.path.join(folder, name)
+        if '/' in name or '\\' in name or name in ('', '.', '..') \
+                or trace_file_sha256(Path(root) / trace_file) != trace_read['sha256']:
+            return (f'{trace_file} is not the trace file the runner checked (output.txt records '
+                    + (f'sha256 {trace_read["sha256"]}' if trace_read['sha256'] else 'that there was none')
+                    + '): it was written, removed or changed after the run')
+        problem = _trace_checks_problem(root, receipt, folder, trace, trace_read['sha256'])
         if problem:
             return problem
     # output.txt saying the runner ran probes means the run had probe results, even with probes.json gone from the
@@ -2303,7 +2361,7 @@ PROBES_FILE = 'probes.json'
 UNCHECKED_TRACE = '; no trace rule was checked'
 
 
-def _trace_checks_problem(root, receipt, folder, trace):
+def _trace_checks_problem(root, receipt, folder, trace, trace_sha256=None):
     checks = receipt.get('trace_checks')
     if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' \
             or not all(isinstance(checks.get(k), str) and checks[k] for k in ('rules', 'file', 'rules_sha256')) \
@@ -2314,6 +2372,8 @@ def _trace_checks_problem(root, receipt, folder, trace):
         return 'its trace_checks do not sum up its runner trace-rule results'
     trace_file = os.path.join(folder, checks['file'])
     exists = os.path.lexists(Path(root) / trace_file)
+    if exists and os.path.isdir(Path(root) / trace_file) and not os.path.islink(Path(root) / trace_file):
+        exists = False  # a folder in its place: nothing was read, and nothing to hash
     if exists and Path(trace_file).suffix.lower() in ARTIFACT_TYPES and not _listed(receipt, trace_file):
         return f'{trace_file} (the trace its rules were checked against) is not among its hashed artifacts'
     # A failure the runner recorded because it could not check (no trace, or the rules file changed during the
@@ -2321,6 +2381,10 @@ def _trace_checks_problem(root, receipt, folder, trace):
     if len(trace) == 1 and set(trace[0]) == {'expected', 'observed', 'passed', 'source'} \
             and trace[0]['passed'] is False and str(trace[0]['observed']).endswith(UNCHECKED_TRACE):
         return None
+    if trace_sha256 is None:
+        # The runner found no trace file to read, so all it can have recorded is that one failure.
+        return (f'output.txt records that the runner found no trace file {trace_file} to check, but result.json has '
+                'trace-rule results other than that failure')
     # Recomputed from the copy of the rules ct.py run kept in the receipt folder, whatever happened to the project's
     # rules file since; the copy must have the hash trace_checks names, which is the one output.txt records when it
     # records one (checked above). Receipts recorded before the copy was kept fall back to the project's rules file.

@@ -266,7 +266,16 @@ recorded as a failure that `result.json` must keep; and the gate refuses runner 
 or probe results for a flow that declares no `trace_rules`, or no probes or
 claims, even with `output.txt` rewritten and rehashed. Receipts recorded before
 `output.txt` carried those lines and that hold runner results are therefore
-invalid evidence: rerun those flows.
+invalid evidence: rerun those flows. After checking trace rules, `ct.py run` ends
+`output.txt` with the sha256 of the trace file it checked them against (or
+`null` when there was no regular file to read) and keeps it as
+`trace_checks.trace_sha256`. A trace file written after a run that wrote none,
+removed, changed or swapped for another file, a folder or a link makes the
+receipt invalid, so a run whose test wrote no trace can no longer be edited
+into a recomputed pass; this also binds a trace whose extension is not hashed
+among the artifacts (`.ndjson`). A trace the test writes as a link is not read:
+it is a failed trace-rule check. Receipts with trace rules recorded before this
+line was written are invalid evidence: rerun those flows.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A

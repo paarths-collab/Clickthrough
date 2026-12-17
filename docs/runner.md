@@ -615,6 +615,20 @@ run is recorded as a failure (`the runner lines in output.txt stay as ct.py run
 wrote them`), which `result.json` must keep: dropping it, or adding it to a run
 whose `output.txt` does not say so, makes the receipt invalid evidence. A file
 the runner sees changed again while it hashes it is not accepted as a result.
+When the flow declares `trace_rules`, the last line `ct.py run` writes to
+`output.txt`, after the trace-rule check, records the sha256 of the trace file
+it checked the rules against, or `null` when there was no regular file to read
+(none written, a folder, a link): `Clickthrough: the runner checked the trace
+file {"file": ..., "sha256": ...}`. `trace_checks.trace_sha256` must name the
+same hash, and the trace file in the receipt folder must still have it (or
+still be no regular file, with the one failed "no trace rule was checked"
+result the only trace-rule result). A trace written after a run whose test
+wrote none, or one removed, changed or swapped for another file, a folder or a
+link after the run, makes the receipt invalid evidence, whatever its extension;
+so does a receipt with trace rules whose `output.txt` lacks that last line
+(recorded before it was written): rerun the flow. A run whose `output.txt` no
+longer ends with that line when `ct.py run` hashes it is not accepted as a
+result.
 Those results must then be in
 `result.json`: a receipt whose `trace_checks` were
 dropped or name another rules hash, or whose probe results were dropped with
@@ -654,9 +668,7 @@ own, with its rules copy and trace, and rehashed (nothing compares its
 `Command:` line with the receipt's `command`); a process the test left running
 outside its process group that rewrites `output.txt` after `ct.py run` has
 hashed it (the receipt is then invalid, not a forged pass, so a failure can
-drop out of the history that way); an edit of the trace file when its name has an extension
-the runner does not hash (it is listed among the artifacts only as `.json`,
-`.jsonl`, `.txt`, `.log` and the other artifact types); and, in receipts
+drop out of the history that way); and, in receipts
 recorded before `output.txt` named the runner's own checks (and ended them
 with the end line), trace-rule results
 dropped together with `trace_checks`, and probe results dropped together with
@@ -684,9 +696,11 @@ FILE, file: NAME}`: a `ct-trace.py` rules file in the project, and the name of
 the trace file the test writes to `CT_EVIDENCE_DIR`. After the test, `ct.py run`
 checks the rules against that trace itself and adds one assertion per rule with
 `source: "runner"`, so a test that stops calling `ct-trace.py check` cannot drop
-them. A missing or invalid trace, a rules file that changed while the test ran,
-or a rule not exercised is a failed assertion. The receipt records
-`trace_checks` with the hash of the rules file, the rules checked are kept as
+them. A missing or invalid trace, a trace written as a link (only a regular
+file is read), a rules file that changed while the test ran, or a rule not
+exercised is a failed assertion. The receipt records `trace_checks` with the
+hash of the rules file and of the trace file checked (`trace_sha256`, also the
+last line of `output.txt`; see above), the rules checked are kept as
 `runner-trace-rules.txt` in the receipt folder (so the trace file may not have
 that name), and `trace_rules` is part of the
 flow digest (only when declared). (`trace` is a different field: the note on a

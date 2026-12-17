@@ -57,7 +57,8 @@ try:
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
-                         runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION)
+                         runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION,
+                         trace_file_sha256, trace_read_line)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -712,6 +713,15 @@ def main():
     if trace_spec is not None:
         checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
         assertions = assertions + checked
+        # The trace file the rules were checked against, as it is now (None: no regular file to read), recorded
+        # last in the hashed output.txt and in trace_checks: a trace written, removed or changed after the run no
+        # longer matches it (ct_core.runner_assertions_problem).
+        trace_checks['trace_sha256'] = trace_file_sha256(attempt / trace_spec['file'])
+        trace_line = trace_read_line(trace_spec['file'], trace_checks['trace_sha256']).encode('utf-8')
+        with output.open('ab') as stream:
+            stream.write(trace_line)
+    else:
+        trace_line = b''
     outcome = None
     if runner_probes_planned(probes):
         # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
@@ -732,7 +742,7 @@ def main():
     # What was hashed must be what was checked: a process the test left outside its group could rewrite output.txt
     # between the check above and the hashing.
     kept = output.read_bytes()
-    if not kept.startswith(kept_lines) or not any(
+    if not kept.startswith(kept_lines) or not kept.endswith(trace_line) or not any(
             a['path'] == str(output.relative_to(root)) and a['sha256'] == hashlib.sha256(kept).hexdigest()
             for a in artifacts):
         raise ValueError('output.txt changed while ct.py run hashed it; evidence retained, result not accepted')
