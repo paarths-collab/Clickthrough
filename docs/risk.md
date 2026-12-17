@@ -139,7 +139,10 @@ flag you passed, never adds an `--accept-*` flag, and refuses `--stage`.
 The template's `protected-paths` job has a step "Flag consequential changes". It
 runs the base revision's `ct-risk.py --base $BASE_SHA --rules-from-base` and
 writes the matched files to the job summary with a warning. It never fails for a
-match, and it fails only when the change could not be classified. It approves
+match, and it fails only when the change could not be classified. It runs even
+when the guard step before it failed, and it reads the base tools straight from
+the base tree, so an `export-ignore` rule in `.gitattributes` cannot leave a file
+out. It approves
 nothing: review records are Git-ignored, so `--require-review` cannot pass in CI.
 The CI bar is a code owner's review, which the team configures (see
 [pull requests](pull-requests.md), "Protected paths"). The step is still useful

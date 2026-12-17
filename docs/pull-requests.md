@@ -151,9 +151,13 @@ What it does:
    It is the only record of a failure whose run folder was pruned or deleted,
    and the gate uses it to refuse a pass that follows such a failure. New lines
    at its end are not flagged (that is what `ct-history.py snapshot` does). A
-   deleted ledger, or a line removed or altered, is listed as a change. The
-   rule protects only what the base branch holds: the installer does not ignore
-   the ledger, but it exists only after the first `snapshot`, so commit it.
+   deleted ledger, or a line removed or altered, is listed as a change, and so
+   is a ledger added where the base branch has none: every line in it is new.
+   The base ledger is compared in the form a checkout writes it, so line-ending
+   conversion (`eol=crlf`) or a smudge or LFS filter does not count as a change.
+   The rule protects only what the base branch holds: the installer does not ignore
+   the ledger, but it exists only after the first `snapshot`, so commit it (that
+   first commit is flagged once).
 5. Checks `.clickthrough/flows.yaml` by content. A change that only sets what
    `ct.py run --update`, `ct.py record --update` or `ct-repeat.py --record`
    writes is not flagged: for an existing flow, its `last_run` and `finding`,

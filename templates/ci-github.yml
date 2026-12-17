@@ -166,8 +166,8 @@ jobs:
           # Protected by default: .clickthrough/approvals.yaml, flows.yaml and bugs.yaml,
           # .clickthrough/bin, .clickthrough/baselines, clickthrough-tests, userflow-tests,
           # clickthrough.json and .github/workflows. .clickthrough/history.jsonl is append-only: new lines at its
-          # end pass; a deleted ledger or a removed or altered line is a change. In flows.yaml the results
-          # a run records (status pass or fail, last_run, finding) pass; any other change is flagged.
+          # end pass; a deleted ledger, a removed or altered line, or a ledger added where the base has none is a change.
+          # In flows.yaml the results a run records (status pass or fail, last_run, finding) pass; any other change is flagged.
           # Extra protected paths, one per line, literal and relative to the repository
           # root (for example docs/requirements). A path that exists nowhere fails.
           CT_GUARD_PATHS: ""
@@ -248,8 +248,11 @@ jobs:
       # consequential (ct-risk.py, rules from the base revision and the pull request
       # together). It approves nothing and never fails for a match: require a code
       # owner's review for these paths with CODEOWNERS and branch protection. It fails
-      # only when the change could not be classified. See docs/risk.md.
+      # only when the change could not be classified. It runs even when the guard step
+      # above failed, so a flagged pull request still gets its risk summary.
+      # See docs/risk.md.
       - name: Flag consequential changes
+        if: ${{ always() }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -272,8 +275,16 @@ jobs:
           bin="$RUNNER_TEMP/ct-risk-bin"
           rm -rf "$bin" && mkdir -p "$bin"
           if git cat-file -e "$BASE_SHA:.clickthrough/bin/ct-risk.py" 2>/dev/null; then
-            git archive "$BASE_SHA" .clickthrough/bin | tar -x -C "$bin" --strip-components=2 \
+            # Read straight from the base tree through a scratch index. Not `git archive`: an
+            # export-ignore rule in .gitattributes would silently leave files out.
+            index="$RUNNER_TEMP/ct-risk.index"
+            rm -f "$index"
+            { GIT_INDEX_FILE="$index" git read-tree "$BASE_SHA:.clickthrough/bin" \
+                && GIT_INDEX_FILE="$index" git checkout-index -a -f --prefix="$bin/"; } \
               || not_classified "Could not unpack .clickthrough/bin from the base revision."
+            rm -f "$index"
+            [ -f "$bin/ct-risk.py" ] \
+              || not_classified "ct-risk.py from the base revision was not written out, so nothing was classified."
             echo "Risk rules: the tools from the base revision."
           elif [ -f .clickthrough/bin/ct-risk.py ]; then
             echo "::warning title=ct-risk.py taken from the pull request::The base revision has no .clickthrough/bin/ct-risk.py, so this run used the pull request's own copy, which the pull request can change."

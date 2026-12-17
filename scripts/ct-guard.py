@@ -39,7 +39,11 @@ deep to parse) is exit 2, with the reason.
 The history ledger, .clickthrough/history.jsonl, is protected as append-only:
 it is the only record of a failure whose run was pruned or deleted. Lines added
 at its end are not flagged; a deleted ledger, or a line removed or altered, is.
-A ledger that did not exist at the base is not flagged.
+A ledger that did not exist at the base but is added (tracked, or untracked and
+not ignored) is flagged too: every line in it is new, and a fabricated ledger
+can claim facts no receipt ever showed. The base ledger is compared in the form
+a checkout writes it (`git cat-file --filters`: eol conversion, smudge and LFS
+filters applied), so an unchanged ledger under `eol=crlf` is not a change.
 
 `--path` adds to the defaults and `--only` uses just the given paths (no
 ledger rule, and flows.yaml is compared byte for byte).
@@ -116,9 +120,12 @@ def submodule_holding(top, base, path):
 
 def ledger_change(top, base):
     """(status line or None, label) for the append-only ledger against the base revision."""
+    # The working-tree file went through checkout conversion (eol, smudge and LFS filters), so
+    # the base blob is read through the same conversion: raw blob bytes would differ from an
+    # unchanged ledger under `eol=crlf` or a filter.
     try:
-        old = subprocess.run(['git', '--literal-pathspecs', 'show', '%s:%s' % (base, LEDGER)], cwd=top,
-                             capture_output=True)
+        old = subprocess.run(['git', '--literal-pathspecs', 'cat-file', '--filters', '%s:%s' % (base, LEDGER)],
+                             cwd=top, capture_output=True)
     except OSError as exc:
         raise Unverified('cannot run git: %s' % exc)
     path = os.path.join(top, LEDGER)
@@ -127,8 +134,13 @@ def ledger_change(top, base):
         # unable to fetch the content: that is "cannot tell", never "not there".
         if in_base_tree(top, base, LEDGER):
             raise Unverified('%s is in %s but its content cannot be read (a partial clone without access to '
-                             'the remote?), so the append-only rule cannot be checked' % (LEDGER, base))
-        return None, '%s (not present at the base)' % LEDGER
+                             'the remote, or a filter that failed?), so the append-only rule cannot be checked'
+                             % (LEDGER, base))
+        label = '%s (not present at the base)' % LEDGER
+        # Added here: tracked, or untracked and not ignored (an ignored file is not part of the change).
+        if git(top, 'ls-files', '--cached', '--others', '--exclude-standard', '--', LEDGER).stdout.strip():
+            return 'A\t%s (the ledger was added; the base has none, so every line is new)\n' % LEDGER, label
+        return None, label
     if not os.path.lexists(path):
         return 'D\t%s (the ledger was deleted)\n' % LEDGER, LEDGER + ' (append-only)'
     if os.path.islink(path) or not os.path.isfile(path):
