@@ -987,6 +987,198 @@ def redact(value, extra_keys=(), patterns=()):
     return value
 
 
+# HTTP headers whose whole value is a credential or session, whatever SECRET_KEY says about the name.
+SECRET_HEADERS = re.compile(r'authorization|cookie|token|secret|password|api[-_]?key|session|csrf|xsrf|^x-amz-security', re.I)
+REDACTED = '<redacted>'
+TRUNCATED_NOTE = 'truncated by Clickthrough'
+
+
+def _redact_body(text, keys, patterns):
+    """A request or response body: JSON is redacted field by field, a form body parameter by parameter, and any
+    text then through redact() (secret signatures, password=..., "token": ...)."""
+    stripped = text.lstrip()
+    if stripped[:1] in ('{', '['):
+        try:
+            return json.dumps(redact(json.loads(text), keys, patterns))
+        except ValueError:
+            pass
+    if '=' in text and not any(c.isspace() for c in text.strip()):
+        from urllib.parse import parse_qsl, urlencode
+        pairs = parse_qsl(text, keep_blank_values=True)
+        if pairs:
+            return redact(urlencode([(k, REDACTED if SECRET_KEY.search(k) or k.lower() in keys else v)
+                                     for k, v in pairs], safe='<>'), keys, patterns)
+    return redact(text, keys, patterns)
+
+
+def _redact_url(url, keys, patterns):
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return redact(url, keys, patterns)
+    netloc = parts.netloc.rsplit('@', 1)[-1]        # user:password@host
+    query = parts.query
+    if query:
+        query = urlencode([(k, REDACTED if SECRET_KEY.search(k) or k.lower() in keys else v)
+                           for k, v in parse_qsl(query, keep_blank_values=True)], safe='<>/')
+    return redact(urlunsplit((parts.scheme, netloc, parts.path, query, '')), keys, patterns)
+
+
+def _truncate(text, limit):
+    """(text cut to limit characters, whether it was cut). limit None keeps everything; 0 drops the text."""
+    if limit is None or len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def redact_har(har, extra_keys=(), patterns=(), body_limit=None):
+    """A copy of a HAR 1.2 log fit for shareable output: header values of credential and session headers, every
+    cookie value, query and form values with secret names, and secrets inside URLs and bodies are replaced with
+    <redacted>, then each body is cut to body_limit characters (None: no limit; 0: no body). The input is not changed.
+    Pattern-based like redact(): a secret in a field with an ordinary name and no known signature can be missed."""
+    keys = tuple(k.lower() for k in extra_keys)
+    log = har.get('log') if isinstance(har, dict) else None
+    if not isinstance(log, dict):
+        raise ValueError('not a HAR file: no log object')
+
+    def headers(items):
+        out = []
+        for h in items if isinstance(items, list) else []:
+            if not isinstance(h, dict):
+                continue
+            name = str(h.get('name', ''))
+            secret = SECRET_HEADERS.search(name) or SECRET_KEY.search(name) or name.lower() in keys
+            out.append({'name': name, 'value': REDACTED if secret else redact(str(h.get('value', '')), keys, patterns)})
+        return out
+
+    def cookies(items):
+        return [{'name': redact(str(c.get('name', '')), keys, patterns), 'value': REDACTED}
+                for c in items if isinstance(c, dict)] if isinstance(items, list) else []
+
+    def params(items):
+        return [{'name': str(p.get('name', '')),
+                 'value': REDACTED if SECRET_KEY.search(str(p.get('name', ''))) or str(p.get('name', '')).lower() in keys
+                 else redact(str(p.get('value', '')), keys, patterns)} for p in items if isinstance(p, dict)] \
+            if isinstance(items, list) else []
+
+    def body(holder, field):
+        if not isinstance(holder.get(field), str):
+            return
+        text, cut = _truncate(_redact_body(holder[field], keys, patterns), body_limit)
+        if body_limit == 0:
+            del holder[field]
+            holder['comment'] = 'body left out at this report size'
+        else:
+            holder[field] = text
+            if cut:
+                holder['comment'] = f'{TRUNCATED_NOTE} to {body_limit} characters'
+
+    entries = []
+    for entry in log.get('entries') if isinstance(log.get('entries'), list) else []:
+        if not isinstance(entry, dict):
+            continue
+        entry = json.loads(json.dumps(entry))
+        request = entry.get('request') if isinstance(entry.get('request'), dict) else {}
+        response = entry.get('response') if isinstance(entry.get('response'), dict) else {}
+        request['url'] = _redact_url(str(request.get('url', '')), keys, patterns)
+        request['headers'], request['cookies'] = headers(request.get('headers')), cookies(request.get('cookies'))
+        request['queryString'] = params(request.get('queryString'))
+        if isinstance(request.get('postData'), dict):
+            request['postData']['params'] = params(request['postData'].get('params'))
+            body(request['postData'], 'text')
+        response['headers'], response['cookies'] = headers(response.get('headers')), cookies(response.get('cookies'))
+        if response.get('redirectURL'):
+            response['redirectURL'] = _redact_url(str(response['redirectURL']), keys, patterns)
+        if isinstance(response.get('content'), dict):
+            if response['content'].get('encoding') == 'base64':
+                response['content'].pop('text', None)       # binary: never shared
+                response['content'].pop('encoding', None)
+            body(response['content'], 'text')
+        for field in ('_error', 'comment'):
+            if isinstance(entry.get(field), str):
+                entry[field] = redact(entry[field], keys, patterns)
+        entry['request'], entry['response'] = request, response
+        entries.append(entry)
+    pages = [dict(p, title=redact(str(p.get('title', '')), keys, patterns)) for p in log.get('pages') or [] if isinstance(p, dict)]
+    return {'log': {**{k: v for k, v in log.items() if k not in ('entries', 'pages')}, 'pages': pages, 'entries': entries}}
+
+
+MIN_KNOWN_SECRET = 8
+
+
+def har_secret_values(har, extra_keys=()):
+    """Values a HAR shows to be credentials: every cookie value, the values of credential and session headers (and the
+    token after a scheme such as Bearer), and query, form and JSON body fields with secret names. ct.py export removes
+    each of them (of at least MIN_KNOWN_SECRET characters) wherever else it appears, such as in a page body or a console
+    message that echoes a session ID."""
+    keys = tuple(k.lower() for k in extra_keys)
+    found = set()
+
+    def secret_name(name):
+        return bool(SECRET_KEY.search(name) or name.lower() in keys)
+
+    def walk(value, named=False):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, named or secret_name(str(k)))
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, named)
+        elif named and isinstance(value, (str, int)) and not isinstance(value, bool):
+            found.add(str(value))
+
+    log = har.get('log') if isinstance(har, dict) else None
+    for entry in (log or {}).get('entries') or []:
+        if not isinstance(entry, dict):
+            continue
+        for side in ('request', 'response'):
+            part = entry.get(side) if isinstance(entry.get(side), dict) else {}
+            for cookie in part.get('cookies') or []:
+                if isinstance(cookie, dict):
+                    found.add(str(cookie.get('value', '')))
+            for header in part.get('headers') or []:
+                if not isinstance(header, dict):
+                    continue
+                name, value = str(header.get('name', '')), str(header.get('value', ''))
+                if 'cookie' in name.lower():
+                    for piece in re.split(r'[;\n]', value):
+                        found.add(piece.partition('=')[2].strip())
+                elif SECRET_HEADERS.search(name) or secret_name(name):
+                    found.add(value.strip())
+                    found.update(value.split()[1:])     # Bearer TOKEN, Basic CREDENTIALS
+        request = entry.get('request') if isinstance(entry.get('request'), dict) else {}
+        post = request.get('postData') if isinstance(request.get('postData'), dict) else {}
+        for item in (request.get('queryString') or []) + (post.get('params') or []):
+            if isinstance(item, dict) and secret_name(str(item.get('name', ''))):
+                found.add(str(item.get('value', '')))
+        if isinstance(post.get('text'), str):
+            try:
+                walk(json.loads(post['text']))
+            except ValueError:
+                pass
+    return {v for v in found if len(v) >= MIN_KNOWN_SECRET and v != REDACTED}
+
+
+def redact_console(messages, extra_keys=(), patterns=(), text_limit=None):
+    """Console messages and page exceptions (ct.py check's step-N.console.json) fit for shareable output: text and
+    stack through redact(), then cut to text_limit characters."""
+    keys = tuple(k.lower() for k in extra_keys)
+    out = []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        item = {k: message[k] for k in ('step', 'actor', 'type', 'time') if k in message}
+        for field in ('text', 'stack', 'url'):
+            if isinstance(message.get(field), str):
+                value = _redact_url(message[field], keys, patterns) if field == 'url' else redact(message[field], keys, patterns)
+                item[field], cut = _truncate(value, text_limit)
+                if cut:
+                    item['truncated'] = True
+        out.append(item)
+    return out
+
+
 def flow_digest(flow):
     fields = ('id', 'goal', 'route', 'persona', 'surfaces', 'start', 'preconditions',
               'steps', 'persisted', 'side_effects', 'target', 'read_only', 'test_file')

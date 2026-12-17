@@ -63,7 +63,7 @@ stderr that untracked files cannot be told apart there.
 | `clickthrough mcp [--project DIR]` | the MCP server over stdio (`scripts/ct-mcp.py`, [MCP server](mcp.md); read-only unless `.clickthrough/mcp.yaml` turns on more, [one-mcp.md](one-mcp.md)) |
 | `clickthrough doctor` | `ct.py doctor` for the project in the current folder |
 | `clickthrough check ...` | the readiness gate, `scripts/ct-check.py` |
-| `clickthrough run ...` | `ct.py run`; `status`, `resume`, `recheck`, `record` and `export` work the same way |
+| `clickthrough run ...` | `ct.py run`; `status`, `resume`, `recheck`, `record`, `note` and `export` work the same way |
 | `clickthrough ct ...` | any `ct.py` command, for example `clickthrough ct check` (the browser quick check) |
 | `clickthrough <tool> ...` | the matching tool script, `ct-<tool>.py`: `clickthrough history`, `clickthrough risk`, `clickthrough watch` and every other tool |
 | `clickthrough version` | the package version |

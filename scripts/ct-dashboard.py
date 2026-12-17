@@ -36,6 +36,7 @@ from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ct_core import AGENT_REPORTED, EXECUTED, capture_problem, digest, identity, load_review, local_file, redact
 import ct_compare
+from ct_quick import describe_marker, merge_timeline, read_notes
 
 try:
     import yaml
@@ -546,6 +547,10 @@ def artifact_kind(path):
         return "screenshot"
     if suffix in VIDEO_TYPES:
         return "video"
+    if suffix == ".har":
+        return "network"
+    if name.endswith(".console.json"):
+        return "console"
     return "trace" if suffix == ".zip" and "trace" in name else "file"
 
 
@@ -584,10 +589,48 @@ def captures_html(ctx, receipt):
     body = ""
     if kinds["screenshot"]:
         body += "<h5>Screenshots</h5>" + "".join(figure(ctx, receipt, a) for a in kinds["screenshot"])
-    for key, title in (("video", "Video"), ("trace", "Trace (open with Playwright's trace viewer)"), ("file", "Other files")):
+    for key, title in (("video", "Video"), ("trace", "Trace (open with Playwright's trace viewer)"),
+                       ("network", "Network, one HAR 1.2 file per step (opens in a browser's developer tools)"),
+                       ("console", "Console messages and page exceptions, one file per step"), ("file", "Other files")):
         if kinds[key]:
             body += f"<h5>{title}</h5><ul>" + "".join(f"<li>{ctx.page.link(a['path'])}</li>" for a in kinds[key]) + "</ul>"
     return body or '<p class="muted">The receipt lists no files.</p>'
+
+
+def timeline_html(ctx, receipt, flow_id):
+    """The timeline of each browser journey the receipt holds (timeline.json, shown only while its hash matches), with
+    the notes added to its check result or to the run (ct.py note). Notes are annotations, not evidence."""
+    run_notes = []
+    run_id = receipt.get("run_id")
+    if isinstance(run_id, str) and RUN_ID.fullmatch(run_id):
+        run_notes = [n for n in read_notes(ctx.root / ".clickthrough" / "runs" / run_id) if n.get("flow") == flow_id]
+    body = ""
+    for art in sorted(dicts(receipt.get("artifacts")), key=lambda a: str(a.get("path"))):
+        rel = art.get("path")
+        if not isinstance(rel, str) or Path(rel).name != "timeline.json":
+            continue
+        path = ctx.page.resolve(rel)
+        journey = Path(rel).parent.name
+        try:
+            if path is None or digest(path) != art.get("sha256"):
+                raise ValueError("missing or changed since it was recorded")
+            markers = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(markers, list):
+                raise ValueError("not a timeline")
+        except (OSError, ValueError) as exc:
+            body += f'<p class="muted">Timeline of {safe(journey)} not shown: {safe(exc)}</p>'
+            continue
+        notes = read_notes(path.parent.parent) + [dict(n, flow=journey) for n in run_notes]
+        items = "".join(
+            f'<li><strong>{safe(describe_marker(m))}</strong> <span class="muted">{safe(m.get("at"))}</span></li>'
+            if m.get("kind") == "note" else
+            f'<li><span class="muted">+{safe(m.get("t_ms"))} ms</span> {safe(describe_marker(m))}</li>'
+            for m in merge_timeline(markers, notes, journey))
+        body += f"<h5>Timeline: {safe(journey)}</h5><ol>{items}</ol>"
+    if not body and run_notes:
+        body = "<h5>Notes</h5><ul>" + "".join(f"<li>{safe(describe_marker(dict(n, kind='note')))} "
+                                              f'<span class="muted">{safe(n.get("at"))}</span></li>' for n in run_notes) + "</ul>"
+    return body
 
 
 def probe_ids(receipt):
@@ -705,7 +748,7 @@ def evidence_flow(ctx, number, flow):
         body += ("<h5>Steps the agent reports taking</h5><ol>" + "".join(
             f'<li class="wrap">{safe(s.get("do"))}'
             + (f'<br><span class="muted">saw: {safe(s.get("saw"))}</span>' if s.get("saw") else "") + "</li>" for s in steps) + "</ol>")
-    body += captures_html(ctx, receipt) + findings_html(ctx, fid, run_id)
+    body += timeline_html(ctx, receipt, fid) + captures_html(ctx, receipt) + findings_html(ctx, fid, run_id)
     return (f'<details><summary>{head} <span class="muted">({esc(source_word(source))}, receipt '
             f'{safe(receipt.get("status"))}, {safe(receipt.get("recorded_at"))})</span></summary>'
             f'<span id="ev-{number}"></span>{body}</details>')

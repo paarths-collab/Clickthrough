@@ -788,7 +788,11 @@ python3 -m playwright show-trace .clickthrough/runs/check-2/F001/trace.zip
 ```
 
 Open `report.html` in the output folder. It includes steps, failures, evidence
-links and pass/fail changes. Removed flows stay visible. Comparisons are status
+links, each journey's timeline (step boundaries, failures and notes) and
+pass/fail changes. Each step also has its network traffic as a HAR 1.2 file
+(`step-N.har`, which a browser's developer tools open) and its console messages
+and page exceptions (`step-N.console.json`); `ct.py note` adds a note to the
+timeline. See [network and console capture, timeline and notes](capture-timeline.md). Removed flows stay visible. Comparisons are status
 comparisons, not proof that changed requirements or environments are equivalent.
 Use `--flow F001` to rerun one selected journey; the report records selected and
 configured counts. Reports also bind the configuration and explicitly declared
@@ -800,7 +804,12 @@ as it is. `python3 .clickthrough/bin/ct.py export --from-browser-run
 .clickthrough/runs/check-2 --out .clickthrough/shared/browser-check.md` writes a
 Markdown version from the folder's `summary.json`: status and mode, the note that
 only configured checks ran, and for each journey its status, error, warnings,
-steps and accessibility counts, plus the comparison when there is one. Captures
+steps and accessibility counts, plus the comparison when there is one.
+`--size full|standard|compact|minimal` (default `standard`) sets how much it
+holds, from every request with redacted headers and bodies down to statuses and
+errors only; the table is in [capture-timeline.md](capture-timeline.md#report-sizes).
+Network and console text goes through the same redaction, with every cookie and
+credential value removed wherever it appears. Captures
 are counted as withheld, never named or linked; text typed into the page becomes
 `<entered text>`, the project and home folders `<project>` and `<home>`, and
 credential patterns are masked. It never overwrites a file. Review it for personal

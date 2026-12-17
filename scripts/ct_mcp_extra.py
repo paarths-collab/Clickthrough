@@ -9,6 +9,8 @@ Prove: run_journey, rerun_affected, run_status, run_cancel, check_outcome, ready
   registry update, the stack lock ct-env honours, isolation and target rules are the
   CLI's own. The command comes from mcp.yaml (person-owned, read at start-up), never
   from a tool argument.
+Notes: add_note, a note on the timeline of a browser check result or a run, through `ct.py note` (the
+  same command `clickthrough note` runs). A note is an annotation: it changes no receipt and no result.
 Explore: the tools of Microsoft's Playwright MCP (@playwright/mcp, Apache-2.0, pinned),
   started as a child with npx and passed through as explore_<name>. Every call is
   logged to .clickthrough/explore/<session>/log.jsonl, labelled exploration. Nothing
@@ -70,7 +72,7 @@ def read_config(root):
 
     A missing file is the v2.0 server: no group, no problem. A group with a problem is left off."""
     path = Path(root) / CONFIG
-    config, problems = {'prove': None, 'explore': None}, []
+    config, problems = {'prove': None, 'explore': None, 'notes': None}, []
     if not path.exists() and not path.is_symlink():
         return config, problems
     try:
@@ -83,10 +85,16 @@ def read_config(root):
     if data is None:
         return config, problems
     if not isinstance(data, dict):
-        return config, [f'{CONFIG} must be a mapping with prove: and/or explore:']
-    unknown = sorted(set(map(str, data)) - {'prove', 'explore'})
+        return config, [f'{CONFIG} must be a mapping with prove:, explore: and/or notes:']
+    unknown = sorted(set(map(str, data)) - {'prove', 'explore', 'notes'})
     if unknown:
-        problems.append(f'{CONFIG}: unknown key(s) {", ".join(unknown)}; only prove and explore are read')
+        problems.append(f'{CONFIG}: unknown key(s) {", ".join(unknown)}; only prove, explore and notes are read')
+    if 'notes' in data:
+        notes = data['notes']
+        if not isinstance(notes, dict) or set(map(str, notes)) - {'enabled'} or type(notes.get('enabled', False)) is not bool:
+            problems.append(f'{CONFIG} notes: must be a mapping with enabled: true or false; the notes tool is off')
+        elif notes.get('enabled'):
+            config['notes'] = {'enabled': True}
     if 'prove' in data:
         prove, problem = check_prove(data['prove'])
         if problem:
@@ -463,6 +471,37 @@ def make_prove_tools(server, ToolError, schema, flow_id_schema, ref_pattern, id_
     }
 
 
+def make_note_tools(ToolError, schema, flow_id_schema):
+    """add_note: one note through `ct.py note --author agent`; the folder rules (under .clickthrough/runs/, no symlink,
+    a check result or a run) and the redaction are that command's own."""
+    def add_note(project, args):
+        argv = ['--project', str(project.root), 'note', '--author', 'agent', '--run', args['run']]
+        if 'flow_id' in args:
+            argv += ['--flow', args['flow_id']]
+        if 'step' in args:
+            argv += ['--step', str(args['step'])]
+        return project.run('ct.py', argv + ['--', args['text']])[1]
+
+    return {
+        'add_note': (add_note, 'Add a note to a run\'s timeline',
+                     'Write a note (author: agent) on a browser check result folder or a run under .clickthrough/runs/, '
+                     'optionally on one journey and step. It is shown in the timeline of the run\'s HTML report, the '
+                     'dashboard and ct.py export. A note is an annotation, never evidence: it changes no receipt or '
+                     'result. Credentials in the text are redacted before it is stored.',
+                     schema({'run': {'type': 'string', 'minLength': 1, 'maxLength': 300,
+                                     'pattern': r'^[A-Za-z0-9_.][A-Za-z0-9_./@-]*$',
+                                     'description': 'A ct.py check result folder (project-relative, under '
+                                                    '.clickthrough/runs/) or a run id.'},
+                             'text': {'type': 'string', 'minLength': 1, 'maxLength': 2000, 'description': 'The note.'},
+                             'flow_id': dict(flow_id_schema, pattern=r'^[A-Za-z0-9][A-Za-z0-9_.@-]*$',
+                                             description='The journey the note is about. Omit for the whole run.'),
+                             'step': {'type': 'integer', 'minimum': 1, 'maximum': 1000,
+                                      'description': 'The step of that journey (1 is the first). Needs flow_id.'}},
+                            ['run', 'text']),
+                     {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}),
+    }
+
+
 def project_root(server):
     return Path(server.project.root)
 
@@ -677,7 +716,7 @@ def doctor_checks(root):
     config, problems = read_config(root)
     checks = [{'id': 'mcp.yaml', 'ok': not problems, 'required': False,
                'detail': '; '.join(problems) if problems else
-               'groups on: ' + (', '.join(g for g in ('prove', 'explore') if config[g]) or 'none'),
+               'groups on: ' + (', '.join(g for g in ('prove', 'explore', 'notes') if config[g]) or 'none'),
                'fix': '' if not problems else f'Correct {CONFIG} (docs/one-mcp.md), then restart the MCP server'}]
     if config['explore']:
         npx = shutil.which('npx')

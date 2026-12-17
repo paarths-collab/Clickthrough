@@ -95,13 +95,20 @@ Per flow (a `<details>` under its goal), the receipt that `flows.yaml` points to
   observations, what each probe backs) and the claims backed by the test only
   follow.
 - For an agent-reported receipt, the steps the agent says it took.
+- For a browser check (`ct.py check` under `ct.py run`), each journey's
+  timeline from its `timeline.json`: step boundaries, failures, and the notes
+  added with `ct.py note` to the check result or to the run for that flow
+  ([capture-timeline.md](capture-timeline.md)). A timeline is shown only while
+  its file still matches the hash in the receipt; notes are annotations, not
+  part of the receipt, and their text is redacted like receipt text.
 - Step screenshots, ordered by `step-N`, as `<img>` elements that point at the
   file by a path relative to the page. An image is shown only if the file is
   inside the project, is still an image saved under that run's folder (the
   readiness gate's own capture check), and still matches the hash in the
   receipt. Anything else is listed as "not shown as an image" with the reason.
   Binary evidence is never embedded: no `data:` URLs, no `<video>`.
-- Links to videos, Playwright traces and other files, under the same
+- Links to videos, Playwright traces, each step's network capture (HAR 1.2)
+  and console log, and other files, under the same
   existing-file-inside-the-project rule as every other link.
 - Review findings for that run that target the flow, from the records
   `ct-review.py` stored (see [fresh-review.md](fresh-review.md)): id, severity,

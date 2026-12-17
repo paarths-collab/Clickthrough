@@ -39,6 +39,23 @@ Without Node.js the explore tools are absent and `doctor` says why. Without
 `mcp.yaml` the server is the read-only v2.0 server. Not live-tested in Codex or
 Cursor.
 
+Network and console capture, a timeline with notes, and report sizes
+([docs/capture-timeline.md](docs/capture-timeline.md)). `ct.py check` writes, for
+every step of every journey, the page's network traffic as a HAR 1.2 file
+(`step-N.har`) and its console messages and page exceptions
+(`step-N.console.json`), plus the journey's `timeline.json` (step boundaries and
+failures); all are hashed in `summary.json` and in a `ct.py run` receipt, and
+`ct.py verify` requires them in results that declare capture. `ct.py note`
+(`clickthrough note`, and the opt-in `add_note` MCP tool) adds a person's or an
+agent's note to a run's timeline without changing any result. `report.html`,
+the dashboard and `ct.py export --from-browser-run` show the timeline with its
+notes. The export takes `--size full|standard|compact|minimal` (default
+`standard`, which for an older result is the report it wrote before); network
+and console text goes through the `ct_core` redaction first, which removes
+credential headers, every cookie value, secret fields and every such value
+wherever else it appears, and bodies are cut per size. Ideas only from an
+outside session recorder; no code was copied.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted

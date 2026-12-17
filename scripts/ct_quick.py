@@ -793,6 +793,201 @@ class Clocks:
         return out
 
 
+HAR_VERSION = '1.2'
+# A body larger than this is stored cut, with a comment saying so; binary bodies are not stored, only their size.
+MAX_STORED_BODY = 1024 * 1024
+TEXT_TYPES = re.compile(r'^text/|json|javascript|ecmascript|xml|x-www-form-urlencoded|graphql|csv|svg', re.I)
+CAPTURE_NOTE = ('Network traffic of each step is a HAR 1.2 file (step-N.har: requests the page sent while the step ran, '
+                'with headers, cookies and text bodies) and its console messages and page exceptions are step-N.console.json. '
+                'Both are private evidence like the trace: they hold whatever the app sent, including session cookies. '
+                'Values read with value_env are replaced before they are written. ct.py export redacts them further and '
+                'cuts bodies by report size before anything is shared.')
+
+
+def iso_time(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+
+def cookie_list(value, response=False):
+    """HAR cookies from a Cookie header (name=value; name=value) or one Set-Cookie header (name=value; attributes)."""
+    cookies = []
+    for part in ([value.split(';', 1)[0]] if response else value.split(';')):
+        name, sep, val = part.strip().partition('=')
+        if sep and name:
+            cookies.append({'name': name, 'value': val})
+    return cookies
+
+
+class Capture:
+    """Per-journey network (HAR 1.2) and console capture, and the journey's timeline.
+
+    Requests are attributed to the step during which the page sent them; console messages and page exceptions to the
+    step during which they were reported. Nothing here can fail a journey: a request whose details cannot be read is
+    still an entry, with _error saying why."""
+
+    def __init__(self, flow, multi):
+        self.flow, self.multi = flow, multi
+        self.step = 1
+        self.started = time.time()
+        self.sent = {}              # id(request): (request, step, actor, wall time)
+        self.entries = []           # (step, entry)
+        self.console = []
+        self.timeline = []
+        self.done = set()
+
+    # -- timeline
+    def mark(self, kind, step=None, **fields):
+        now = time.time()
+        self.timeline.append({'kind': kind, 'at': iso_time(now), 't_ms': round((now - self.started) * 1000),
+                              **({'step': step} if step else {}), **fields})
+
+    # -- browser events
+    def attach(self, page, actor):
+        tag = {'_actor': actor} if self.multi else {}
+        page.on('request', lambda request: self.sent.setdefault(id(request), (request, self.step, tag, time.time())))
+        page.on('requestfinished', lambda request: self.finish(request, None))
+        return tag
+
+    def console_message(self, msg, tag):
+        try:
+            location = msg.location or {}
+            self.console.append({'step': self.step, **({'actor': tag['_actor']} if tag else {}), 'time': iso_time(time.time()),
+                                 'type': str(msg.type), 'text': str(msg.text), 'url': str(location.get('url', '')),
+                                 'line': location.get('lineNumber')})
+        except Exception as exc:    # never let capture fail the journey
+            self.console.append({'step': self.step, 'type': 'unreadable', 'text': f'console message not readable: {exc}'})
+
+    def page_error(self, err, tag):
+        self.console.append({'step': self.step, **({'actor': tag['_actor']} if tag else {}), 'time': iso_time(time.time()),
+                             'type': 'exception', 'text': str(err), 'stack': str(getattr(err, 'stack', '') or '')})
+
+    def finish(self, request, failure):
+        sent = self.sent.get(id(request))
+        if sent is None or sent[0] is not request or id(request) in self.done:
+            return
+        self.done.add(id(request))
+        _, step, tag, wall = sent
+        try:
+            entry = self.entry(request, wall, failure)
+        except Exception as exc:
+            entry = self.bare(request, wall, f'details could not be read: {exc}')
+        entry.update(pageref=f'step-{step}', **tag)
+        self.entries.append((step, entry))
+
+    @staticmethod
+    def bare(request, wall, error):
+        url = str(getattr(request, 'url', ''))
+        return {'startedDateTime': iso_time(wall), 'time': 0,
+                'request': {'method': str(getattr(request, 'method', 'GET')), 'url': url, 'httpVersion': 'unknown',
+                            'cookies': [], 'headers': [], 'queryString': [], 'headersSize': -1, 'bodySize': -1},
+                'response': {'status': 0, 'statusText': '', 'httpVersion': 'unknown', 'cookies': [], 'headers': [],
+                             'content': {'size': 0, 'mimeType': ''}, 'redirectURL': '', 'headersSize': -1, 'bodySize': -1},
+                'cache': {}, 'timings': {'send': 0, 'wait': 0, 'receive': 0}, '_error': error}
+
+    @staticmethod
+    def body_fields(data, mime):
+        """(text fields for a HAR body, size). Binary or oversized bodies are described, not stored whole."""
+        if data is None:
+            return {}, 0
+        size = len(data)
+        if not TEXT_TYPES.search(mime or 'text/plain'):
+            return {'comment': 'binary body not stored'}, size
+        cut = size > MAX_STORED_BODY
+        fields = {'text': data[:MAX_STORED_BODY].decode('utf-8', 'replace')}
+        if cut:
+            fields['comment'] = f'stored cut to {MAX_STORED_BODY} bytes of {size}'
+        return fields, size
+
+    def entry(self, request, wall, failure):
+        from urllib.parse import parse_qsl
+        headers = [{'name': h['name'], 'value': h['value']} for h in request.headers_array()]
+        lower = {h['name'].lower(): h['value'] for h in headers}
+        url = request.url
+        query = [{'name': k, 'value': v} for k, v in parse_qsl(urlparse(url).query, keep_blank_values=True)]
+        har_request = {'method': request.method, 'url': url, 'httpVersion': 'unknown',
+                       'cookies': cookie_list(lower.get('cookie', '')), 'headers': headers, 'queryString': query,
+                       'headersSize': -1, 'bodySize': 0}
+        post = request.post_data_buffer
+        if post is not None:
+            mime = lower.get('content-type', '')
+            text, size = self.body_fields(post, mime)
+            har_request['postData'] = {'mimeType': mime, **text, 'params': []}
+            if 'x-www-form-urlencoded' in mime and 'text' in text:
+                har_request['postData']['params'] = [{'name': k, 'value': v} for k, v in parse_qsl(text['text'], keep_blank_values=True)]
+            har_request['bodySize'] = size
+        timing = request.timing or {}
+        start = timing.get('startTime')
+        started = start / 1000 if isinstance(start, (int, float)) and start > 0 else wall
+
+        def span(a, b):
+            first, last = timing.get(a, -1), timing.get(b, -1)
+            return round(last - first, 3) if first is not None and last is not None and first >= 0 and last >= first else -1
+        timings = {'blocked': -1, 'dns': span('domainLookupStart', 'domainLookupEnd'),
+                   'connect': span('connectStart', 'connectEnd'), 'ssl': span('secureConnectionStart', 'connectEnd'),
+                   'send': 0, 'wait': max(0, span('requestStart', 'responseStart')),
+                   'receive': max(0, span('responseStart', 'responseEnd'))}
+        try:
+            response = request.response()     # a request that failed after its answer began (aborted body) still has one
+        except Exception:
+            response = None
+        entry = {'startedDateTime': iso_time(started), 'time': round(sum(v for v in timings.values() if v > 0), 3),
+                 'request': har_request, 'cache': {}, 'timings': timings, '_resourceType': str(request.resource_type)}
+        if failure:
+            entry['_error'] = str(failure)
+        if response is None:
+            entry['response'] = self.bare(request, wall, '')['response']
+            entry['_error'] = str(failure or 'no response')
+            return entry
+        response_headers = [{'name': h['name'], 'value': h['value']} for h in response.headers_array()]
+        mime = next((h['value'] for h in response_headers if h['name'].lower() == 'content-type'), '')
+        try:
+            text, size = self.body_fields(response.body(), mime)
+        except Exception as exc:     # a redirect, or a body the browser no longer holds
+            text, size = {'comment': f'body not available: {" ".join(str(exc).split())[:200]}'}, -1
+        entry['response'] = {
+            'status': response.status, 'statusText': str(response.status_text or ''), 'httpVersion': 'unknown',
+            'cookies': [c for h in response_headers if h['name'].lower() == 'set-cookie'
+                        for line in h['value'].split('\n') for c in cookie_list(line, response=True)],
+            'headers': response_headers, 'content': {'size': max(size, 0), 'mimeType': mime, **text},
+            'redirectURL': next((h['value'] for h in response_headers if h['name'].lower() == 'location'), ''),
+            'headersSize': -1, 'bodySize': size}
+        return entry
+
+    def failed(self, request):
+        self.finish(request, getattr(request, 'failure', None) or 'failed')
+
+    # -- files
+    def write(self, folder, steps, description, secrets, browser_version=None):
+        """Write step-N.har and step-N.console.json for each step that ran (1..steps); return the per-step index.
+        A request still open when the journey ended is an entry with _error, so every sent request is counted."""
+        for request, step, tag, wall in list(self.sent.values()):
+            if id(request) not in self.done:
+                self.done.add(id(request))
+                entry = self.bare(request, wall, 'no response before the journey ended')
+                entry.update(pageref=f'step-{step}', **tag)
+                self.entries.append((step, entry))
+        index = []
+        for number in range(1, steps + 1):
+            entries = sorted((e for s, e in self.entries if s == number), key=lambda e: e['startedDateTime'])
+            page_start = next((m['at'] for m in self.timeline if m['kind'] == 'step_start' and m.get('step') == number),
+                              iso_time(self.started))
+            har = {'log': {'version': HAR_VERSION,
+                           'creator': {'name': 'Clickthrough', 'version': '2.1', 'comment': 'ct.py check'},
+                           **({'browser': {'name': 'chromium', 'version': browser_version}} if browser_version else {}),
+                           'pages': [{'startedDateTime': page_start, 'id': f'step-{number}',
+                                      'title': f'{self.flow["id"]} step {number}: {description(number)}',
+                                      'pageTimings': {'onContentLoad': -1, 'onLoad': -1}}],
+                           'entries': entries}}
+            messages = [m for m in self.console if m['step'] == number]
+            (folder / f'step-{number}.har').write_text(json.dumps(redact(har, secrets), indent=1))
+            (folder / f'step-{number}.console.json').write_text(json.dumps(redact(messages, secrets), indent=1))
+            index.append({'step': number, 'har': f'step-{number}.har', 'entries': len(entries),
+                          'failed_requests': sum(1 for e in entries if e.get('_error') or e['response']['status'] >= 400),
+                          'console': f'step-{number}.console.json', 'messages': len(messages),
+                          'errors': sum(1 for m in messages if m['type'] in ('error', 'exception'))})
+        return index
+
+
 def release_together(prepared, now=time.perf_counter):
     """Release prepared actions back to back in the listed order. prepared: [(actor, selector, release_callable)].
 
@@ -1173,10 +1368,81 @@ def run_status(flows):
     return 'fail' if 'fail' in statuses else ('not_checked' if 'not_checked' in statuses else 'pass')
 
 
-def save_report(out, report):
-    (out / 'summary.json').write_text(json.dumps(report, indent=2))
+NOTES_FILE = 'notes.jsonl'
+MAX_NOTES = 500
+
+
+def read_notes(folder):
+    """The notes added to a result folder with `ct.py note` (notes.jsonl, one JSON object a line). Lines that are not a
+    note are skipped; a symlinked file is not read."""
+    path = Path(folder) / NOTES_FILE
+    if path.is_symlink() or not path.is_file():
+        return []
+    notes = []
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            note = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(note, dict) and isinstance(note.get('text'), str) and isinstance(note.get('at'), str):
+            notes.append({k: note[k] for k in ('at', 'author', 'text', 'flow', 'step') if k in note})
+    return notes[-MAX_NOTES:]
+
+
+def note_applies(note, flow_id):
+    """A note for this journey: named by its ID, or by the journey's ID for one viewport result of it."""
+    target = note.get('flow')
+    return isinstance(target, str) and (target == flow_id or str(flow_id).startswith(target + '@'))
+
+
+def merge_timeline(timeline, notes, flow_id):
+    """The journey's markers with its notes in place: a note for a step right after that step's last marker, any
+    other note at its time (after the end when it was added later)."""
+    markers = [m for m in timeline or [] if isinstance(m, dict)]
+    keyed = [((i, 0), m) for i, m in enumerate(markers)]
+    for note in notes:
+        if not note_applies(note, flow_id):
+            continue
+        item = dict(note, kind='note')
+        steps = [i for i, m in enumerate(markers) if m.get('step') == note.get('step')] if note.get('step') else []
+        position = steps[-1] + .5 if steps else sum(1 for m in markers if str(m.get('at', '')) <= note['at']) - .5
+        keyed.append(((position, 1), item))
+    return [m for _, m in sorted(keyed, key=lambda pair: (pair[0], str(pair[1].get('at', ''))))]
+
+
+def describe_marker(marker):
+    """One line for a timeline marker or note."""
+    kind, step = marker.get('kind'), marker.get('step')
+    where = f'step {step}' if step else ''
+    if kind == 'note':
+        return f'Note by {marker.get("author") or "someone"}' + (f' on {where}' if where else '') + f': {marker.get("text", "")}'
+    if kind == 'step_start':
+        return f'Step {step} started' + (f' [{marker["actor"]}]' if marker.get('actor') else '') + f': {marker.get("label", "")}'
+    if kind == 'step_end':
+        return f'Step {step} {marker.get("status", "ended")}'
+    if kind == 'failure':
+        return f'Failure ({marker.get("status", "fail")})' + (f' at {where}' if where else '') + f': {marker.get("label", "")}'
+    return str(marker.get('label') or kind)
+
+
+def capture_line(entry):
+    """Requests and console messages of one step, for a report."""
+    text = f'{entry.get("entries", 0)} request(s)'
+    if entry.get('failed_requests'):
+        text += f' ({entry["failed_requests"]} failed or 4xx/5xx)'
+    text += f', {entry.get("messages", 0)} console message(s)'
+    if entry.get('errors'):
+        text += f' ({entry["errors"]} error(s) or exception(s))'
+    return text
+
+
+def save_report(out, report, summary=True):
+    """Write summary.json (unless summary is False) and report.html, with the notes in out/notes.jsonl."""
+    if summary:
+        (out / 'summary.json').write_text(json.dumps(report, indent=2))
     esc = lambda x: html.escape(str(x))
     cards = []
+    notes_all = read_notes(out)
     for flow in report.get('sessions', []) + report['flows']:
         evidence = ''.join(f'<a href="{esc(p)}">{esc("Recording" if p.endswith(".webm") else Path(p).name)}</a> ' for p in flow.get('artifacts', {}))
         screenshots = [p for p in flow.get('artifacts', {}) if p.endswith('.png')]
@@ -1184,9 +1450,12 @@ def save_report(out, report):
         visual = f'<details><summary>View captured screen</summary><img style="max-width:100%" alt="Captured flow result" src="{esc(preview)}"></details>' if preview else ''
         if flow.get('step_log'):
             label = (lambda e: f'[{e["actor"]}] ') if flow.get('actors') else (lambda e: '')
+            captured = {c.get('step'): c for c in flow.get('captures', []) if isinstance(c, dict)}
             steps = ''.join(f'<li>{esc(label(e) + e["description"])} · {esc(e["status"])}'
                             + (f' · <strong>{esc(e["flag"])}</strong>' if e.get('flag') else '')
-                            + (' · not in the trace' if e.get('trace') else '') + '</li>' for e in flow['step_log'])
+                            + (' · not in the trace' if e.get('trace') else '')
+                            + (f' · <a href="{esc(flow["id"] + "/" + captured[e["step"]]["har"])}">{esc(capture_line(captured[e["step"]]))}</a>'
+                               if e.get('step') in captured else '') + '</li>' for e in flow['step_log'])
         else:
             steps = ''.join(f'<li>{esc(describe_step(s))}</li>' for s in flow.get('steps', []))
         actors = f'<p>Actors, each in its own browser context (separate cookies and storage): {esc(", ".join(flow["actors"]))}. Evidence files are named after the actor.</p>' if flow.get('actors') else ''
@@ -1211,13 +1480,26 @@ def save_report(out, report):
             notes += f'<p>Signed-in session reused, not signed in again in this journey: {esc(who)}.</p>'
         warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
         warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{notes}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        timeline = merge_timeline(flow.get('timeline'), notes_all, flow['id'])
+        timeline = ''.join(f'<li class="{esc(m.get("kind"))}"><time>+{esc(m.get("t_ms", ""))} ms</time> {esc(describe_marker(m))}</li>'
+                           if m.get('kind') != 'note' else f'<li class="note"><strong>{esc(describe_marker(m))}</strong> <time>{esc(m["at"])}</time></li>'
+                           for m in timeline)
+        timeline = f'<details open><summary>Timeline</summary><ol class="timeline">{timeline}</ol></details>' if timeline else ''
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{notes}{clock}<ol>{steps}</ol>{timeline}{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
+    flows_seen = [f['id'] for f in report.get('sessions', []) + report['flows']]
+    run_notes = [n for n in notes_all if not any(note_applies(n, fid) for fid in flows_seen)]
+    if run_notes:
+        cards.append('<article><h2>Notes on this run</h2><ul>' + ''.join(
+            f'<li><strong>{esc(describe_marker(dict(n, kind="note")))}</strong>' + (f' (journey {esc(n["flow"])})' if n.get('flow') else '')
+            + f' <time>{esc(n["at"])}</time></li>' for n in run_notes) + '</ul></article>')
+    if report.get('capture'):
+        cards.insert(0, f'<p>{esc(report["capture"].get("note", CAPTURE_NOTE))}</p>')
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
         + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p>' + (f'<p>Runner {esc(report["runner_sha256"][:12])}' + (f', image {esc(report.get("image"))} ({esc(str(report["image_id"])[:19])})' if report.get('image_id') else '') + '</p>' if report.get('runner_sha256') else '') + (f'<p>App isolation: {esc(report["isolation"])}. {esc(ISOLATION_NOTE.get(report["isolation"], ""))}</p>' if report.get('isolation') else '') + f'<p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
-def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
+def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None, recorder=None):
     """A fresh browser context for one actor: own cookies, storage, clock, trace and video. The same origin rule
     applies to every actor's context."""
     options = {'viewport': flow.get('viewport', {'width': 1280, 'height': 800}), 'record_video_dir': str(folder),
@@ -1280,9 +1562,24 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     context.route('**/*', route_request)
     context.tracing.start(screenshots=True, snapshots=True, sources=False)
     page = holder['page'] = context.new_page()
-    page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err), **tag}))
-    page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag}) if msg.type == 'error' else None)
-    page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req))
+    recorder = recorder or Capture(flow, False)
+    har_tag = recorder.attach(page, name)
+
+    def on_page_error(err):
+        recorder.page_error(err, har_tag)
+        faults.record({'kind': 'pageerror', 'message': str(err), **tag})
+
+    def on_console(msg):
+        recorder.console_message(msg, har_tag)
+        if msg.type == 'error':
+            faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag})
+
+    def on_request_failed(req):
+        recorder.failed(req)
+        faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req)
+    page.on('pageerror', on_page_error)
+    page.on('console', on_console)
+    page.on('requestfailed', on_request_failed)
 
     def on_response(res):
         if res.status >= 400:
@@ -1485,6 +1782,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     folder = out / flow['id']
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
+    recorder = Capture(flow, multi)
+    recorder.mark('journey_start', label=f'{flow["id"]} started')
     result['accessibility'] = []
     trace_path = lambda name: folder / (f'trace-{name}.zip' if multi else 'trace.zip')
     actors, expected = {}, []
@@ -1493,7 +1792,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         folder.mkdir()
         for name in flow_actors(flow):
             actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
-                                      states[signed_in[name]] if name in signed_in else None)
+                                      states[signed_in[name]] if name in signed_in else None, recorder)
     except Exception as exc:
         for context, _ in actors.values():
             context.close()
@@ -1506,11 +1805,14 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     failed_at = None
     try:
         for index, step in enumerate(flow['steps'], 1):
-            faults.step = index
+            faults.step = recorder.step = index
+            recorder.mark('step_start', index, label=redact(describe_step(step), memory['secrets']),
+                         **({'actor': ', '.join(step_actors(flow, step))} if multi else {}))
             run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory)
             for name in step_actors(flow, step):
                 actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
             done = index
+            recorder.mark('step_end', index, status='passed')
         for entry in expected:
             expect_status_events(faults.events, *entry)
         unexpected, unused = faults.resolve()
@@ -1528,6 +1830,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         result['status'] = 'not_checked'
         failed_at = index if index > done else None
         result['error'] = f'Step {index}: not checked: ' + interrupted(exc)
+        recorder.mark('failure', index or None, status='not checked', label=result['error'])
         raise
     except Exception as exc:
         result['status'] = 'fail'
@@ -1540,6 +1843,9 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         failed_at = index if index > done else None
         who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
         result['error'] = redact(f'Step {index}{who}: {exc}', memory['secrets'])
+        if failed_at:
+            recorder.mark('step_end', failed_at, status='not checked' if result['status'] == 'not_checked' else 'failed')
+        recorder.mark('failure', failed_at, status=status_label(result['status']), label=result['error'])
         for name, (_, page) in actors.items():
             try:
                 page.screenshot(path=str(folder / (f'failure-{name}.png' if multi else 'failure.png')), full_page=True)
@@ -1574,6 +1880,15 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                     entry['trace'] = 'not recorded'
         (folder / 'events.json').write_text(json.dumps(redact(faults.events, memory['secrets']), indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
+        try:
+            version = browser.version
+        except Exception:
+            version = None
+        result['captures'] = recorder.write(folder, index, lambda n: describe_step(flow['steps'][n - 1]), memory['secrets'],
+                                           version if isinstance(version, str) else None)
+        recorder.mark('journey_end', status=status_label(result['status']), label=f'{flow["id"]} ended: {status_label(result["status"])}')
+        result['timeline'] = redact(recorder.timeline, memory['secrets'])
+        (folder / 'timeline.json').write_text(json.dumps(result['timeline'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
         save_report(out, report)
 
@@ -1795,6 +2110,13 @@ def verify(out):
             for name in (f'trace-{actor}.zip', f'video-{actor}.webm'):
                 if not any(Path(p).name == name for p in artifacts):
                     raise ValueError(f'missing required browser evidence for actor {actor}: {name}')
+        if report.get('capture'):
+            # A run that declares capture has a HAR and a console log for every step and a timeline for every journey.
+            names = {Path(p).name for p in artifacts}
+            steps = len(flow.get('step_log') or flow.get('steps') or [])
+            for name in ['timeline.json'] + [f'step-{n}{kind}' for n in range(1, steps + 1) for kind in ('.har', '.console.json')]:
+                if name not in names:
+                    raise ValueError(f'missing required browser evidence: {flow.get("id")}/{name}')
         for name, digest in artifacts.items():
             file = (out / name).resolve()
             if not file.is_relative_to(out.resolve()) or not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:
@@ -1995,7 +2317,8 @@ def run(argv=None):
     if list(out.iterdir()):
         raise ValueError('output directory must be empty; prior evidence is never overwritten')
     started = time.monotonic()
-    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root)), 'runner_sha256': runner_sha256()}
+    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root)), 'runner_sha256': runner_sha256(),
+              'capture': {'network': 'HAR ' + HAR_VERSION, 'console': True, 'timeline': True, 'note': CAPTURE_NOTE}}
     if args.mode == 'docker':
         # Explicitly prebuilt image: no installs or credential forwarding during execution.
         snapshot = tempfile.TemporaryDirectory(prefix='ct-project-')
