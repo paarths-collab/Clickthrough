@@ -175,14 +175,22 @@ element the browser found:
   frame. A shadow root that the check before or after a step finds and these
   searches did not is a lapse (`late`): it may have been shown unblurred.
 - A sensitive element with no box of its own (`display: contents`) cannot be
-  blurred by a filter on itself. The script marks it `data-ct-boxless`, which
-  blurs every element inside it, and when text sits right in it (or in
-  `display: contents` elements inside it), it marks the nearest element that
-  has a box and holds that text `data-ct-blur-host`, which blurs that whole
-  element, the text around the sensitive one too. This is done before every
-  frame and in the microtask after the page inserts elements or changes a
-  `class` or `style` attribute; a mark the check before or after a step makes
-  is a lapse (`late`).
+  blurred by a filter on itself. The script marks it `data-ct-boxless` and
+  follows what it paints, in the flat tree the browser paints: its children,
+  or its shadow root's when it is a shadow host (open, or closed and attached
+  by a script), and for a slot the nodes assigned to it, going down through
+  `display: contents` elements. Each element with a box found there is marked
+  `data-ct-blur-host` and blurred whole, in whichever tree it is (a shadow
+  root, or the light tree a slot shows). When text is painted right in it
+  (also `::before` and `::after` content), or it is a custom element whose
+  shadow root the script cannot see (a closed one the page's HTML declares),
+  the nearest element that has a box and paints it is marked
+  `data-ct-blur-host` as well, which blurs that whole element, the text around
+  the sensitive one too. This is done before every frame and in the
+  microtask after the page inserts elements or changes a `class` or `style`
+  attribute; a mark the check before or after a step makes is a lapse
+  (`late`). The check reads the same boxes: one that is not blurred, or text
+  with no box to blur it, is unblurred.
 - A field that was a password field and stops being one (a show-password
   button sets `type="text"`) is marked `data-ct-was-password` and stays
   blurred and masked.
@@ -229,8 +237,12 @@ What it cannot do:
 - A closed shadow root that the page's HTML declares (`<template
   shadowrootmode="closed">`) is not reached: no script can see into it. Mark
   its host element with `data-ct-sensitive`. Every other shadow root is
-  reached. The screenshot mask reaches open shadow roots only; a closed one
-  still shows the blur in the screenshot, since the style is in the page.
+  reached. When that host has no box (`display: contents`), the element that
+  paints it is blurred whole if the host is a custom element (a name with a
+  `-`); a built-in element (such as a `div`) with such a shadow root is taken
+  to show its own children, so what its shadow root shows can stay sharp.
+  The screenshot mask reaches open shadow roots only; a closed one still shows
+  the blur in the screenshot, since the style is in the page.
 - A show-password button that replaces the field with a new text field
   (instead of changing its `type`) is not followed: the new field is a plain
   text field. Mark it with `data-ct-sensitive`.
@@ -256,6 +268,10 @@ What it cannot do:
   the element the containing block of absolutely positioned elements inside it,
   which can move them in the video. A host whose blur the page's own CSS
   overrides leaves the text sharp; the check finds it unblurred (a lapse).
+- The search for sensitive elements with no box reads the computed style of
+  each sensitive element (and of what it paints) before every frame and after
+  every batch of DOM changes, which can slow a page that changes its DOM very
+  often while it is recorded.
 - A page whose own CSS wins over the blur sheet overrides the blur: an inline
   `filter` with `!important`, a `filter: ... !important` rule inside an
   `@layer` (layered important declarations beat the unlayered blur sheet), or

@@ -107,7 +107,8 @@ API_DENIAL_STATUSES = (401, 403, 404)
 # [data-ct-was-password] is set by the blur script on a field that was a password field and is not any more (a
 # show-password button), so its text stays blurred. '[data-ct-sensitive] *' covers what is inside a marked element;
 # for one that has no box of its own (display: contents), which a filter on the element itself would not reach, the
-# blur script also marks it and the element that holds its text (data-ct-boxless, data-ct-blur-host).
+# blur script also marks it (data-ct-boxless) and the boxes that paint what it shows, its shadow root and slots
+# included, or the element that holds its text (data-ct-blur-host).
 SENSITIVE_DEFAULTS = ('input[type="password" i]', 'input[type="email" i]', '[autocomplete*="cc-" i]',
                       '[autocomplete~="email" i]', '[autocomplete~="one-time-code" i]', '[data-ct-sensitive]',
                       '[data-ct-sensitive] *', '[data-ct-was-password]')
@@ -135,7 +136,8 @@ TIMELINE_NOTE = ('Offsets are milliseconds from the moment the actor\'s page was
 # style sheets (document.adoptedStyleSheets = [...], as Lit and theme code do) keeps the blur sheet, every shadow
 # root the page attaches gets it too, a field that stops being a password field is marked, a subtree the page inserts
 # and the whole page before each frame are searched for open shadow roots (declarative ones, setHTMLUnsafe), a
-# sensitive element with no box (display: contents) has its text blurred through the element that holds it, and before
+# sensitive element with no box (display: contents) has what it paints (shadow root and slots too) blurred through the
+# boxes that paint it, and before
 # each frame the sheet is put back if it was removed some other way; that is reported as a lapse, never hidden, and
 # so is a shadow root that only the check before or after a step finds.
 BLUR_SCRIPT = r'''(args) => {
@@ -161,7 +163,7 @@ BLUR_SCRIPT = r'''(args) => {
       .map(s => s + ' { ' + args.style + ' }').join('\n'));
     const radius = /blur\(\s*([\d.]+)px/.exec(args.style);
     state = {sheet, invalid, valid, roots: [], known: new WeakSet(), restored: 0, unblurred: 0, last: 0, ready: false,
-             radius: radius ? Number(radius[1]) : 1, hosts: new Set()};
+             radius: radius ? Number(radius[1]) : 1, hosts: new Set(), closed: new WeakMap()};
     Object.defineProperty(document, key, {value: state});
   }
   const holder = (root) => (root.nodeType === 9 ? root : root.ownerDocument);
@@ -231,25 +233,63 @@ BLUR_SCRIPT = r'''(args) => {
     return most >= state.radius;
   };
   const contents = (element) => getComputedStyle(element).display === 'contents';
-  // The nearest element that has a box and holds element's text (across a shadow root to its host), or null.
+  // The flat tree (what is painted where): a shadow host shows its shadow root (an open one, or a closed one the
+  // page attached after this script ran), not its own children; a slot shows the nodes assigned to it, or its own
+  // children when none are; an assigned node is painted in its slot.
+  const shadowOf = (element) => element.shadowRoot || state.closed.get(element) || null;
+  const flatChildren = (element) => {
+    const shadow = shadowOf(element);
+    if (shadow) return shadow.childNodes;
+    if (element.localName === 'slot' && typeof element.assignedNodes === 'function') {
+      const assigned = element.assignedNodes();
+      if (assigned.length) return assigned;
+    }
+    return element.childNodes;
+  };
+  const flatParent = (node) => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null;
+  // The nearest element that has a box and paints element's content (across slots and shadow roots), or null.
   const boxOf = (element) => {
     let node = element;
     for (;;) {
-      node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+      node = flatParent(node);
       if (!node || !contents(node)) return node;
     }
   };
-  // Whether text sits in element itself or in a display: contents element inside it (no box between it and element).
-  const loose = (element) => {
-    for (const node of element.childNodes) {
-      if (node.nodeType === 3 && node.data.trim()) return true;
-      if (node.nodeType === 1 && contents(node) && loose(node)) return true;
-    }
-    return false;
+  const generated = (element) => ['::before', '::after'].some((pseudo) => {
+    const content = getComputedStyle(element, pseudo).content;
+    return !!content && content !== 'none' && content !== 'normal' && content !== '""' && content !== "''";
+  });
+  // What a sensitive element with no box of its own (display: contents) paints, walked through the flat tree:
+  // boxes, the elements that have a box and are painted right in it (through display: contents elements, slots and
+  // shadow roots), each of which a filter on it blurs whole; and text, whether text (also ::before / ::after
+  // content) or anything this script cannot see into (a custom element without a shadow root it knows: it may hold
+  // a closed one the page's HTML declared) is painted right in it, so that only a filter on the nearest element that
+  // has a box (boxOf) blurs it.
+  const paints = (element) => {
+    const boxes = [];
+    let text = false;
+    const seen = new Set();
+    const walk = (node) => {
+      if (seen.has(node)) return;
+      seen.add(node);
+      if (generated(node)) text = true;
+      if (!shadowOf(node) && node.localName.includes('-')) text = true;
+      for (const child of flatChildren(node)) {
+        if (child.nodeType === 3) {
+          if (child.data.trim()) text = true;
+        } else if (child.nodeType === 1) {
+          if (contents(child)) walk(child);
+          else boxes.push(child);
+        }
+      }
+    };
+    walk(element);
+    return {boxes, text};
   };
-  // A sensitive element with display: contents has no box, so a filter on it has no effect. What is inside it is
-  // blurred all the same: its child elements by [data-ct-boxless] *, its text through the nearest element that has
-  // a box ([data-ct-blur-host], which blurs that whole element). Returns how many marks are new.
+  // A sensitive element with display: contents has no box, so a filter on it has no effect. What it paints is
+  // blurred all the same: each box in it is marked [data-ct-blur-host] (blurred whole, in whatever tree it is: a
+  // shadow root, or the light tree a slot shows), and so is the nearest element that has a box when text is painted
+  // right in it. It is marked data-ct-boxless too. Returns how many marks are new.
   const boxless = () => {
     let added = 0;
     const hosts = new Set();
@@ -264,7 +304,9 @@ BLUR_SCRIPT = r'''(args) => {
             element.setAttribute('data-ct-boxless', '');
             added += 1;
           }
-          const host = loose(element) && boxOf(element);
+          const {boxes, text} = paints(element);
+          for (const box of boxes) hosts.add(box);
+          const host = text && boxOf(element);
           if (host) hosts.add(host);
         }
       }
@@ -283,14 +325,13 @@ BLUR_SCRIPT = r'''(args) => {
     state.hosts = hosts;
     return added;
   };
-  // Whether what element shows is blurred: its own filter, or for an element with no box, that of each element
-  // inside it and of the box that holds its text.
+  // Whether what element paints is blurred: its own filter, or for an element with no box, that of each box it
+  // paints and, when it paints text, of the nearest element with a box (none: not blurred).
   const covered = (element) => {
     if (!contents(element)) return strong(getComputedStyle(element).filter);
-    for (const node of element.childNodes) {
-      if (node.nodeType === 1 && !covered(node)) return false;
-    }
-    if (!loose(element)) return true;
+    const {boxes, text} = paints(element);
+    if (!boxes.every((box) => strong(getComputedStyle(box).filter))) return false;
+    if (!text) return true;
     const host = boxOf(element);
     return !!host && strong(getComputedStyle(host).filter);
   };
@@ -334,6 +375,7 @@ BLUR_SCRIPT = r'''(args) => {
         const root = attach.apply(this, rest);
         const mine = holder(root) && holder(root)[key];
         if (mine === state) {
+          state.closed.set(this, root);
           try { adopt(root); } catch (error) {}
         }
         return root;

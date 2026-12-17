@@ -12,11 +12,13 @@ each step, and masked in every screenshot. The blur is kept in place when a page
 replaces its own style sheets, reaches shadow roots (declarative and
 streamed-in ones too, before they are painted), follows a password field a
 show-password button turns into a text field, blurs the text of a sensitive
-element that has no box of its own (`display: contents`) through the element
-that holds it, and any lapse leaves the step unconfirmed. Every page is checked
+element that has no box of its own (`display: contents`), also what its
+shadow root, a slot or `::before`/`::after` content shows, through the elements
+that paint it, and any lapse leaves the step unconfirmed. Every page is checked
 once more just before its context closes, so a lapse after the last step's
-check also keeps the video out of a shared export. A Playwright test that `ct.py run` starts (`npx playwright test
-FILE`, adopted tests too) is recorded the same way: a hook loaded through
+check also keeps the video out of a shared export. A Playwright test that
+`ct.py run` starts (`npx playwright test FILE`, adopted tests too) is recorded
+the same way: a hook loaded through
 `NODE_OPTIONS` records every browser context on video with the blur, and writes
 a timeline of its browser actions. The receipt hashes the video and the
 timeline and links them in `videos`; editing either invalidates it. The video

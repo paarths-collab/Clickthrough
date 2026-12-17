@@ -715,6 +715,37 @@ document.getElementById('go').onclick = () => {{
   }}, 1500);
 }};
 </script></body></html>"""
+# Repair round 4 of v21/x-video. A sensitive element with no box paints what its shadow root or a slot shows, and
+# CSS-generated text: the blur script and its check walked only the element's own children, so each of these was
+# sharp in the video while the timeline said blurred: true and the export copied it. Rows sit at 60 + 80 n; the plain
+# field is the sharp control. 140: a custom element marked sensitive whose shadow root says :host{display:contents}
+# and holds a span; 220: the same with bare text; 300: a marked slot (display: contents by default) showing light
+# text; 380: a marked display: contents span holding a slot; 460: ::before text of a marked display: contents span;
+# 540: a closed declarative shadow root (no script can see into it) on a marked display: contents custom element;
+# 620: a closed shadow root a script attaches.
+SHADOWED = {'plain': 60, 'host': 140, 'bare': 220, 'slot': 300, 'wrap': 380, 'pseudo': 460, 'closed': 540,
+            'attached': 620}
+CONTENTS_HOST = '<style>:host{display:contents}</style>'
+SHADOWED_PAGE = f"""<!doctype html><html><head><style>.row{{position:absolute;left:40px;{ROW}}}
+.ps::before{{content:"SSN 123-45-6789"}}</style></head><body style="margin:0;background:#fff">
+<h1 style="position:absolute;left:40px;top:0;margin:0;font:24px sans-serif">Shadowed</h1>
+<input id="plain" class="row" style="top:60px" value="PLAIN 4111 1111 1111">
+<div class="row" style="top:140px"><x-card data-ct-sensitive><template shadowrootmode="open">{CONTENTS_HOST}<span>4111 1111 1111 1111</span></template></x-card></div>
+<div class="row" style="top:220px"><x-card data-ct-sensitive><template shadowrootmode="open">{CONTENTS_HOST}5500 0000 0000 0004</template></x-card></div>
+<div class="row" style="top:300px"><x-slot><template shadowrootmode="open"><slot data-ct-sensitive></slot></template>CARD 5555 4444</x-slot></div>
+<div class="row" style="top:380px"><x-wrap><template shadowrootmode="open"><span data-ct-sensitive style="display:contents"><slot></slot></span></template>IBAN DE89 3704</x-wrap></div>
+<div class="row" style="top:460px"><span data-ct-sensitive class="ps" style="display:contents"></span></div>
+<div class="row" style="top:540px"><x-shut data-ct-sensitive><template shadowrootmode="closed">{CONTENTS_HOST}PIN 9876 5432</template></x-shut></div>
+<div class="row" style="top:620px"><x-lock data-ct-sensitive></x-lock></div>
+<p id="x" style="position:absolute;left:700px;top:60px">x</p>
+<script>
+customElements.define('x-lock', class extends HTMLElement {{
+  connectedCallback() {{
+    const root = this.attachShadow({{mode: 'closed'}});
+    root.innerHTML = '{CONTENTS_HOST}<span>CVV 7531 8642</span>';
+  }}
+}});
+</script></body></html>"""
 # A page that turns the blur of its email field off with an inline !important filter after the last step's check:
 # when the screenshot of the last step is taken. Playwright paints the screenshot mask with an element it adds to
 # <html>; the page counts those and acts at the second (step 1's screenshot, then step 2's), so the timing does not
@@ -955,10 +986,11 @@ class RealBrowserTests(unittest.TestCase):
         self.assertEqual([s['blurred'] for s in timeline['steps']], [True, True, True], timeline)
         self.assertEqual(timeline['blur']['lapses'], 0)
         video = folder / timeline['videos']['user']
-        # From the start of the click to the end of the video: the class change, and after it.
-        start = timeline['steps'][1]['video']['user']['start_ms'] / 1000
+        # From the start of the first step to the end of the video (the class change, and after it), every frame
+        # that shows the page.
+        start = timeline['steps'][0]['video']['user']['start_ms'] / 1000
         end = timeline['steps'][-1]['video']['user']['end_ms'] / 1000 + 0.2
-        frames = self.frames_between(video, start, end)
+        frames = [raw for raw in self.frames_between(video, start, end) if self.ink(raw, BOXLESS['plain']) < 254]
         self.assertGreater(len(frames), 20)
         for number, raw in enumerate(frames):
             sharp = self.detail(raw, BOXLESS['plain'])
@@ -973,6 +1005,59 @@ class RealBrowserTests(unittest.TestCase):
                                  '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
         self.assertEqual(shared.returncode, 0, shared.stderr)
         self.assertTrue((root / 'shared-videos/F001/video.webm').is_file())
+
+    def test_a_boxless_element_showing_a_shadow_root_slot_or_generated_text_is_blurred_in_every_frame(self):
+        root = self.page_project(SHADOWED_PAGE, [{'action': 'goto', 'path': '/'},
+                                                 {'action': 'text', 'selector': '#x', 'value': 'x'}])
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        folder = root / 'out/F001'
+        timeline = json.loads((folder / 'timeline.json').read_text())
+        self.assertEqual([s['blurred'] for s in timeline['steps']], [True, True], timeline)
+        self.assertEqual(timeline['blur']['lapses'], 0)
+        self.assertIs(timeline['blur']['final_check'], True)
+        video = folder / timeline['videos']['user']
+        # Every frame from the start of the first step to the end of the video that shows the page.
+        start = timeline['steps'][0]['video']['user']['start_ms'] / 1000
+        end = timeline['steps'][-1]['video']['user']['end_ms'] / 1000 + 0.5
+        frames = [raw for raw in self.frames_between(video, start, end) if self.ink(raw, SHADOWED['plain']) < 254]
+        self.assertGreater(len(frames), 10)
+        for number, raw in enumerate(frames):
+            sharp = self.detail(raw, SHADOWED['plain'])
+            self.assertGreater(sharp, 5, f'the plain field should be readable in frame {number}')
+            for name, top in SHADOWED.items():
+                if name != 'plain':
+                    with self.subTest(field=name, frame=number):
+                        self.assertLess(self.ink(raw, top), 254, f'{name} should be on screen')
+                        self.assertLess(self.detail(raw, top), sharp / 4)
+        shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out', 'shared.md',
+                                 '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertTrue((root / 'shared-videos/F001/video.webm').is_file())
+
+    def test_a_boxless_element_whose_shadow_root_or_slot_turns_the_blur_off_is_not_confirmed(self):
+        # The check must look where the content is painted: an inline !important filter: none in the shadow root
+        # (or on the slotted element) leaves it sharp, and the step is not confirmed, the video never exported.
+        off = 'style="filter:none !important"'
+        for name, row in (('shadow', f'<div class="row" style="top:140px"><x-card data-ct-sensitive><template '
+                                     f'shadowrootmode="open">{CONTENTS_HOST}<span {off}>4111 1111 1111 1111</span>'
+                                     '</template></x-card></div>'),
+                          ('slot', '<div class="row" style="top:140px"><x-slot><template shadowrootmode="open">'
+                                   f'<slot data-ct-sensitive></slot></template><b {off}>CARD 5555 4444</b></x-slot></div>')):
+            with self.subTest(case=name):
+                page = (LATE_HEAD + f'<style>.row{{position:absolute;left:40px;{ROW}}}</style>{row}'
+                        '<p id="x" style="position:absolute;left:700px;top:60px">x</p></body></html>')
+                root = self.page_project(page, [{'action': 'goto', 'path': '/'},
+                                                {'action': 'text', 'selector': '#x', 'value': 'x'}])
+                out = self.check(root, '--output', 'out')
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                timeline = json.loads((root / 'out/F001/timeline.json').read_text())
+                self.assertEqual([s['blurred'] for s in timeline['steps']], [False, False], timeline)
+                shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out',
+                                         'shared.md', '--include-blurred-video'], cwd=root, text=True,
+                                        capture_output=True, timeout=60)
+                self.assertEqual(shared.returncode, 0, shared.stderr)
+                self.assertFalse((root / 'shared-videos').exists())
 
     def test_a_blur_that_lapses_after_the_last_step_check_keeps_the_video_out_of_the_export(self):
         steps = [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': '#x', 'value': 'x'}]
