@@ -148,3 +148,197 @@ Deleting a run from disk does not remove anything already committed, uploaded or
 shared. Copies in Git history, in exports under `.clickthrough/shared/`, in
 pull requests, or in any external system stay where they are. Review those
 separately.
+
+## Redaction of shared text
+
+Run folders keep evidence as it was recorded. Text that is written to be read
+elsewhere is redacted first, with one set of patterns kept in
+`scripts/ct_core.py` (`SECRET_PATTERNS`, `PERSONAL_PATTERNS` and, for review
+packets, `STRICT_PATTERNS`):
+
+| Where | Secret shapes | Email and phone |
+|---|---|---|
+| `ct.py export` (files and `--from-browser-run`) | masked; the export is refused if one is still found afterwards | masked (`--keep-personal-data` keeps them) |
+| `ct-summary.py`: step summary, `::error`/`::warning` annotations, JUnit | masked | masked |
+| `ct-dashboard.py`: receipt, review and registry text, checker errors and warnings | masked | masked |
+| `ct-review.py` packets | masked, plus the stricter pass ([fresh-review.md](fresh-review.md)) | masked |
+| receipts (`ct.py run`/`record`), probe evidence, environment log tails | masked | kept: these are local records |
+| `ct-trace.py` `arguments_exclude` | `secrets: true` fails on them | `personal: true` fails on them |
+
+The patterns read text after invisible characters are taken out: format
+characters (zero-width spaces and joiners, bidi controls) and control
+characters other than tabs and line breaks are dropped, and other spaces (a
+no-break space, for example) count as plain spaces, so `Bea<zero-width
+space>rer <token>` is a bearer token. Text in which nothing is found is left
+exactly as it was; text in which something is masked comes out without those
+characters (a string in a JSON file in which only a secret split across strings
+is masked keeps them). The caller's own `--redact-key` and `--redact-pattern`
+(and a service double's `redact_keys` and `redact_patterns`) are read on the
+text as it came as well, so a value that runs on past a U+2028 or a no-break
+space is masked whole. `ct-summary.py` redacts the text as it came, then also joins each
+line and redacts it again before it shortens it, so nothing it removes afterwards can rejoin a secret, and the
+dashboard redacts a label before it shortens it.
+
+A secret can also be split across several strings. `ct.py export` (`.json`,
+`.jsonl`) and review packets (`.json`, `.har`, `.jsonl`, `.cast`) also read the
+strings of a file together, one per line, so a private key printed one line per
+JSON value or a `Bearer` and its token in two values are masked. The strings
+under one key (the `text` of every JSON Lines record, the items of one list)
+are also read as one stream with nothing between them, because a terminal or a
+logger cuts text anywhere, and as lines on their own (without the other keys'
+strings between them, so `Cookie: ` in one record's `text` and its value in the
+next record's `text` are read as one line even when each record also has a
+`type`), so a token cut mid-token between two records is
+masked, also when its first piece is long enough to match by itself or the
+piece before it ends in a letter or digit (`build ok` then `ghp_...`: a token
+without spaces is also looked for from the start of each piece); personal
+data is not looked for this way; packets read the output events of an
+asciinema recording (`.cast`) as one stream too, and read the events without
+their codes (`o`, `i`), so a match never replaces a code. Only a list whose
+first item is a number and whose second item is one of asciinema's codes
+(`o`, `i`, `m`, `r`, `x`) is an event; any other list in a `.cast` file
+(`["Authorization", "Bearer ..."]`, `[0.1, "password=...", "o"]`) is data,
+and its second item is scrubbed like every other string. A long run without
+spaces cut into many records is read in linear time. A stream is read as it was
+and again after each string's own secrets are replaced. Whatever any of these
+readings of the strings as they came finds goes. Where a match crosses
+strings, the part in each is replaced, and a string a match runs into also
+loses every secret of its own text, so a match that takes the word `Bearer`
+from the start of one string cannot leave its token. `ct.py export` refuses a JSON
+file in which a secret shape is still found in a string, across its strings,
+or as a private key whose lines are dict keys. A key whose `BEGIN` line has no `END` line after it takes the rest of
+the file. In a JSON list, the item after a header name (`["Cookie",
+"..."]`, as Node's `rawHeaders` and `[[name, value]]` lists print them) is
+replaced. These rules, which read a string as a name (the `name` of a `{name,
+value}` pair, a header name in a list), read the document as it came, after
+all the joined readings, so a joined match that takes the name itself (the
+string before it ends in `Bearer` or in `password:`, and the match runs over
+the line end) cannot leave the value. Each string's own shapes are also read
+on that string alone as it came, and what they find is masked together with
+what the joined readings find, so a joined match that starts in the string
+before cannot leave the rest of the string's own secret. Such a name can
+itself come out as `<redacted>`.
+
+Known limits of reading a document's structure (the first version did not hide
+these either): a header value in a list is found only when it is the item
+right after an `Authorization`, `Proxy-Authorization`, `Cookie` or
+`Set-Cookie` item of the same list (`["X-Api-Key", "..."]`, `[["Cookie"],
+["..."]]` or a name and value in two different lists pass, unless the value
+has a secret shape of its own); a pair is read only as `name` and `value`
+(`{"key": "Cookie", "value": "..."}` or `{"name": "Cookie", "values":
+[...]}` pass the same way); and `ct.py export` does not refuse a file in which
+such a value is left, because its check looks for secret shapes, not names.
+
+The secret shapes:
+
+- `Authorization` and `Proxy-Authorization` header lines, whatever the value
+  (so `Authorization: only admins` is masked too), and `Cookie` and
+  `Set-Cookie` header lines that carry a `name=value` pair or a
+  credential-like value, also inside a quoted argument (`curl -H "Cookie: ..."`,
+  where the value ends at the closing quote) and with a quoted value
+  (`sid="..."`); curl's own cookie option (`-b 'sid=...'`,
+  `--cookie "sid=..."`);
+- `Bearer` and the token after it, whatever it looks like, on the same line or
+  after a line break, also URL-encoded (`Bearer%20...`), so "the bearer of bad
+  news" loses a word; `Basic` credentials (whole
+  base64 groups, so "basic flow_2024" stays) and `Digest` credentials (with a
+  `username`, `response`, `nonce`, `cnonce`, `realm` or `opaque` parameter, so
+  "digest sha256=..." stays) wherever they appear;
+- a header whose name is quoted, as a dict (`"Authorization": "..."`,
+  `'Cookie': '...'`) or as a tuple (`('cookie', '...')`, as httpx and requests
+  print headers), and HAR-style pairs (`{"name": "Cookie", "value": "..."}`,
+  with the value first too, as text, as escaped JSON text, quoted as a Python
+  repr prints them (each string single- or double-quoted on its own), or as
+  JSON);
+- passwords in URLs, the user name kept (`postgres://user:<redacted>@host`,
+  `redis://:<redacted>@cache`), also when the password holds a `/` or an `@`
+  (up to the last `@`), with JSON-escaped slashes (`https:\/\/...`) and in a
+  percent-encoded URL (`https%3A%2F%2Fuser%3A<redacted>%40host`); a port and
+  a path (`http://localhost:3000/@fs/...`, `http://localhost:3000?email=...`)
+  are not a password unless the `@` is followed by a host name with a dot;
+- URL and form parameters that carry a secret, after `?`, `&`, `#`, `;`, their
+  URL-encoded forms (`%3F`, `%26`, ... as in a redirect inside a redirect) or
+  at the start of a form body (`code=...&grant_type=...`), with `=` or `%3D`:
+  `authorization`, `access_token`, `refresh_token`, `id_token`, `session_token`, `token`,
+  `client_secret`, `secret`, `password`, `api_key`, `signature`,
+  `oauth_token`, `oauth_verifier`, `oauth_signature` and the AWS and Google
+  signature fields (`X-Amz-Signature`, `X-Amz-Credential`,
+  `X-Amz-Security-Token`, `X-Goog-Signature`, `X-Goog-Credential`), whatever
+  the value; `code`, `state`, `sig`, `key` and `auth` only when the value looks
+  like a credential (6 or more characters with a digit or mixed case, or 10 or
+  more), so `?state=empty` and `?key=value` stay;
+- JSON Web Tokens (three base64url segments starting `eyJ`, an empty payload
+  `e30` included);
+- key shapes, also when glued to a word by an underscore (`key_sk_live_...`):
+  `sk-` and 16 or more word characters or dashes, whatever they look like (so
+  the CSS class `sk-spinner-double-bounce` is masked too), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
+  `rk_test_` and `whsec_`, Slack `xoxb-`/`xoxp-`/`xoxa-`/`xoxe-` (and `xoxo-`,
+  `xoxr-`, `xoxs-`, `xoxe.xoxp-`), GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`
+  and `github_pat_`, AWS `AKIA`/`ASIA` access key ids (`sk-`, the GitHub
+  prefixes and `AKIA` in any case; `ASIA` in capitals only);
+- private key blocks, the body included (also one cut off inside its `BEGIN`
+  line), and the tail of one whose `BEGIN` line was cut off (base64 lines up
+  to `-----END ... PRIVATE KEY-----`), the `BEGIN` and `END` lines in any case
+  (`-----begin rsa private key-----`);
+- `NAME: value` and `NAME=value` where the name is `password`, `passwd`,
+  `secret`, `token` or an API key, or holds one of those words, an access key,
+  a private key or `credential` as a part of it (`AWS_SECRET_ACCESS_KEY=...`,
+  `access_token = ...`, `GITHUB_TOKEN=...`), spaces allowed around the sign.
+  For such a compound name a number alone (`max_tokens=500`) is not a secret,
+  and neither is a name that describes one (ending in `type`, `count`, `hint`,
+  `url`, `uri`, `endpoint`, `expires`, `expires_in`, `name`, `length` or
+  `limit`, as `token_type=bearer`). A quoted value goes whole, also when an
+  earlier shape already replaced its first word (`password: "Bearer abc
+  rest"` becomes `password: "<redacted>"`), and so does what is glued to its
+  closing quote. An unquoted value runs to whitespace, a double quote, `<` or
+  `>` (after `=`, and after `:` for a name that only holds the word as a part
+  (`AWS_SECRET_ACCESS_KEY: ...`), also `&`): a `#`, `%`, `'`, `,`, `;` or `}` inside it does not
+  end it (`password=Summer#2024...`, `password: hunter2}...`). The same holds
+  for a URL or form parameter with such a name (`?access_token=...`,
+  `-d "user=a&password=..."`), and for escaped JSON inside a string
+  (`\"password\": \"...\"`).
+
+Every shape is matched on the text as it was, not only after the shapes
+before it replaced their part, so an earlier replacement cannot stop a later
+shape short; where two shapes overlap, the larger part goes. The first
+version's rules (its `redact()` and, for review packets, its stricter pass)
+also run, on the text as it came (before invisible characters are taken out,
+as the first version read it), so nothing it hid comes through: a token after
+a control or zero-width character (`<BEL>ghp_...`) or a packet's header value
+that runs over a line separator (U+2028). Only the exact replacements written
+here (`<redacted>`, `<redacted private key>`, `<redacted email>`, `<redacted
+phone>`) count as an earlier replacement that is left as it is; a value that
+only starts like one (`password: <redactedabc>`) is a value.
+
+Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
+keys) are replaced whatever their value, and so is the value of a `{name,
+value}` pair whose name is one. Dict keys are redacted like any other text
+(`{"https://app/cb?code=...": 1}`). `ct-trace.py` `secrets: true` fails on all
+of this: a secret shape in an argument value or key, or text under a
+secret-named key or pair (a number, empty text or digits alone, such as
+`max_tokens: 500`, are not counted).
+
+Email addresses (also `user%40example.com`) become `<redacted email>`. Phone
+numbers become `<redacted phone>` when their shape says so (a leading `+`
+with groups after it, as in `+44 20 7946 0958`, or 11 to 15 digits, as in
+`tel:+15551234567`; an area code in brackets; 3-3-4 digits split by dashes or
+dots, as in `555-123-4567`) or a word before them does (`call`, `phone`, `tel`,
+`mobile`, `cell`, `sms`, `fax`, `whatsapp`: `call 5551234567`). Groups of
+numbers split only by spaces, with no such word, are not masked, nor are other
+dash or dot groups: `ports 8080 3000 5000`, `timings 120 250 3000 ms`,
+`diff +1234 -5678`, `order id 1234-5678-9012`, `lines 120-130-140`,
+`build 2026.1211.0001` and `+1700000000` are test output, not phone numbers.
+Image names (`logo@2X.PNG`, `icon@3x.avif`) are not email addresses.
+
+Personal data is masked by default in what leaves the machine because an
+export, a pull-request summary or a packet is read by people who did not run
+the check; receipts keep it because they are the local record and their text
+is what the gate compares.
+
+The patterns are tuned not to touch ordinary text: words such as "Basic
+authentication" or "the digest", git commit hashes, UUIDs, IP addresses,
+versions such as `react@18.2.0`, image names such as `logo@2x.png`, local URLs
+with a port and an `@` in the path (`http://localhost:5173/@fs/...`) and lists
+of numbers stay as they are. The other side of that choice: they are shapes, not a guarantee. A
+secret of a shape not listed here, a password in plain prose or a name in a
+screenshot passes through. Read an export before you share it.

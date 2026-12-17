@@ -285,7 +285,10 @@ CT_TEST_PASSWORD='...' python3 .clickthrough/bin/ct.py check --mode local
   2 before the app starts.
 - The step log, `events.json`, `summary.json` and the report show
   `<value of CT_TEST_PASSWORD>`. If an error or console message echoes the
-  value, it is replaced the same way before it is written.
+  value, it is replaced the same way before it is written, also as a URL
+  encodes it (a form sent with GET puts it in the page address that an
+  `accessibility` step records), including a browser's form encoding (`~` as
+  `%7E`, `*` kept, a space as `+`) and lower-case hex.
 - A Playwright trace stores what is typed. So the actor's trace is ended just
   before the first `value_env` step: `trace.zip` holds the steps before it, and
   the steps from it on are recorded by screenshots, video, events and the step

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, quote_plus, urljoin, urlparse
 import uuid
 import tempfile
 import shutil
@@ -491,11 +491,21 @@ def secret_names(config):
 
 
 def redact(value, secrets):
-    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}."""
+    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}. Each
+    value is also replaced as a URL encodes it (a form sent with GET puts 'Pa ss@w0rd!' in the address as
+    'Pa+ss%40w0rd%21'; a browser's form encoding also turns '~' into %7E and keeps '*'), with upper- or
+    lower-case hex. The longest text goes first, so a shorter one inside it cannot leave the rest of it in
+    clear."""
     if isinstance(value, str):
-        for name, secret in secrets.items():
-            if secret:
-                value = value.replace(secret, f'<value of {name}>')
+        forms = {(form, name) for name, secret in secrets.items() if secret
+                 for form in (secret, quote_plus(secret, safe=''), quote(secret, safe=''), quote(secret),
+                              quote_plus(secret, safe='*').replace('~', '%7E'))}
+        for form, name in sorted(forms, key=lambda item: (-len(item[0]), item)):
+            if '%' in form:  # percent-encoded: its hex digits in either case
+                hex_any_case = re.sub(r'%([0-9A-F]{2})', r'%(?i:\1)', re.escape(form))
+                value = re.sub(hex_any_case, lambda _, name=name: f'<value of {name}>', value)
+            else:
+                value = value.replace(form, f'<value of {name}>')
         return value
     if isinstance(value, list):
         return [redact(v, secrets) for v in value]
@@ -1091,18 +1101,21 @@ def axe_script(source):
             '        frames: document.querySelectorAll("iframe, frame").length};\n}')
 
 
-def run_axe(page, source, folder, index, impact, results):
+def run_axe(page, source, folder, index, impact, results, secrets=None):
+    """secrets: {env name: value} typed with value_env; the page address can hold one (a form sent with GET),
+    so it is recorded with them replaced, in the artifact, the result and the frame warning."""
     raw = page.evaluate(axe_script(source), AXE_VERSION)
     if raw.get('error') or raw.get('version') != AXE_VERSION:
         raise NotChecked('accessibility: not checked: ' + str(raw.get('error') or 'axe-core reported a different version'))
-    artifact = axe_artifact(raw, impact, page.url)
+    url = redact(page.url, secrets or {})
+    artifact = axe_artifact(raw, impact, url)
     failing = failing_violations(artifact['violations'], impact)
     name = f'step-{index}-axe.json'
     (folder / name).write_text(json.dumps(artifact, indent=2))
     frames = raw.get('frames')
     results.append({'step': index, 'artifact': name, 'impact_threshold': impact, 'axe_version': AXE_VERSION,
                     'violations': len(artifact['violations']), 'failing': len(failing),
-                    'needs_review': len(artifact['needs_review']), 'page_url': page.url,
+                    'needs_review': len(artifact['needs_review']), 'page_url': url,
                     'frames_not_checked': frames if isinstance(frames, int) and not isinstance(frames, bool) else None})
     if failing:
         found = ', '.join(f'{v["id"]} ({v["impact"]})' for v in failing)
@@ -1482,7 +1495,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'clear_faults':
         faults.lift(action)
     elif action == 'accessibility':
-        run_axe(page, axe_source, folder, index, step.get('impact', 'serious'), result['accessibility'])
+        run_axe(page, axe_source, folder, index, step.get('impact', 'serious'), result['accessibility'], memory['secrets'])
     elif action == 'clock_install':
         clock = getattr(context, 'clock', None)
         if clock is None:

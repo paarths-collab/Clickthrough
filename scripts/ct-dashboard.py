@@ -167,14 +167,14 @@ def verdict_section(check, current, stamp):
     said_ready = verdict == "READY" or verdict.startswith("READY (")
     ready = said_ready and not check["errors"] and check.get("exit_code") == 0
     level = "ok" if ready else ("bad" if verdict.startswith("NOT READY") or check["errors"] else "warn")
-    body = f'<p class="verdict {level}">{esc(verdict)}</p>'
+    body = f'<p class="verdict {level}">{safe(verdict)}</p>'
     body += ('<p class="muted">This is the verdict ct-check.py reports; its reasons are in the text above and in the '
              'checker errors.</p>' if not said_ready or check["errors"] else
              '<p class="muted">Reported by ct-check.py with no errors.</p>')
     reviews = check.get("reviews") if isinstance(check.get("reviews"), dict) else {}
     notice = reviews.get("notice")
     if notice:
-        body += f'<p class="notice wrap">Independent review (reported by ct-check.py): {esc(notice)}</p>'
+        body += f'<p class="notice wrap">Independent review (reported by ct-check.py): {safe(notice)}</p>'
     else:
         body += ('<p class="notice">Independent review: the checker reported no review status. Do not read this '
                  'page as independently reviewed.</p>')
@@ -187,7 +187,7 @@ def verdict_section(check, current, stamp):
 
 
 def errors_html(errors):
-    return "<ul>" + "".join(f"<li class=\"wrap\">{esc(e)}</li>" for e in errors) + "</ul>"
+    return "<ul>" + "".join(f"<li class=\"wrap\">{safe(e)}</li>" for e in errors) + "</ul>"
 
 
 def counts_section(flows):
@@ -213,7 +213,7 @@ def flow_card(page, flow, personas):
     evidence = strings(last.get("evidence"))
     rows = [("Persona", f"{esc(persona)}" + (f" ({esc(name)})" if name else "")),
             ("Priority", esc(flow.get("priority"))), ("Status", f"<strong>{esc(flow.get('status'))}</strong>"),
-            ("Finding", esc(flow.get("finding")) if flow.get("finding") else "none recorded")]
+            ("Finding", safe(flow.get("finding")) if flow.get("finding") else "none recorded")]
     for key, label in (("failure_class", "Failure class"), ("bug", "Bug"), ("confidence", "Confidence")):
         if flow.get(key):
             rows.append((label, esc(flow[key])))
@@ -222,7 +222,7 @@ def flow_card(page, flow, personas):
         rows.append(("Result receipt", page.link(last["result"])))
     items = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows)
     title = flow.get("title") or flow.get("route") or "(no title)"
-    return f'<article class="flow"><h4>{esc(flow.get("id"))}: {esc(title)}</h4><dl>{items}</dl></article>'
+    return f'<article class="flow"><h4>{esc(flow.get("id"))}: {safe(title)}</h4><dl>{items}</dl></article>'
 
 
 def goals_section(page, data, flows, personas):
@@ -236,7 +236,7 @@ def goals_section(page, data, flows, personas):
         mine = by_goal.get(gid, [])
         passed = sum(f.get("status") == "pass" for f in mine)
         summary = f"{passed} of {len(mine)} flows passed" + (f"; {len(mine) - passed} not passed or not run" if passed != len(mine) else "")
-        body += (f"<h3>{esc(gid)}: {esc(goal.get('title') or '(no title)')}</h3>"
+        body += (f"<h3>{esc(gid)}: {safe(goal.get('title') or '(no title)')}</h3>"
                  f'<p class="muted">{esc(summary)}</p>' + "".join(flow_card(page, f, personas) for f in mine))
     orphans = [f for f in flows if str(f.get("goal")) not in seen]
     if orphans:
@@ -251,8 +251,8 @@ def bugs_section(page, bugs):
     def card(b):
         flows = ", ".join(esc(f) for f in strings(b.get("flows"))) or "none listed"
         known = esc(b.get("how_known")) + (f", confidence {esc(b.get('confidence'))}" if b.get("confidence") else "")
-        where = f"<br>Where: {esc(b['where'])}" if b.get("where") else ""
-        return (f'<li class="wrap"><strong>{esc(b.get("id"))}</strong>: {esc(b.get("title"))}<br>'
+        where = f"<br>Where: {safe(b['where'])}" if b.get("where") else ""
+        return (f'<li class="wrap"><strong>{esc(b.get("id"))}</strong>: {safe(b.get("title"))}<br>'
                 f'Affects flows: {flows}<br>How known: {known}{where}<br>Proof: {page.links(b.get("proof"))}</li>')
 
     body = ""
@@ -278,7 +278,7 @@ def coverage_section(checks):
     rows = ""
     for c in checks:
         status = c.get("status")
-        detail = esc(c.get("reason")) if c.get("reason") else (esc(c.get("expected")) if c.get("expected") else "")
+        detail = safe(c.get("reason")) if c.get("reason") else (safe(c.get("expected")) if c.get("expected") else "")
         label = "Reason" if c.get("reason") else "Expected"
         rows += (f'<tr><td>{esc(c.get("id"))}</td><td>{esc(c.get("category"))}</td><td><strong>{esc(status)}</strong></td>'
                  f'<td class="wrap">{label + ": " + detail if detail else ""}</td></tr>')
@@ -347,13 +347,16 @@ RUN_ID = re.compile(r"[\w.\-]+")
 
 
 def safe(value, limit=TEXT_LIMIT):
-    """Untrusted text from a receipt, review or the registry: redacted the way `ct.py export` does, then escaped."""
-    text = redact(str(value))
+    """Untrusted text from a receipt, review or the registry: redacted the way `ct.py export` does (secret
+    shapes, emails and phone numbers), then escaped."""
+    text = redact(str(value), personal=True)
     return esc(text if len(text) <= limit else text[:limit] + " ...(shortened)")
 
 
 def clip(value, width):
-    text = str(value)
+    """`value` redacted (as safe() does), then shortened to `width`: shortened first, a secret cut below its
+    pattern's length would show its start."""
+    text = redact(str(value), personal=True)
     return text if len(text) <= width else text[:width - 1] + "…"
 
 

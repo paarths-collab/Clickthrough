@@ -23,15 +23,19 @@ and without it a CI verdict cannot see findings left open on a developer machine
 
 Exit status: 0 READY, 2 NOT READY or CANNOT TELL, 1 ERROR (or an output could not
 be written). It posts nothing to any API and needs no token. Every string that
-came from the registry is escaped before it is written.
+came from the registry or the checker is redacted with ct_core.redact (secret
+shapes, emails and phone numbers) and then escaped before it is written, in the
+Markdown, the annotations and the JUnit XML alike.
 """
 import argparse
 import json
 import os
 import subprocess
 import sys
-import unicodedata
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ct_core import plain_text, redact  # noqa: E402
 
 READY, NOT_READY, CANNOT_TELL, ERROR = "READY", "NOT READY", "CANNOT TELL", "ERROR"
 EXIT = {READY: 0, NOT_READY: 2, CANNOT_TELL: 2, ERROR: 1}
@@ -60,18 +64,16 @@ CHECK_TIMEOUT = 600
 # ---- escaping ---------------------------------------------------------------
 
 def clean(value, limit=MAX_TEXT):
-    """One line of plain text: no control, bidi or zero-width characters, bounded length."""
+    """One line of plain text: redacted, no control, bidi or zero-width characters, bounded length.
+
+    Every string the summary writes passes through here, so this is where secrets and personal data go.
+    The invisible characters go first (ct_core.plain_text) and the line is joined, then it is redacted,
+    then shortened: a secret split by a zero-width character or a control character is one secret
+    when the patterns read it, and a shortened secret cannot slip past its pattern. The text is also
+    redacted once as it came, before the line is joined, so what redaction hides in the raw text (a
+    token after a BEL or a NUL, a header value running over U+2028) is hidden here too."""
     text = "" if value is None else value if isinstance(value, str) else str(value)
-    out = []
-    for ch in text:
-        cat = unicodedata.category(ch)
-        if cat in ("Cc", "Zl", "Zp") or (cat == "Zs"):
-            out.append(" ")
-        elif cat in ("Cf", "Cs", "Co", "Cn"):
-            continue
-        else:
-            out.append(ch)
-    text = " ".join("".join(out).split())
+    text = redact(" ".join(plain_text(redact(text, personal=True)).split()), personal=True)
     return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
 
 
@@ -345,7 +347,8 @@ def render_markdown(result):
         out.extend(bullets(result["problems"]))
         if result["exit_code"] is not None:
             out.append("- Checker exit status: %s" % md(result["exit_code"]))
-        for line in [x for x in result["stderr"].splitlines() if x.strip()][-5:]:
+        # Redacted whole first: a private key spread over lines is one match, not five innocent-looking ones.
+        for line in [x for x in redact(result["stderr"], personal=True).splitlines() if x.strip()][-5:]:
             out.append("- Checker said: " + md(line, 200))
         out.append("")
         out.append("Run the checker locally to see the cause: `python3 .clickthrough/bin/ct-check.py --require-ready`.")

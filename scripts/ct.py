@@ -52,7 +52,8 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
+                         document_unredacted, unredacted, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
@@ -379,6 +380,8 @@ def main():
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
+    export.add_argument('--keep-personal-data', action='store_true', help='leave email addresses and phone numbers '
+                        'as they are (by default they are masked like secrets)')
     for sub in subs.choices.values():
         # Accepted after the command too (before `--` for run); left unset there, the top-level value stands.
         sub.add_argument('--project', default=argparse.SUPPRESS, help='project root, as before the command')
@@ -473,14 +476,20 @@ def main():
         if source == destination or destination.exists():
             raise ValueError('export destination must be a new file')
         original = source.read_text(encoding='utf-8')
-        keys = tuple(k.lower() for k in args.redact_key)
-        if source.suffix == '.json':
-            output = json.dumps(redact(json.loads(original), keys, args.redact_pattern), indent=2)
-        elif source.suffix == '.jsonl':
-            output = '\n'.join(json.dumps(redact(json.loads(line), keys, args.redact_pattern)) for line in original.splitlines() if line.strip())
+        keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
+        suffix = source.suffix.lower()
+        if suffix == '.json':
+            data = redact_document(json.loads(original), keys, args.redact_pattern, personal)
+            output = json.dumps(data, indent=2)
+        elif suffix == '.jsonl':
+            data = redact_document([json.loads(line) for line in original.splitlines() if line.strip()],
+                                   keys, args.redact_pattern, personal)
+            output = '\n'.join(json.dumps(record) for record in data)
         else:
-            output = redact(original, keys, args.redact_pattern)
-        if SECRET_TEXT.search(output):
+            data, output = None, redact(original, keys, args.redact_pattern, personal)
+        # Searched again as written and, for JSON, with its strings read together (a key split across values,
+        # a token cut between records, a private key whose lines are dict keys).
+        if unredacted(output, personal) or (data is not None and document_unredacted(data, personal)):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:
@@ -893,7 +902,7 @@ def export_browser_run(root, args):
     if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
         raise ValueError('summary.json is not a quick-check summary (no flows list)')
     from ct_quick import describe_step
-    keys = tuple(k.lower() for k in args.redact_key)
+    keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
@@ -949,7 +958,7 @@ def export_browser_run(root, args):
             text = PATH_TAIL.sub('<local path>', text)
         for token, route in kept.items():
             text = text.replace(token, route)
-        return redact(text, keys, args.redact_pattern)
+        return redact(text, keys, args.redact_pattern, personal)
 
     def masked(step):
         """The step as configured, without the text that was typed into the page."""
@@ -1014,7 +1023,9 @@ def export_browser_run(root, args):
     lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
               'text typed into the page is shown as <entered text>.']
     output = '\n'.join(lines)
-    if SECRET_TEXT.search(output):
+    # Each line is checked alone: every value was cleaned onto one line, and read together a word ending one
+    # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token.
+    if any(unredacted(line, personal) for line in output.splitlines()):
         raise ValueError('secret signature remains after redaction')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:

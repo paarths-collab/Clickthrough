@@ -732,6 +732,60 @@ class AccessibilityTests(unittest.TestCase):
                     quick.run_axe(Page(answer), 'VENDORED-AXE-SOURCE', Path(tmp), 2, 'serious', [])
                 self.assertIn('not checked', str(caught.exception))
 
+    def test_a_value_env_secret_in_the_page_address_is_not_recorded(self):
+        # sweep N13 (value_env secret in the accessibility page_url and frame warning): a form sent with GET
+        # puts the typed value in the address, which went into step-N-axe.json, the summary and the warning.
+        class Page:
+            url = 'http://127.0.0.1:1/welcome?user=ann&pw=S3cr3tPw42&pwd=S3cr3t'
+
+            def evaluate(self, expression, arg=None):
+                return {'version': quick.AXE_VERSION, 'violations': [], 'incomplete': [], 'frames': 2}
+
+        secrets = {'CT_SHORT': 'S3cr3t', 'CT_TEST_PW': 'S3cr3tPw42'}
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            quick.run_axe(Page(), 'VENDORED-AXE-SOURCE', Path(tmp), 3, 'serious', results, secrets)
+            written = (Path(tmp) / 'step-3-axe.json').read_text() + json.dumps(results) + quick.frame_warning(results[0])
+            self.assertNotIn('S3cr3t', written)
+            self.assertIn('pw=<value of CT_TEST_PW>', written)
+            self.assertIn('pwd=<value of CT_SHORT>', written)
+
+    def test_a_url_encoded_value_env_secret_in_the_page_address_is_not_recorded(self):
+        # sweep N13, round 2: a form sent with GET percent-encodes the value, so a secret with a space or a
+        # symbol reached the address as 'Pa+ss%40w0rd%21' and the raw-value replacement missed it.
+        class Page:
+            url = 'http://127.0.0.1:1/welcome?pw=Pa+ss%40w0rd%21&alt=Pa%20ss%40w0rd%21'
+
+            def evaluate(self, expression, arg=None):
+                return {'version': quick.AXE_VERSION, 'violations': [], 'incomplete': [], 'frames': 2}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            quick.run_axe(Page(), 'VENDORED-AXE-SOURCE', Path(tmp), 3, 'serious', results, {'CT_PW': 'Pa ss@w0rd!'})
+            written = (Path(tmp) / 'step-3-axe.json').read_text() + json.dumps(results) + quick.frame_warning(results[0])
+            self.assertNotIn('w0rd', written)
+            self.assertIn('pw=<value of CT_PW>&alt=<value of CT_PW>', results[0]['page_url'])
+
+    def test_a_browser_form_encoded_value_env_secret_in_the_page_address_is_not_recorded(self):
+        # sweep N13, round 3: a browser's form encoding (WHATWG urlencoded) turns '~' into %7E and keeps
+        # '*' while a space becomes '+', so 'S3cr3t~Pw42' reached the address as S3cr3t%7EPw42 and
+        # 'Pa ss*w0rd42' as Pa+ss*w0rd42, neither of them a form Python's quote() makes. Hex may be lower case.
+        secrets = {'CT_PW': 'S3cr3t~Pw42', 'CT_PW2': 'Pa ss*w0rd42'}
+
+        class Page:
+            url = 'http://127.0.0.1:1/welcome?pw=S3cr3t%7EPw42&low=S3cr3t%7ePw42&pw2=Pa+ss*w0rd42'
+
+            def evaluate(self, expression, arg=None):
+                return {'version': quick.AXE_VERSION, 'violations': [], 'incomplete': [], 'frames': 2}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            quick.run_axe(Page(), 'VENDORED-AXE-SOURCE', Path(tmp), 3, 'serious', results, secrets)
+            written = (Path(tmp) / 'step-3-axe.json').read_text() + json.dumps(results) + quick.frame_warning(results[0])
+            for leak in ('S3cr3t', 'w0rd'):
+                self.assertNotIn(leak, written)
+            self.assertIn('pw=<value of CT_PW>&low=<value of CT_PW>&pw2=<value of CT_PW2>', results[0]['page_url'])
+
     @unittest.skipUnless(shutil.which('node'), 'node is not installed')
     def test_axe_script_runs_only_the_injected_copy(self):
         fake = ('!function i(window){var axe=axe||{};axe.version="%s";axe.run=async function(){'
