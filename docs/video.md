@@ -54,6 +54,13 @@ style had been removed, an element was not blurred, or a shadow root was
 found late), the journey gets a warning and its video is never put in a shared
 export. `blur.lapses` in the timeline counts the lapses the pages reported.
 
+The video goes on after the last step's check: its screenshot is taken, the
+trace is saved and the browser context closes. So every page is checked once
+more just before its context closes, and `blur.final_check` is `true` only
+when that check passed and no page reported a lapse after it (while the
+contexts closed, a lapse belongs to no step). When it is not `true`, the
+journey gets a warning and its video is never put in a shared export.
+
 The timeline and the video are listed with the other evidence in
 `summary.json` with their SHA-256, so `ct.py verify` reports an edited or
 missing one. Under `ct.py run` the receipt (`result.json`) hashes both like any
@@ -161,17 +168,28 @@ element the browser found:
   lapse: the page reports it to the runner, and the step is not confirmed.
 - Open shadow roots the page gets without calling `attachShadow` (a declarative
   `<template shadowrootmode="open">`, as Lit SSR and other server rendering
-  emit, put in by `setHTMLUnsafe` or `innerHTML`-like parsing, or parsed while
+  emit, put in by `setHTMLUnsafe` or `Document.parseHTMLUnsafe`, or parsed while
   the page is still streaming in) get the sheet before they are painted: a
   subtree the page inserts is searched in the microtask after the insertion,
   and the whole page, shadow roots included, is searched again before every
   frame. A shadow root that the check before or after a step finds and these
   searches did not is a lapse (`late`): it may have been shown unblurred.
+- A sensitive element with no box of its own (`display: contents`) cannot be
+  blurred by a filter on itself. The script marks it `data-ct-boxless`, which
+  blurs every element inside it, and when text sits right in it (or in
+  `display: contents` elements inside it), it marks the nearest element that
+  has a box and holds that text `data-ct-blur-host`, which blurs that whole
+  element, the text around the sensitive one too. This is done before every
+  frame and in the microtask after the page inserts elements or changes a
+  `class` or `style` attribute; a mark the check before or after a step makes
+  is a lapse (`late`).
 - A field that was a password field and stops being one (a show-password
   button sets `type="text"`) is marked `data-ct-was-password` and stays
   blurred and masked.
 - The script also looks at the sensitive elements about five times a second and
-  reports one it finds unblurred as a lapse.
+  reports one it finds unblurred as a lapse. An element counts as blurred only
+  with a blur of at least the blur style's radius (14px): a page rule of
+  `filter: blur(0px) !important` is unblurred.
 - Before and after each step the sheet is put back if it is missing, and every
   sensitive element, in the document and its shadow roots, is checked to be
   blurred.
@@ -186,7 +204,7 @@ Blurred by default:
 | `input[type="email" i]`, `[autocomplete~="email" i]` | email fields |
 | `[autocomplete*="cc-" i]` | card number, name, expiry and code fields (`cc-number`, `cc-csc`, ...) |
 | `[autocomplete~="one-time-code" i]` | one-time codes |
-| `[data-ct-sensitive]`, `[data-ct-sensitive] *` | anything your markup marks, with what is inside it (also when the marked element has no box of its own, `display: contents`) |
+| `[data-ct-sensitive]`, `[data-ct-sensitive] *` | anything your markup marks, with what is inside it (also when the marked element has no box of its own, `display: contents`: see above) |
 | `[data-ct-was-password]` | a field that was a password field (set by the blur script) |
 
 Add your own CSS selectors in `.clickthrough/config.yaml`:
@@ -222,6 +240,22 @@ What it cannot do:
 - The check before and after each step reads the top document; frames get the
   style sheet and the guard from the init script but are not checked, and the
   screenshot mask does not reach into frames.
+- The check about five times a second can miss an override shorter than the
+  time between two of its looks (about 200 ms): such frames can be sharp while
+  the step is recorded as blurred.
+- The check just before a context closes is the last one: an override in the
+  moment the context takes to close after it, which the page does not report
+  before the context is gone, is not seen. A Playwright test's context is
+  checked in the same way when it closes.
+- A page script that gives a sensitive element `display: contents` from its
+  own animation-frame callback, after the blur script's callback in that frame,
+  or through a style sheet rule changed without touching the DOM, can show its
+  text sharp for one frame before the next frame's search marks it.
+- A `data-ct-blur-host` element is blurred whole: the text around a boxless
+  sensitive element, in the same box, is blurred with it, and a filter makes
+  the element the containing block of absolutely positioned elements inside it,
+  which can move them in the video. A host whose blur the page's own CSS
+  overrides leaves the text sharp; the check finds it unblurred (a lapse).
 - A page whose own CSS wins over the blur sheet overrides the blur: an inline
   `filter` with `!important`, a `filter: ... !important` rule inside an
   `@layer` (layered important declarations beat the unlayered blur sheet), or
@@ -249,7 +283,9 @@ when all of these hold, otherwise the Markdown says why it was withheld:
 
 - its `timeline.json` is listed in `summary.json` and still matches its hash;
 - the timeline shows the default selectors blurred and `"blurred": true` for every
-  step that ran;
+  step that ran, `blur.lapses` is 0 and `blur.final_check` is `true` (the blur
+  was confirmed up to the end of the video; a timeline without it is not
+  shared);
 - the video is listed in `summary.json` and still matches its hash.
 
 So a run from before v2.1 or from before the defaults above, an edited video or

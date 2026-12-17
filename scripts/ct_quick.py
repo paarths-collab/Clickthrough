@@ -105,8 +105,9 @@ API_DENIAL_STATUSES = (401, 403, 404)
 # as it starts, so the recording is blurred while it is made, never afterwards. Screenshots mask the same elements.
 # A project adds CSS selectors under sensitive_selectors in .clickthrough/config.yaml.
 # [data-ct-was-password] is set by the blur script on a field that was a password field and is not any more (a
-# show-password button), so its text stays blurred. '[data-ct-sensitive] *' covers what is inside a marked element
-# that has no box of its own (display: contents), which a filter on the element itself would not reach.
+# show-password button), so its text stays blurred. '[data-ct-sensitive] *' covers what is inside a marked element;
+# for one that has no box of its own (display: contents), which a filter on the element itself would not reach, the
+# blur script also marks it and the element that holds its text (data-ct-boxless, data-ct-blur-host).
 SENSITIVE_DEFAULTS = ('input[type="password" i]', 'input[type="email" i]', '[autocomplete*="cc-" i]',
                       '[autocomplete~="email" i]', '[autocomplete~="one-time-code" i]', '[data-ct-sensitive]',
                       '[data-ct-sensitive] *', '[data-ct-was-password]')
@@ -124,14 +125,17 @@ TIMELINE_NOTE = ('Offsets are milliseconds from the moment the actor\'s page was
                  'runs from just before it starts to just after it ends, before its screenshot. "blurred" is true when '
                  'the blur style was in the page and its shadow roots, every sensitive element found there was blurred '
                  'before and after the step, and the page reported no lapse (the style removed and put back, an '
-                 'element seen unblurred, or a shadow root found late) since the check before. The result of each step comes from the step log; '
+                 'element seen unblurred, or a shadow root found late) since the check before. blur.final_check is '
+                 'true when the check of every page just before its context closed (the end of its video) passed and no '
+                 'lapse was reported after it. The result of each step comes from the step log; '
                  'the video and this file are evidence of what the browser showed, never a result of their own.')
 # One function for both uses: the context's init script (every new document), and the call before and after each
 # step, which also reports selectors the browser cannot read and sensitive elements that are not blurred.
 # Run as the init script it keeps the style in place for the life of the document: a page that replaces its own
 # style sheets (document.adoptedStyleSheets = [...], as Lit and theme code do) keeps the blur sheet, every shadow
 # root the page attaches gets it too, a field that stops being a password field is marked, a subtree the page inserts
-# and the whole page before each frame are searched for open shadow roots (declarative ones, setHTMLUnsafe), and before
+# and the whole page before each frame are searched for open shadow roots (declarative ones, setHTMLUnsafe), a
+# sensitive element with no box (display: contents) has its text blurred through the element that holds it, and before
 # each frame the sheet is put back if it was removed some other way; that is reported as a lapse, never hidden, and
 # so is a shadow root that only the check before or after a step finds.
 BLUR_SCRIPT = r'''(args) => {
@@ -151,8 +155,13 @@ BLUR_SCRIPT = r'''(args) => {
     }
     const valid = args.selectors.filter(s => !invalid.includes(s));
     const sheet = new CSSStyleSheet();
-    sheet.replaceSync(valid.map(s => s + ' { ' + args.style + ' }').join('\n'));
-    state = {sheet, invalid, valid, roots: [], known: new WeakSet(), restored: 0, unblurred: 0, last: 0, ready: false};
+    // [data-ct-boxless] * and [data-ct-blur-host]: what a sensitive element with no box of its own (display:
+    // contents) shows, which a filter on the element itself never reaches (see boxless below).
+    sheet.replaceSync([...valid, '[data-ct-boxless] *', '[data-ct-blur-host]']
+      .map(s => s + ' { ' + args.style + ' }').join('\n'));
+    const radius = /blur\(\s*([\d.]+)px/.exec(args.style);
+    state = {sheet, invalid, valid, roots: [], known: new WeakSet(), restored: 0, unblurred: 0, last: 0, ready: false,
+             radius: radius ? Number(radius[1]) : 1, hosts: new Set()};
     Object.defineProperty(document, key, {value: state});
   }
   const holder = (root) => (root.nodeType === 9 ? root : root.ownerDocument);
@@ -161,15 +170,22 @@ BLUR_SCRIPT = r'''(args) => {
     // subtree the page inserts is searched for shadow roots it already holds (setHTMLUnsafe, a parsed declarative
     // shadow root), in the microtask after the insertion, so before the next frame is painted.
     new MutationObserver((records) => {
+      let changed = false;
       for (const record of records) {
         if (record.type === 'childList') {
           for (const node of record.addedNodes) reach(node);
+          changed = true;
+        } else if (record.attributeName !== 'type') {
+          changed = true;
         } else if (String(record.oldValue).toLowerCase() === 'password' && record.target.setAttribute) {
           record.target.setAttribute('data-ct-was-password', '');
         }
       }
-    }).observe(root, {attributes: true, attributeFilter: ['type'], attributeOldValue: true, childList: true,
-                      subtree: true});
+      // An element inserted, or a class or style changed, can leave a sensitive element without a box: its text
+      // gets a blurred box before the next frame is painted.
+      if (changed) boxless();
+    }).observe(root, {attributes: true, attributeFilter: ['type', 'class', 'style'], attributeOldValue: true,
+                      childList: true, subtree: true});
   };
   const adopt = (root) => {
     if (!state.known.has(root)) {
@@ -207,14 +223,85 @@ BLUR_SCRIPT = r'''(args) => {
     for (let i = 0; i < state.roots.length; i += 1) added += reach(state.roots[i]);
     return added;
   };
+  const live = (root) => root.nodeType === 9 || !!(root.host && root.host.isConnected);
+  // Blurred at least as much as the blur style asks (a page rule of blur(0px) does not count).
+  const strong = (filter) => {
+    let most = -1;
+    for (const match of String(filter).matchAll(/blur\(\s*([\d.]+)px/g)) most = Math.max(most, Number(match[1]));
+    return most >= state.radius;
+  };
+  const contents = (element) => getComputedStyle(element).display === 'contents';
+  // The nearest element that has a box and holds element's text (across a shadow root to its host), or null.
+  const boxOf = (element) => {
+    let node = element;
+    for (;;) {
+      node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+      if (!node || !contents(node)) return node;
+    }
+  };
+  // Whether text sits in element itself or in a display: contents element inside it (no box between it and element).
+  const loose = (element) => {
+    for (const node of element.childNodes) {
+      if (node.nodeType === 3 && node.data.trim()) return true;
+      if (node.nodeType === 1 && contents(node) && loose(node)) return true;
+    }
+    return false;
+  };
+  // A sensitive element with display: contents has no box, so a filter on it has no effect. What is inside it is
+  // blurred all the same: its child elements by [data-ct-boxless] *, its text through the nearest element that has
+  // a box ([data-ct-blur-host], which blurs that whole element). Returns how many marks are new.
+  const boxless = () => {
+    let added = 0;
+    const hosts = new Set();
+    const selector = state.valid.join(', ');
+    if (!selector) return added;
+    try {
+      for (const root of state.roots) {
+        if (!live(root)) continue;
+        for (const element of root.querySelectorAll(selector)) {
+          if (!contents(element)) continue;
+          if (!element.hasAttribute('data-ct-boxless')) {
+            element.setAttribute('data-ct-boxless', '');
+            added += 1;
+          }
+          const host = loose(element) && boxOf(element);
+          if (host) hosts.add(host);
+        }
+      }
+    } catch (error) {
+      return added;
+    }
+    for (const host of hosts) {
+      if (!host.hasAttribute('data-ct-blur-host')) {
+        host.setAttribute('data-ct-blur-host', '');
+        added += 1;
+      }
+    }
+    for (const host of state.hosts) {
+      if (!hosts.has(host)) host.removeAttribute('data-ct-blur-host');
+    }
+    state.hosts = hosts;
+    return added;
+  };
+  // Whether what element shows is blurred: its own filter, or for an element with no box, that of each element
+  // inside it and of the box that holds its text.
+  const covered = (element) => {
+    if (!contents(element)) return strong(getComputedStyle(element).filter);
+    for (const node of element.childNodes) {
+      if (node.nodeType === 1 && !covered(node)) return false;
+    }
+    if (!loose(element)) return true;
+    const host = boxOf(element);
+    return !!host && strong(getComputedStyle(host).filter);
+  };
   const count = () => {
     let found = 0, unblurred = 0;
     for (const root of state.roots) {
-      if (root.nodeType !== 9 && !(root.host && root.host.isConnected)) continue;
+      if (!live(root)) continue;
       for (const selector of state.valid) {
         for (const element of root.querySelectorAll(selector)) {
           found += 1;
-          if (!/blur\(/.test(getComputedStyle(element).filter)) unblurred += 1;
+          if (!covered(element)) unblurred += 1;
         }
       }
     }
@@ -257,6 +344,7 @@ BLUR_SCRIPT = r'''(args) => {
     const tick = (now) => {
       try {
         discover();
+        boxless();
         const missing = ensure();
         if (missing) {
           state.restored += missing;
@@ -288,7 +376,7 @@ BLUR_SCRIPT = r'''(args) => {
     }
     // A shadow root found only now was missed by the check in each frame, so it may have been painted unblurred:
     // a lapse, reported and never hidden.
-    const late = discover();
+    const late = discover() + boxless();
     if (late && !fresh) {
       state.restored += late;
       restored = state.restored;
@@ -426,6 +514,7 @@ class VideoTimeline:
     def __init__(self, selectors):
         self.selectors, self.opened, self.windows = list(selectors), {}, {}
         self.lapses, self.counted = [], 0
+        self.final = None
 
     def video_started(self, actor):
         self.opened[actor] = time.monotonic()
@@ -448,6 +537,16 @@ class VideoTimeline:
         if window is not None and 'end' not in window:
             window.update(end=time.monotonic(), blurred=window['blurred'] and blurred and not self.lapsed(), found=found)
 
+    def close(self, blurred):
+        """The check of every page just before the videos end (after the last screenshot and the trace, before the
+        contexts close): it covers what was recorded after the last step's check."""
+        self.final = blurred and not self.lapsed()
+
+    def confirmed_to_end(self):
+        """Whether the blur is confirmed up to the end of the videos: the check at the end passed and no page
+        reported a lapse after it (a lapse while the contexts closed belongs to no step)."""
+        return self.final is True and len(self.lapses) == self.counted
+
     def document(self, flow_id, videos, log):
         """videos: {actor: file name in the journey folder}. log: the journey's step log, whose status is the result."""
         steps = []
@@ -463,7 +562,7 @@ class VideoTimeline:
             steps.append(item)
         return {'version': 1, 'flow': flow_id, 'videos': videos, 'note': TIMELINE_NOTE,
                 'blur': {'selectors': self.selectors, 'style': BLUR_STYLE, 'screenshot_mask': True,
-                         'lapses': len(self.lapses)}, 'steps': steps}
+                         'lapses': len(self.lapses), 'final_check': self.confirmed_to_end()}, 'steps': steps}
 
 
 # Playwright Test runs that ct.py run starts (docs/video.md): ct.py run writes this script next to the attempt's
@@ -2106,12 +2205,19 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                 context.tracing.stop()      # the part before the secret was saved when the trace was cut
             else:
                 context.tracing.stop(path=str(trace_path(name)))
+        # Each video goes on until its context closes: one more check of each page, just before its context closes,
+        # covers what the videos recorded after the last step's check (its screenshot, a failure screenshot, the
+        # trace being saved, another actor's context closing). A lapse reported while closing counts too.
+        final = True
+        for name, (context, page) in actors.items():
+            final = apply_blur(page, selectors)[0] and final
             video = page.video
             context.close()
             if multi and video:
                 Path(video.path()).rename(folder / f'video-{name}.webm')
             if video:
                 videos[name] = f'video-{name}.webm' if multi else Path(video.path()).name
+        timeline.close(final)
         faults.resolve()
         result['faults'] = faults.summary()
         unchecked = write_denial_warnings(flow)
@@ -2137,6 +2243,10 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                 result.setdefault('warnings', []).append(
                     f'Video: the blur of sensitive elements could not be confirmed at step {unblurred[0]}, so this '
                     'journey\'s video is never included in a shared export (docs/video.md)')
+            elif not timeline.confirmed_to_end():
+                result.setdefault('warnings', []).append(
+                    'Video: the blur of sensitive elements could not be confirmed after the last step, up to the end '
+                    'of the video, so this journey\'s video is never included in a shared export (docs/video.md)')
             (folder / TIMELINE).write_text(json.dumps(timeline.document(flow['id'], videos, result['step_log']), indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
         save_report(out, report)

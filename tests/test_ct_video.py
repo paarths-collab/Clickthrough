@@ -57,8 +57,9 @@ class BlurWhileRecordingTests(unittest.TestCase):
         for selector in ('input[type="password" i]', '[autocomplete*="cc-" i]', '[autocomplete~="email" i]',
                          '[autocomplete~="one-time-code" i]', '[data-ct-sensitive]'):
             self.assertIn(selector, quick.SENSITIVE_DEFAULTS)
-        # Once at setup (selectors the browser cannot read), then before and after each of the three steps.
-        self.assertEqual(len(context.blur_checks), 1 + 2 * len(STEPS))
+        # Once at setup (selectors the browser cannot read), then before and after each of the three steps, then
+        # once more just before the context closes (the end of the video).
+        self.assertEqual(len(context.blur_checks), 1 + 2 * len(STEPS) + 1)
         self.assertTrue(all(c['check'] and c['style'] == quick.BLUR_STYLE for c in context.blur_checks))
         # Every screenshot masks the same elements.
         self.assertEqual(context.masks, [(f'step-{n}.png', list(quick.SENSITIVE_DEFAULTS)) for n in (1, 2, 3)])
@@ -189,6 +190,81 @@ class SensitiveConfigTests(unittest.TestCase):
         self.assertEqual(report['blur']['selectors'], [*quick.SENSITIVE_DEFAULTS, '#account'])
         self.assertEqual(report['source_files']['.clickthrough/config.yaml'],
                          hashlib.sha256((root / quick.SENSITIVE_CONFIG).read_bytes()).hexdigest())
+
+
+class EndOfVideoTests(unittest.TestCase):
+    # Repair round 3: the video goes on after the last step's check (its screenshot, the trace being saved, the
+    # context closing). A blur that lapsed there was charged to no step, so the timeline said blurred: true at every
+    # step and the export copied the video.
+    def test_a_lapse_after_the_last_step_check_keeps_the_video_out_of_the_export(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / 'run').mkdir()
+        original = quick.VideoTimeline.end
+
+        def end(timeline, step, *rest):
+            original(timeline, step, *rest)
+            if step == len(STEPS):      # a lapse the page reports while the last screenshot is taken
+                timeline.report('user', {'kind': 'unblurred', 'count': 1})
+        quick.VideoTimeline.end = end
+        self.addCleanup(setattr, quick.VideoTimeline, 'end', original)
+        result, out, _ = run_journey(self, {'id': 'F001', 'title': 't', 'steps': STEPS}, out=root / 'run')
+        self.assertEqual(result['status'], 'pass')
+        timeline = timeline_of(out)
+        self.assertEqual([s['blurred'] for s in timeline['steps']], [True, True, True])
+        self.assertEqual(timeline['blur']['lapses'], 1)
+        self.assertIs(timeline['blur']['final_check'], False)
+        self.assertIn('could not be confirmed after the last step', ' '.join(result['warnings']))
+        shared = export(root, '--from-browser-run', 'run', '--out', 'shared.md', '--include-blurred-video')
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertEqual(json.loads(shared.stdout)['blurred_videos'], [])
+        self.assertFalse((root / 'shared-videos').exists())
+        self.assertIn('not confirmed up to the end of the video', (root / 'shared.md').read_text())
+
+    def test_the_check_at_the_end_and_a_lapse_while_closing_are_part_of_the_timeline(self):
+        def document(timeline):
+            timeline.video_started('user')
+            return timeline.document('F001', {'user': 'video.webm'},
+                                     [{'step': 1, 'action': 'goto', 'actor': 'user', 'status': 'pass'}])
+        for case in ('passes', 'fails', 'lapse while closing', 'never ran'):
+            with self.subTest(case=case):
+                timeline = quick.VideoTimeline(quick.sensitive_selectors())
+                timeline.begin(1, True)
+                timeline.end(1, True, 1)
+                if case != 'never ran':
+                    timeline.close(case != 'fails')
+                if case == 'lapse while closing':
+                    timeline.report('user', {'kind': 'restored', 'count': 1})
+                doc = document(timeline)
+                self.assertTrue(doc['steps'][0]['blurred'])
+                self.assertIs(doc['blur']['final_check'], case == 'passes')
+
+    def test_the_export_refuses_any_lapse_and_a_timeline_without_the_end_check(self):
+        for edit in ('lapses', 'no final check', 'final check false'):
+            with self.subTest(edit=edit):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                root = Path(tmp.name).resolve()
+                (root / 'run').mkdir()
+                run_journey(self, {'id': 'F001', 'title': 't', 'steps': STEPS}, out=root / 'run')
+                summary = json.loads((root / 'run/summary.json').read_text())
+                timeline = timeline_of(root / 'run')
+                self.assertIs(timeline['blur']['final_check'], True)
+                if edit == 'lapses':
+                    timeline['blur']['lapses'] = 2
+                elif edit == 'no final check':
+                    del timeline['blur']['final_check']
+                else:
+                    timeline['blur']['final_check'] = False
+                (root / 'run/F001/timeline.json').write_text(json.dumps(timeline))
+                summary['flows'][0]['artifacts']['F001/timeline.json'] = hashlib.sha256(
+                    (root / 'run/F001/timeline.json').read_bytes()).hexdigest()
+                (root / 'run/summary.json').write_text(json.dumps(summary))
+                shared = export(root, '--from-browser-run', 'run', '--out', 'shared.md', '--include-blurred-video')
+                self.assertEqual(shared.returncode, 0, shared.stderr)
+                self.assertFalse((root / 'shared-videos').exists())
+                self.assertIn('not confirmed up to the end of the video', (root / 'shared.md').read_text())
 
 
 class TimelineTests(unittest.TestCase):
@@ -611,6 +687,49 @@ http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_
 """ % (LATE_HEAD, LATE_SHADOW)
 
 
+# Repair round 3 of v21/x-video. Text directly inside a sensitive element that has no box (display: contents) is
+# painted in its parent's box, which no filter on the element reaches: it was sharp in the video while the timeline
+# said blurred: true. Rows sit at 60 + 80 n; the plain field is the sharp control. Row 140: text right in a marked
+# span; 220: text two display: contents elements down; 300: an element in a project selector's display: contents
+# element; 380: a marked element the page gives display: contents 0.3 s after the click (a class change).
+BOXLESS = {'plain': 60, 'text': 140, 'nested': 220, 'project': 300, 'later': 380}
+BOXLESS_PAGE = f"""<!doctype html><html><head><style>.row{{position:absolute;left:40px;{ROW}}}
+.gone{{display:contents}}</style></head><body style="margin:0;background:#fff">
+<h1 style="position:absolute;left:40px;top:0;margin:0;font:24px sans-serif">Boxless</h1>
+<input id="plain" class="row" style="top:60px" value="PLAIN 4111 1111 1111">
+<div class="row" style="top:140px"><span data-ct-sensitive style="display:contents">SSN 123-45-6789</span></div>
+<div class="row" style="top:220px"><span data-ct-sensitive style="display:contents"><span style="display:contents">TAX 98-7654321</span></span></div>
+<div class="row" style="top:300px"><span class="acct" style="display:contents"><b>ACCT 5550 1234</b></span></div>
+<div class="row" style="top:380px"><span id="later" data-ct-sensitive style="display:inline-block">PIN 4242 4242</span></div>
+<button id="go" style="position:absolute;left:700px;top:60px">go</button>
+<script>
+document.getElementById('go').onclick = () => {{
+  setTimeout(() => document.getElementById('later').className = 'gone', 300);
+  setTimeout(() => document.getElementById('later').style.removeProperty('display'), 350);
+  setTimeout(() => {{
+    const element = document.createElement('p');
+    element.id = 'done';
+    element.textContent = 'Done';
+    element.style = 'position:absolute;left:700px;top:140px';
+    document.body.appendChild(element);
+  }}, 1500);
+}};
+</script></body></html>"""
+# A page that turns the blur of its email field off with an inline !important filter after the last step's check:
+# when the screenshot of the last step is taken. Playwright paints the screenshot mask with an element it adds to
+# <html>; the page counts those and acts at the second (step 1's screenshot, then step 2's), so the timing does not
+# depend on the machine's speed. The video goes on while the trace is saved and the context closes. Before this
+# repair no check looked at that part of the video, so the export copied it.
+END_PAGE = (LATE_HEAD + f"""<input id="email" type="email" style="position:absolute;left:40px;top:140px;{ROW}" value="ada@example.test">
+<p id="x" style="position:absolute;left:700px;top:60px">x</p>
+<script>
+let added = 0;
+new MutationObserver((records) => {{
+  for (const record of records) added += record.addedNodes.length;
+  if (added >= 2) document.getElementById('email').style.setProperty('filter', 'none', 'important');
+}}).observe(document.documentElement, {{childList: true}});
+</script></body></html>""")
+
 REAL_BROWSER_MISSING = missing_for_real_browser()
 
 
@@ -822,6 +941,77 @@ class RealBrowserTests(unittest.TestCase):
             self.assertGreater(first['end_ms'] - first['start_ms'], 2000)
             return first['start_ms'] / 1000, first['end_ms'] / 1000
         self.assert_late_shadow_root_blurred(root, window)
+
+    def test_text_in_a_sensitive_element_without_a_box_is_blurred_in_every_frame(self):
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'click', 'selector': '#go'},
+                 {'action': 'text', 'selector': '#done', 'value': 'Done'}]
+        root = self.page_project(BOXLESS_PAGE, steps)
+        (root / '.clickthrough').mkdir()
+        (root / '.clickthrough/config.yaml').write_text('sensitive_selectors: [".acct"]\n')
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        folder = root / 'out/F001'
+        timeline = json.loads((folder / 'timeline.json').read_text())
+        self.assertEqual([s['blurred'] for s in timeline['steps']], [True, True, True], timeline)
+        self.assertEqual(timeline['blur']['lapses'], 0)
+        video = folder / timeline['videos']['user']
+        # From the start of the click to the end of the video: the class change, and after it.
+        start = timeline['steps'][1]['video']['user']['start_ms'] / 1000
+        end = timeline['steps'][-1]['video']['user']['end_ms'] / 1000 + 0.2
+        frames = self.frames_between(video, start, end)
+        self.assertGreater(len(frames), 20)
+        for number, raw in enumerate(frames):
+            sharp = self.detail(raw, BOXLESS['plain'])
+            self.assertGreater(sharp, 5, f'the plain field should be readable in frame {number}')
+            for name, top in BOXLESS.items():
+                if name != 'plain':
+                    with self.subTest(field=name, frame=number):
+                        self.assertLess(self.ink(raw, top), 254, f'{name} should be on screen')
+                        self.assertLess(self.detail(raw, top), sharp / 4)
+        self.assertIs(timeline['blur']['final_check'], True)
+        shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out', 'shared.md',
+                                 '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertTrue((root / 'shared-videos/F001/video.webm').is_file())
+
+    def test_a_blur_that_lapses_after_the_last_step_check_keeps_the_video_out_of_the_export(self):
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': '#x', 'value': 'x'}]
+        root = self.page_project(END_PAGE, steps)
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)      # the video never changes a result
+        folder = root / 'out/F001'
+        timeline = json.loads((folder / 'timeline.json').read_text())
+        # The setup: the filter goes after the last step's check, so every step is confirmed blurred ...
+        self.assertEqual([s['blurred'] for s in timeline['steps']], [True, True], timeline)
+        # ... and the video shows the email field sharp after that.
+        video = folder / timeline['videos']['user']
+        last = timeline['steps'][-1]['video']['user']
+        frames = self.frames_between(video, last['end_ms'] / 1000, last['end_ms'] / 1000 + 3)
+        self.assertTrue(any(self.detail(raw, 140) > self.detail(raw, 60) / 2 for raw in frames),
+                        'the email field should be sharp in a frame after the last step')
+        # The check just before the context closed found it: not confirmed to the end, never exported.
+        self.assertIs(timeline['blur']['final_check'], False)
+        summary = json.loads((root / 'out/summary.json').read_text())
+        self.assertIn('after the last step', ' '.join(summary['flows'][0].get('warnings', [])))
+        shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out', 'shared.md',
+                                 '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertFalse((root / 'shared-videos').exists())
+        self.assertIn('Video withheld', (root / 'shared.md').read_text())
+
+    def test_a_page_rule_of_blur_0px_is_not_a_blur(self):
+        page = LATE_HEAD + f"""<style>#email#email {{ filter: blur(0px) !important }}</style>
+<input id="email" type="email" style="position:absolute;left:40px;top:140px;{ROW}" value="ada@example.test">
+<p id="x" style="position:absolute;left:700px;top:60px">x</p></body></html>"""
+        root = self.page_project(page, [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': '#x', 'value': 'x'}])
+        out = self.check(root, '--output', 'out')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        timeline = json.loads((root / 'out/F001/timeline.json').read_text())
+        self.assertEqual([s['blurred'] for s in timeline['steps']], [False, False])
+        shared = subprocess.run([sys.executable, CT, 'export', '--from-browser-run', 'out', '--out', 'shared.md',
+                                 '--include-blurred-video'], cwd=root, text=True, capture_output=True, timeout=60)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertFalse((root / 'shared-videos').exists())
 
     def test_a_run_on_sample_app_under_ct_py_run_has_a_video_and_a_timeline_in_step_order(self):
         tmp = tempfile.TemporaryDirectory()

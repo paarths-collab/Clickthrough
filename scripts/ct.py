@@ -936,7 +936,8 @@ def playwright_video_hook(root, command, test_file):
 def blurred_videos(folder, flow):
     """(videos, reason): the journey's videos that may be shared, as [(actor, artifact name)], with the timeline's
     artifact name, or ([], why not). A video is shareable only when its timeline is hashed in the summary, still
-    matches, blurred the default sensitive elements and confirms the blur before and after every step that ran."""
+    matches, blurred the default sensitive elements, confirms the blur before and after every step that ran and up to
+    the end of the videos, and counts no lapse at all (one that no step was charged with included)."""
     from ct_quick import SENSITIVE_DEFAULTS, TIMELINE
     artifacts = flow.get('artifacts') or {}
     fid = str(flow.get('id', ''))
@@ -953,13 +954,17 @@ def blurred_videos(folder, flow):
     try:
         timeline = json.loads((folder / timeline_name).read_text(encoding='utf-8'))
         selectors, steps, videos = timeline['blur']['selectors'], timeline['steps'], timeline['videos']
-    except (OSError, ValueError, KeyError, TypeError):
+        lapses, to_end = timeline['blur'].get('lapses'), timeline['blur'].get('final_check')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return [], None, 'its timeline.json cannot be read'
     if not isinstance(selectors, list) or not set(SENSITIVE_DEFAULTS) <= set(selectors):
         return [], None, 'its timeline does not show the default sensitive elements blurred'
     ran = [s for s in steps if isinstance(s, dict) and 'video' in s] if isinstance(steps, list) else []
     if not ran or any(s.get('blurred') is not True for s in ran):
         return [], None, 'the blur of sensitive elements was not confirmed at every step'
+    if lapses != 0 or isinstance(lapses, bool) or to_end is not True:
+        return [], None, ('the blur of sensitive elements was not confirmed up to the end of the video (a lapse after '
+                          'the last step, or a timeline from before this check)')
     chosen = []
     for actor, name in sorted(videos.items()) if isinstance(videos, dict) else []:
         relative = f'{fid}/{name}'
