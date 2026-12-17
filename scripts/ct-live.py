@@ -17,14 +17,15 @@ A check loads the given pages of that origin in Chromium and reports page loads,
 failed requests, basic accessibility (axe-core) and broken links (same origin only, HEAD then GET). It
 respects robots.txt, spaces its own requests at least --interval seconds apart, and is read-only in the
 browser: every request that is not GET or HEAD, every form submission, every navigation the page starts on
-its own, every WebSocket and every SharedWorker is blocked, and each blocked attempt is recorded. Results
-are labelled "live check" and are never journey evidence: they cannot make READY.
+its own, every WebSocket (from the page, a frame or a worker), every SharedWorker and every fetchLater() is
+blocked, and each blocked attempt is recorded. A page counts as checked only when it ends on the origin.
+Results are labelled "live check" and are never journey evidence: they cannot make READY.
 
 Exit codes (check):
     0  no problems found on the pages and links checked
-    1  problems found (a page or link failed, console or page errors, failed requests, accessibility), or
-       nothing was checked: robots.txt could not be read (no answer or a 5xx: the site may be down), or no page
-       was loaded
+    1  problems found (a page or link failed, console or page errors, failed requests, accessibility, a page
+       that ended away from the origin), or nothing was checked: robots.txt could not be read (no answer, 429 or
+       a 5xx: the site may be down), or no page was loaded
     2  refused (no valid consent for this origin), invalid input, or the browser could not start
 Other commands exit 0 on success and 2 on a refusal or invalid input.
 
@@ -46,7 +47,7 @@ import time
 import urllib.error
 import urllib.request
 import urllib.robotparser
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -65,6 +66,7 @@ ROBOTS_AGENT = 'ClickthroughLiveCheck'
 USER_AGENT_TAG = ROBOTS_AGENT + '/1.0 (read-only; consent recorded)'
 READ_METHODS = ('GET', 'HEAD')
 MIN_INTERVAL = 0.25
+MAX_REDIRECTS = 5
 NOT_EVIDENCE = ('A live check is not journey evidence: it never counts toward READY, and its files are refused '
                 'as receipts, artifacts and captures (docs/live-checks.md).')
 # The same default selectors as the browser run's blur rules; a project adds its own under
@@ -90,17 +92,35 @@ FORM_GUARD = r'''(() => {
   Object.defineProperty(proto, 'submit', {configurable: false, writable: false,
     value: function () { report(describe(this, 'form.submit()')); }});
   // Chromium does not pass a SharedWorker's requests through request routing, so it could send writes past it.
-  // The browser is started with SharedWorker turned off (SHARED_WORKER_OFF); this records the attempt.
+  // The browser is started with SharedWorker turned off (BLINK_OFF); this records the attempt.
   const blockedWorker = function SharedWorker(url) {
     report({kind: 'shared worker', via: 'new SharedWorker()', method: 'GET',
             url: String(new URL(String(url), location.href))});
     throw new DOMException('SharedWorker is blocked by the read-only live check', 'SecurityError');
   };
   Object.defineProperty(window, 'SharedWorker', {configurable: false, writable: false, value: blockedWorker});
+  // fetchLater() sends its request later, from the browser, past request routing: turned off (BLINK_OFF), recorded.
+  const blockedLater = function fetchLater(input, init) {
+    const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    report({kind: 'deferred request', via: 'fetchLater()', method: method,
+            url: String(new URL(String((input && input.url) || input), location.href))});
+    throw new DOMException('fetchLater is blocked by the read-only live check', 'SecurityError');
+  };
+  Object.defineProperty(window, 'fetchLater', {configurable: false, writable: false, value: blockedLater});
 })();'''
-# Chromium does not route a SharedWorker's requests through Playwright's request routing; with the feature off the
-# constructor does not exist in any frame, including about:blank frames the init script may not reach in time.
-SHARED_WORKER_OFF = '--disable-blink-features=SharedWorker'
+# Chromium does not pass the requests of a SharedWorker, or the deferred requests of fetchLater(), through
+# Playwright's request routing; with these features off neither exists in any frame, including about:blank frames
+# the init script may not reach in time.
+BLINK_OFF = '--disable-blink-features=SharedWorker,FetchLaterAPI'
+# Chromium passes neither a dedicated worker's WebSocket through Playwright's WebSocket routing nor init scripts into
+# workers. Every document and script the browser receives gets this policy added (Browser.with_policy): connections
+# may use http and https only, so no WebSocket (or WebTransport) can open from a page, a frame or a worker of any
+# depth (blob: and data: workers and frames inherit their creator's policy, a worker loaded from a URL gets it with
+# its script). The browser reports each refused connection to CSP_REPORT_URL, which the routing answers itself:
+# the .invalid name cannot reach any site.
+CSP_REPORT_URL = 'http://clickthrough-live-check.invalid/csp-report'
+CONNECT_POLICY = f'connect-src http: https: blob: data:; report-uri {CSP_REPORT_URL}'
+POLICY_TYPES = ('document', 'script')
 
 
 class Refused(Exception):
@@ -287,6 +307,7 @@ class RateLimit:
         self.interval, self.clock, self.sleep = interval, clock, sleep
         self.last = None
         self.count = 0
+        self.smallest_gap = None     # the shortest time between two requests let through, as this limiter saw it
 
     def wait(self):
         if self.last is not None:
@@ -294,7 +315,11 @@ class RateLimit:
             while left > 0:
                 self.sleep(left)
                 left = self.interval - (self.clock() - self.last)
-        self.last = self.clock()
+        moment = self.clock()
+        if self.last is not None:
+            gap = moment - self.last
+            self.smallest_gap = gap if self.smallest_gap is None else min(self.smallest_gap, gap)
+        self.last = moment
         self.count += 1
 
 
@@ -319,9 +344,9 @@ def http_request(url, method, limiter, timeout=15):
 
 
 class Robots:
-    """robots.txt of the origin, based on RFC 9309 and stricter in some cases: 4xx allows everything, except 401
-    and 403, which, like a redirect, a 5xx or an unreachable file, disallow everything (the RFC allows everything
-    on any 4xx and follows redirects). At most 64 KiB is read (the RFC asks for at least 500 KiB)."""
+    """robots.txt of the origin, based on RFC 9309 and stricter in some cases: 4xx allows everything, except 401,
+    403 and 429 (too many requests), which, like a redirect, a 5xx or an unreachable file, disallow everything (the
+    RFC allows everything on any 4xx and follows redirects). At most 64 KiB is read (the RFC asks for at least 500 KiB)."""
 
     def __init__(self, origin, limiter):
         self.url = origin + '/robots.txt'
@@ -334,7 +359,7 @@ class Robots:
         elif status is not None and 300 <= status < 400:
             self.rule = 'disallow all (robots.txt redirects; redirects are not followed)'
             self.parser.disallow_all = True
-        elif status in (401, 403):
+        elif status in (401, 403, 429):
             self.rule = f'disallow all (robots.txt answered {status})'
             self.parser.disallow_all = True
         elif status is not None and 400 <= status < 500:
@@ -350,8 +375,8 @@ class Robots:
         return self.parser.can_fetch(ROBOTS_AGENT, url)
 
     def unreadable(self):
-        """Why robots.txt could not be read (the site may be down), or None: no answer or a server error."""
-        if self.status is None or self.status >= 500:
+        """Why robots.txt could not be read (the site may be down), or None: no answer, 429 or a server error."""
+        if self.status is None or self.status == 429 or self.status >= 500:
             return self.rule
         return None
 
@@ -445,12 +470,13 @@ class Browser:
 
     def __init__(self, playwright, origin, limiter, max_requests, blocked, events):
         self.origin, self.limiter, self.max_requests = origin, limiter, max_requests
+        self.redirected_to = None
         self.blocked, self.events = blocked, events
         self.requests = 0
         self.over_cap = 0
         self.allow_navigation = False
         self.current = None
-        self.browser = playwright.chromium.launch(args=[SHARED_WORKER_OFF])
+        self.browser = playwright.chromium.launch(args=[BLINK_OFF])
         probe = self.browser.new_page()
         agent = probe.evaluate('navigator.userAgent')
         probe.close()
@@ -473,7 +499,7 @@ class Browser:
     def console(self, message):
         # The browser logs each request this check blocked as a console error: that is the block, already
         # recorded in `blocked`, not an error of the site.
-        if message.type == 'error' and 'ERR_BLOCKED_BY_CLIENT' not in message.text:
+        if message.type == 'error' and 'ERR_BLOCKED_BY_CLIENT' not in message.text and CSP_REPORT_URL not in message.text:
             self.event('console', message.text)
 
     def event(self, kind, message, **extra):
@@ -490,6 +516,10 @@ class Browser:
     def route(self, route):
         request = route.request
         method = request.method.upper()
+        if request.url.split('?')[0] == CSP_REPORT_URL:
+            # The browser's report of a connection refused by CONNECT_POLICY: recorded, answered here.
+            self.policy_report(request)
+            return route.fulfill(status=204)
         if method not in READ_METHODS:
             self.blocked_requests.add(id(request))
             self.block('write request', method, request.url, resource_type=request.resource_type)
@@ -507,12 +537,54 @@ class Browser:
                 self.block('navigation started by the page', method, request.url)
                 return route.abort('blockedbyclient')
             self.allow_navigation = False
+            own_load = True
+        else:
+            own_load = False
         self.requests += 1
         if self.requests > self.max_requests:
             self.over_cap += 1
             self.blocked_requests.add(id(request))
             return route.abort('blockedbyclient')
+        if own_load or request.resource_type in POLICY_TYPES:
+            return self.with_policy(route, own_load)
         return route.continue_()
+
+    def with_policy(self, route, own_load):
+        """The response with CONNECT_POLICY added to its own policies.
+
+        The browser does not pass the later requests of a redirect through routing, so their response would
+        miss the policy. A redirect of the check's own page load is not passed on: it is stopped and left to
+        load(), which loads the next URL itself when it is on the origin. Other documents (frames) and scripts
+        are requested with their redirects followed, and handed to the browser under the URL first requested."""
+        request = route.request
+        try:
+            response = route.fetch(max_redirects=0 if own_load else 20)
+        except Exception as exc:
+            self.blocked_requests.add(id(request))
+            self.event('failed request', f'{request.method} {request.url}: {" ".join(str(exc).split())[:300]}',
+                       url=redact(request.url))
+            return route.abort('failed')
+        location = response.headers.get('location')
+        if own_load and 300 <= response.status < 400 and location:
+            self.redirected_to = urljoin(request.url, location)
+            self.blocked_requests.add(id(request))
+            return route.abort('blockedbyclient')
+        # The body is passed on decoded, so its encoding and length headers are left to the browser.
+        headers = {k: v for k, v in response.headers.items()
+                   if k.lower() not in ('content-encoding', 'content-length', 'transfer-encoding', 'content-security-policy')}
+        own = response.headers.get('content-security-policy')
+        headers['content-security-policy'] = (own + ', ' if own else '') + CONNECT_POLICY
+        return route.fulfill(response=response, headers=headers)
+
+    def policy_report(self, request):
+        try:
+            report = json.loads(request.post_data or '{}').get('csp-report') or {}
+        except (ValueError, AttributeError):
+            report = {}
+        target = str(report.get('blocked-uri') or '')
+        kind = 'websocket' if target.split(':')[0].lower() in ('ws', 'wss') else 'connection'
+        self.block(kind, 'GET', target, via='refused by the connection policy',
+                   source=redact(str(report.get('source-file') or report.get('document-uri') or '')))
 
     def web_socket(self, ws):
         # Never connected to the server: the page's socket stays open to nothing, and nothing it sends leaves the
@@ -528,18 +600,38 @@ class Browser:
             self.event('http error', f'{response.request.method} {response.url} answered {response.status}',
                        url=redact(response.url), status=response.status)
 
-    def load(self, url, settle_ms):
-        self.limiter.wait()
+    def load(self, url, settle_ms, robots):
+        """(response, load time, redirects followed, why a redirect was not followed or None). Each request is
+        paced; a redirect is followed only to this origin, where robots.txt allows it, at most MAX_REDIRECTS."""
         self.current = url
-        self.allow_navigation = True
-        started = time.monotonic()
-        try:
-            response = self.page.goto(url, wait_until='load')
-        finally:
-            self.allow_navigation = False
-        loaded_ms = int((time.monotonic() - started) * 1000)
+        redirects = []
+        while True:
+            self.limiter.wait()
+            self.allow_navigation = True
+            self.redirected_to = None
+            started = time.monotonic()
+            try:
+                response = self.page.goto(url, wait_until='load')
+            except Exception:
+                if self.redirected_to is None:
+                    raise
+                response = None
+            finally:
+                self.allow_navigation = False
+            loaded_ms = int((time.monotonic() - started) * 1000)
+            target = self.redirected_to
+            if target is None:
+                break
+            redirects.append(redact(target))
+            if url_origin(target) != self.origin:
+                return None, loaded_ms, redirects, f'it redirects to another origin ({redact(target)}), not followed'
+            if not robots.allows(target):
+                return None, loaded_ms, redirects, f'it redirects to {redact(target)}, which robots.txt disallows'
+            if len(redirects) > MAX_REDIRECTS:
+                return None, loaded_ms, redirects, f'more than {MAX_REDIRECTS} redirects'
+            url = target
         self.page.wait_for_timeout(settle_ms)
-        return response, loaded_ms
+        return response, loaded_ms, redirects, None
 
     def close(self):
         try:
@@ -553,7 +645,8 @@ def accessibility(page, impact, folder, index):
     raw = page.evaluate(ct_quick.axe_script(ct_quick.load_axe()), ct_quick.AXE_VERSION)
     if raw.get('error') or raw.get('version') != ct_quick.AXE_VERSION:
         return {'result': 'not checked', 'reason': str(raw.get('error') or 'axe-core reported another version')}
-    artifact = ct_quick.axe_artifact(raw, impact, page.url)
+    artifact = {'label': LABEL, 'counts_as_journey_evidence': False, 'note': NOT_EVIDENCE,
+                **ct_quick.axe_artifact(raw, impact, page.url)}
     failing = ct_quick.failing_violations(artifact['violations'], impact)
     name = f'page-{index}-axe.json'
     write_new_binary(folder, name, (json.dumps(redact(artifact), indent=2) + '\n').encode())
@@ -637,15 +730,27 @@ def checked(root, args, origin, consent, pages, selectors, sync_playwright, rela
                     continue
                 before = len(events)
                 try:
-                    response, loaded_ms = browser.load(url, args.settle_ms)
+                    response, loaded_ms, redirects, stopped = browser.load(url, args.settle_ms, robots)
                 except Exception as exc:
                     entry.update(result='failed to load', error=' '.join(str(exc).split())[:400])
+                    continue
+                if redirects:
+                    entry['redirects'] = redirects
+                if stopped:
+                    entry.update(result='not checked: the page ended away from the origin' if 'another origin' in stopped
+                                 else 'failed to load', load_ms=loaded_ms, final_url=redirects[-1], error=stopped)
+                    entry['events'] = len(events) - before
                     continue
                 entry.update(status=response.status if response else None, load_ms=loaded_ms,
                              final_url=redact(browser.page.url), title=redact(browser.page.title())[:200])
                 entry['result'] = 'loaded' if response and response.status < 400 else 'failed to load'
                 if url_origin(browser.page.url) != origin:
-                    entry['note'] = 'the page ended on another origin; its links and accessibility were not checked'
+                    # Redirected away, or a navigation the page started was blocked and left an error page: nothing
+                    # of this page was checked, so it does not count as loaded.
+                    if entry['result'] == 'loaded':
+                        entry['result'] = 'not checked: the page ended away from the origin'
+                    entry['note'] = (f'the page ended on {entry["final_url"]}, not on {origin}; its links and '
+                                     'accessibility were not checked')
                     entry['events'] = len(events) - before
                     continue
                 try:
@@ -672,7 +777,8 @@ def checked(root, args, origin, consent, pages, selectors, sync_playwright, rela
     report.update(pages=results, links=links, events=events, blocked=blocked,
                   requests={'browser_requests_allowed': min(browser.requests, args.max_requests),
                             'browser_requests_over_cap': browser.over_cap,
-                            'paced_requests_by_the_check': limiter.count},
+                            'paced_requests_by_the_check': limiter.count,
+                            'smallest_gap_seconds': None if limiter.smallest_gap is None else round(limiter.smallest_gap, 3)},
                   finished_at=iso(now_utc()))
     problems = []
     unreadable = robots.unreadable()
@@ -683,6 +789,8 @@ def checked(root, args, origin, consent, pages, selectors, sync_playwright, rela
     for page in results:
         if page['result'] == 'failed to load':
             problems.append(f'{page["url"]}: failed to load' + (f' ({page.get("status") or page.get("error")})'))
+        if page['result'].startswith('not checked'):
+            problems.append(f'{page["url"]}: not checked: it ended on {page.get("final_url")}, not on {origin}')
         failing = (page.get('accessibility') or {}).get('failing')
         if failing:
             problems.append(f'{page["url"]}: accessibility: {", ".join(failing)}')

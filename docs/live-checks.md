@@ -84,8 +84,15 @@ Then it:
 5. with `--screenshots`, saves a screenshot of each page with sensitive
    elements masked (below).
 
+A page counts as checked only when it ends on the consented origin. A page
+that ends elsewhere (redirected to another origin, or left on the browser's
+error page because a navigation it started at once, by a script or a meta
+refresh, was blocked) is reported as `not checked: the page ended away from
+the origin`, with the URL it ended on, and is a problem.
+
 The result goes to `.clickthrough/live/checks/<time>-<id>/report.json`, with
-the accessibility details next to it. Add `--json` to print the report.
+the accessibility details next to it (`page-N-axe.json`; like the report, each
+carries `"label": "live check"`). Add `--json` to print the report.
 `.clickthrough/live/.gitignore` keeps the `checks/` folder out of Git: a live
 site's pages can show its data.
 
@@ -103,9 +110,10 @@ site's pages can show its data.
 Exit codes: 0 when no problem was found on the pages and links checked, 1 when
 problems were found (a page failed to load or answered 400 or more, a broken
 link, console or page errors, failed requests or HTTP errors, accessibility
-violations) or nothing was checked: robots.txt could not be read (no answer,
-or a server error: the site may be down), or no page was loaded (each one was
-refused by robots.txt or failed), 2 when the check was refused or could not run (no valid consent,
+violations, a page that ended away from the origin) or nothing was checked:
+robots.txt could not be read (no answer, 429 or a server error: the site may
+be down), or no page was loaded (each one was refused by robots.txt, failed or
+ended away from the origin), 2 when the check was refused or could not run (no valid consent,
 invalid options, Playwright or Chromium missing). `consent`, `revoke` and
 `consents` exit 0, or 2 when they refuse. "No problems found" is about what
 was checked; it is not a verdict on the site.
@@ -119,14 +127,22 @@ never a request body):
 
 | Attempt | What happens | `kind` |
 |---|---|---|
-| any request whose method is not GET or HEAD: `fetch`, XMLHttpRequest, `sendBeacon`, a form posted by the browser, to any origin | aborted by Playwright request routing before it leaves the browser | `write request` |
+| any request whose method is not GET or HEAD: `fetch`, XMLHttpRequest, `sendBeacon`, a form posted by the browser, to any origin, from the page, a frame or a dedicated worker | aborted by Playwright request routing before it leaves the browser | `write request` |
+| `fetchLater()` (a request the browser sends later, even after the page is left) | refused in the page; the browser runs with `fetchLater` turned off, because Chromium sends these requests past request routing | `deferred request` |
 | a form submission, by a submit event (a click, Enter, `requestSubmit()`) or by `form.submit()` | stopped in the page before the browser builds the request, whatever its method | `form submission` |
 | a top-level navigation the check did not start (a script setting `location`, a meta refresh, a popup from `window.open`) | aborted | `navigation started by the page` |
-| a WebSocket | never connected to the server | `websocket` |
+| a WebSocket opened by the page or a frame | never connected to the server (Playwright WebSocket routing) | `websocket` |
+| a WebSocket (or other non-http connection) opened by a dedicated worker, at any depth | refused by the browser before it connects: every document and script the check receives gets a content security policy added (`connect-src http: https: blob: data:`), which blob: and data: workers and frames inherit; Chromium passes neither a worker's WebSocket through Playwright's WebSocket routing nor init scripts into workers. The browser reports each refusal to an address under `.invalid` that the routing answers itself | `websocket` (`connection` for another scheme) |
 | a SharedWorker (`new SharedWorker(...)`) | refused in the page before the worker script is requested; the browser runs with SharedWorker turned off, because Chromium does not pass a SharedWorker's requests through request routing | `shared worker` |
 
 Service workers are blocked, so no request goes around the routing, and
-downloads are refused. A blocked attempt is recorded, not counted as a
+downloads are refused. To add the policy, the documents and scripts the
+browser loads are requested by Playwright for the browser and handed to it
+with the policy added; the site's own policies stay in force next to the
+added one. The browser does not pass the next request of a redirect through
+routing, so redirects of frames and scripts are followed by Playwright, and
+the result is handed to the browser under the URL first requested (a frame
+that redirects shows its final page under its first URL). A blocked attempt is recorded, not counted as a
 problem: many sites send analytics with POST. The browser's console message for
 each blocked request is left out of the console errors.
 
@@ -138,12 +154,14 @@ makes itself with GET (fonts, images, scripts from a CDN) go out as they would
 for any visitor; they are not paced. Requests are judged by their method
 only: their URLs and the GET requests a page's scripts make are not inspected.
 
-Redirects of the check's own page loads are followed by the browser: when a
-`--path` answers with a redirect to another origin, the browser requests that
-page with GET, although that origin has no consent. The page's entry then says
-it ended on another origin, and its links and accessibility are not checked.
-Give pages that do not redirect away from the origin. (Links found on a page
-are checked with HEAD and their redirects are not followed.)
+Redirects of the check's own page loads are followed by the check itself, as
+paced requests, only on the origin, where robots.txt allows the next URL, and
+at most 5 times; the page's entry lists them under `redirects`. A redirect to
+another origin is not followed (nothing is requested from that origin): the
+page is reported as `not checked: the page ended away from the origin`, a
+problem. A redirect to a URL robots.txt disallows, or more than 5, is a
+failed load. (Links found on a page are checked with HEAD and their redirects
+are not followed.)
 
 ## robots.txt and pacing
 
@@ -154,14 +172,15 @@ stricter in some cases, with the user agent `ClickthroughLiveCheck` (rules for
 - a page or link it disallows is not requested, and is reported as
   `not loaded: robots.txt disallows it` or `not checked: robots.txt disallows it`;
 - no robots.txt (404 or another 4xx) allows everything;
-- 401 or 403, a server error, a redirect or an unreachable file disallow
-  everything. The RFC allows everything on any 4xx, 401 and 403 included, and
+- 401, 403, 429 (too many requests), a server error, a redirect or an
+  unreachable file disallow everything. The RFC allows everything on any 4xx,
+  401, 403 and 429 included, and
   asks crawlers to follow up to five redirects; the check does neither;
 - at most the first 64 KiB of the file is read (the RFC asks for at least
   500 KiB);
 - a `Crawl-delay` longer than `--interval` is used instead.
 
-A robots.txt that cannot be read (no answer or a server error) is a problem
+A robots.txt that cannot be read (no answer, 429 or a server error) is a problem
 of the check (exit 1), not a pass: the site may be down.
 
 Every request the check makes itself (robots.txt, each page load, each link

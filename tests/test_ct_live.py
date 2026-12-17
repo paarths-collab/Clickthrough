@@ -7,6 +7,7 @@ CT_BROWSER_PYTHON; without one they are skipped, and say so.
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+import base64
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,43 @@ try { new frame.contentWindow.SharedWorker('/sw.js?frame'); } catch (e) {}
 SHARED_WORKER_JS = (b"fetch('/shared-post', {method: 'POST', body: 'x'}).catch(() => {});\n"
                     b"fetch('/shared-del', {method: 'DELETE'}).catch(() => {});\n")
 
+# fetchLater() sends its request later from the browser itself, past request routing (and on leaving the page).
+FETCH_LATER_PAGE = b'''<!doctype html><html lang="en"><head><title>Later</title></head><body><main><h1>Later</h1>
+<script>
+try { fetchLater('/w/later-put', {method: 'PUT', body: 'x', activateAfter: 0}); } catch (e) {}
+try { fetchLater('/w/later-del', {method: 'DELETE', activateAfter: 0}); } catch (e) {}
+try { fetchLater('/w/later-post-unload', {method: 'POST', body: 'x'}); } catch (e) {}
+</script></main></body></html>'''
+
+# WebSockets opened from dedicated workers, which Chromium does not pass through Playwright's WebSocket routing:
+# a blob worker, a worker loaded from a URL, a nested worker, a data: worker and a module worker.
+WORKER_SOCKET = "const s = new WebSocket('ws://' + HOST + '/socket-' + NAME); s.onopen = () => s.send('delete account 1');"
+WORKER_SOCKETS_PAGE = (b'''<!doctype html><html lang="en"><head><title>Workers</title></head><body><main><h1>Workers</h1>
+<script>
+const SOCKET = ''' + json.dumps(WORKER_SOCKET).encode() + b''';
+const source = (name) => "const HOST = '" + location.host + "'; const NAME = '" + name + "'; " + SOCKET;
+const blob = (text) => URL.createObjectURL(new Blob([text], {type: 'text/javascript'}));
+new Worker(blob(source('blob')));
+new Worker(blob('new Worker(URL.createObjectURL(new Blob([' + JSON.stringify(source('nested')) + '])));'));
+new Worker('/socket-worker.js');
+new Worker('/socket-worker.js?url-module', {type: 'module'});
+new Worker('data:text/javascript,' + encodeURIComponent(source('data')));
+</script></main></body></html>''')
+
+# A frame and a worker script that are reached through a redirect, whose next request the browser does not route.
+REDIRECTED_PARTS_PAGE = b'''<!doctype html><html lang="en"><head><title>Parts</title></head><body><main><h1>Parts</h1>
+<iframe title="frame" src="/to-frame"></iframe>
+<script>new Worker('/to-worker-script');</script></main></body></html>'''
+SOCKET_FRAME_PAGE = (b'''<!doctype html><html lang="en"><title>Frame</title><script>
+new Worker(URL.createObjectURL(new Blob(["const HOST = '" + location.host + "'; const NAME = 'frame'; " + '''
+                     + json.dumps(WORKER_SOCKET).encode() + b'''])));
+</script></html>''')
+
+JS_NAVIGATION_PAGE = b'''<!doctype html><html lang="en"><head><title>Moving</title></head><body><main>moving
+<script>location.href = '/elsewhere';</script></main></body></html>'''
+META_REFRESH_PAGE = b'''<!doctype html><html lang="en"><head><meta http-equiv="refresh" content="0;url=/elsewhere">
+<title>Refresh</title></head><body><main>refresh</main></body></html>'''
+
 
 class Site:
     """A local site that records every request it receives."""
@@ -82,7 +120,9 @@ class Site:
     def __init__(self, robots=b'User-agent: *\nDisallow: /private\n', robots_status=200):
         self.robots, self.robots_status = robots, robots_status
         self.down = False       # True: every request answers 500
+        self.away = None        # where /away redirects (another origin)
         self.requests = []
+        self.socket_messages = []
         site = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -105,6 +145,8 @@ class Site:
                 if length:
                     self.rfile.read(length)
                 path = self.path.split('?')[0]
+                if self.headers.get('Upgrade', '').lower() == 'websocket':
+                    return self.web_socket()
                 if site.down:
                     return self.answer(500, b'down')
                 if self.command not in ('GET', 'HEAD'):
@@ -119,6 +161,24 @@ class Site:
                     return self.answer(200, SHARED_WORKER_PAGE)
                 if path == '/sw.js':
                     return self.answer(200, SHARED_WORKER_JS, 'text/javascript')
+                pages = {'/later': FETCH_LATER_PAGE, '/worker-sockets': WORKER_SOCKETS_PAGE, '/jsnav': JS_NAVIGATION_PAGE,
+                         '/meta': META_REFRESH_PAGE}
+                if path in pages:
+                    return self.answer(200, pages[path])
+                if path == '/socket-worker.js':
+                    name = self.path.partition('?')[2] or 'url'
+                    return self.answer(200, (f"const HOST = location.host; const NAME = '{name}'; "
+                                             + WORKER_SOCKET).encode(), 'text/javascript')
+                redirects = {'/to-workers': '/worker-sockets', '/to-frame': '/socket-frame',
+                             '/to-worker-script': '/socket-worker.js?redirected-script'}
+                if path in redirects:
+                    return self.answer(302, headers=[('Location', redirects[path])])
+                if path == '/redirected-parts':
+                    return self.answer(200, REDIRECTED_PARTS_PAGE)
+                if path == '/socket-frame':
+                    return self.answer(200, SOCKET_FRAME_PAGE)
+                if path == '/away':
+                    return self.answer(302, headers=[('Location', site.away + '/ok')])
                 if path in ('/ok', '/elsewhere', '/form-get', '/private/secret') or path.startswith('/link'):
                     return self.answer(200, b'<!doctype html><html lang="en"><title>t</title><main>ok</main></html>')
                 if path == '/redirect':
@@ -126,6 +186,29 @@ class Site:
                 if path == '/no-head':
                     return self.answer(405 if self.command == 'HEAD' else 200, b'fine')
                 return self.answer(404, b'not found')
+
+            def web_socket(self):
+                # A server that completes the handshake and records the first frame it receives.
+                accept = base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key'] +
+                                                        '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())
+                self.protocol_version = 'HTTP/1.1'
+                self.send_response(101)
+                self.send_header('Upgrade', 'websocket')
+                self.send_header('Connection', 'Upgrade')
+                self.send_header('Sec-WebSocket-Accept', accept.decode())
+                self.end_headers()
+                self.wfile.flush()
+                self.close_connection = True
+                try:
+                    head = self.rfile.read(2)
+                    size = head[1] & 127
+                    if size == 126:
+                        size = int.from_bytes(self.rfile.read(2), 'big')
+                    mask = self.rfile.read(4)
+                    data = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
+                    site.socket_messages.append((self.path, data.decode(errors='replace')))
+                except (OSError, IndexError):
+                    pass
 
             do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = handle_any
 
@@ -346,13 +429,15 @@ class RobotsAndRateTest(Project):
         self.assertTrue(all(ua.startswith(live.ROBOTS_AGENT) for _, _, _, ua in self.site.requests))
 
     def test_robots_status_rules(self):
-        for status, body, allowed in ((404, b'', True), (403, b'', False), (500, b'', False),
+        for status, body, allowed in ((404, b'', True), (403, b'', False), (429, b'', False), (500, b'', False),
                                       (200, b'User-agent: ClickthroughLiveCheck\nDisallow: /\n', False),
                                       (200, b'User-agent: other\nDisallow: /\n', True)):
             with self.subTest(status=status, body=body):
                 self.site.robots_status, self.site.robots = status, body
                 robots = live.Robots(self.site.origin, self.limiter(0.01))
                 self.assertEqual(robots.allows(self.site.origin + '/ok'), allowed, robots.rule)
+                # 429 (too many requests) is treated like a server error: robots.txt could not be read.
+                self.assertEqual(bool(robots.unreadable()), status in (429, 500), robots.rule)
         self.site.close()
         unreachable = live.Robots(self.site.origin, self.limiter(0.01))
         self.assertFalse(unreachable.allows(self.site.origin + '/ok'))
@@ -376,6 +461,7 @@ class RobotsAndRateTest(Project):
         limit.wait()
         self.assertEqual(slept, [1.0, 1.5])
         self.assertEqual(limit.count, 3)
+        self.assertEqual(limit.smallest_gap, 1.5)
 
     def test_rate_limit_is_enforced_on_real_requests(self):
         limiter = self.limiter(0.3)
@@ -662,11 +748,90 @@ class BrowserCheckTest(Project):
         self.assertGreaterEqual(colours.get((255, 0, 255), 0), 2 * 300 * 80)
         self.assertGreaterEqual(colours.get((0, 0, 255), 0), 300 * 80 // 2)
         self.assertEqual(json.loads((folder / 'report.json').read_text())['label'], 'live check')
+        axe = json.loads((folder / home['accessibility']['artifact']).read_text())
+        self.assertEqual((axe['label'], axe['counts_as_journey_evidence']), ('live check', False))
         self.assertIn('checks/', (self.root / '.clickthrough/live/.gitignore').read_text())
         # Paced: requests the check itself makes (robots, pages, links) are at least the interval apart.
+        # Paced: the limiter spaced the moments it let requests go at least the interval apart. The times the
+        # server saw them arrive also vary with latency, so they are checked with a wide margin only.
+        self.assertGreaterEqual(report['requests']['smallest_gap_seconds'], 0.25)
+        self.assertGreaterEqual(report['requests']['paced_requests_by_the_check'], 5)
         paced = [t for m, p, t, ua in self.site.requests if live.ROBOTS_AGENT in ua and
                  (p in ('/robots.txt', '/') or m == 'HEAD' or p == '/no-head')]
-        self.assertGreaterEqual(min(b - a for a, b in zip(paced, paced[1:])), 0.23)
+        self.assertGreaterEqual(min(b - a for a, b in zip(paced, paced[1:])), 0.15)
+
+
+    def written(self):
+        return [(m, p) for m, p, _, _ in self.site.requests if m not in ('GET', 'HEAD')]
+
+    def test_fetch_later_cannot_send_writes(self):
+        # fetchLater() is sent by the browser past request routing: the feature is off, and the attempt is recorded.
+        self.consent()
+        code, report = self.check('--path', '/later', '--path', '/ok')
+        self.assertEqual(self.written(), [])
+        self.assertFalse(any(p.startswith('/w/') for p in self.site.paths()), self.site.paths())
+        later = {(b['method'], b['url'].replace(self.site.origin, '')) for b in report['blocked']
+                 if b['kind'] == 'deferred request'}
+        self.assertEqual(later, {('PUT', '/w/later-put'), ('DELETE', '/w/later-del'), ('POST', '/w/later-post-unload')})
+        self.assertEqual([p['result'] for p in report['pages']], ['loaded', 'loaded'])
+
+    def test_a_worker_cannot_open_a_web_socket(self):
+        self.consent()
+        code, report = self.check('--path', '/worker-sockets', '--path', '/ok')
+        self.assertEqual(self.site.socket_messages, [])
+        self.assertFalse(any(p.startswith('/socket-') and not p.startswith('/socket-worker.js') for p in self.site.paths()),
+                         self.site.paths())
+        sockets = {b['url'].replace(self.site.origin.replace('http', 'ws'), '') for b in report['blocked']
+                   if b['kind'] == 'websocket'}
+        self.assertEqual(sockets, {'/socket-blob', '/socket-nested', '/socket-url', '/socket-url-module', '/socket-data'},
+                         report['blocked'])
+        self.assertEqual(report['pages'][0]['result'], 'loaded')
+
+    def test_a_redirected_page_gets_the_same_protection(self):
+        # The browser does not pass a redirect's next request through routing: the check follows the redirect
+        # itself, so the page it lands on is protected too.
+        self.consent()
+        code, report = self.check('--path', '/to-workers')
+        self.assertEqual(self.site.socket_messages, [])
+        page, = report['pages']
+        self.assertEqual((page['result'], page['redirects']), ('loaded', [self.site.origin + '/worker-sockets']))
+        self.assertEqual(page['final_url'], self.site.origin + '/worker-sockets')
+        self.assertIn('accessibility', page)
+        sockets = {b['url'] for b in report['blocked'] if b['kind'] == 'websocket'}
+        self.assertEqual(len(sockets), 5, report['blocked'])
+        # The check's own requests are paced, the redirect's next request included.
+        self.assertGreaterEqual(report['requests']['smallest_gap_seconds'], 0.25)
+        # A frame and a worker script reached through a redirect are protected as well.
+        code, report = self.check('--path', '/redirected-parts')
+        self.assertEqual(self.site.socket_messages, [])
+        sockets = {b['url'].replace(self.site.origin.replace('http', 'ws'), '') for b in report['blocked']
+                   if b['kind'] == 'websocket'}
+        self.assertEqual(sockets, {'/socket-frame', '/socket-redirected-script'}, report['blocked'])
+
+    def test_a_page_that_moves_away_is_not_checked(self):
+        # A script or a meta refresh that navigates at once is blocked and leaves an error page; a redirect to another
+        # origin ends there. None of these pages was checked, and a run of only such pages is never a pass.
+        other = Site()
+        self.addCleanup(other.close)
+        self.site.away = other.origin
+        self.consent()
+        for path in ('/jsnav', '/meta', '/away'):
+            with self.subTest(path=path):
+                code, report = self.check('--path', path)
+                page, = report['pages']
+                self.assertEqual(page['result'], 'not checked: the page ended away from the origin', page)
+                self.assertNotIn('accessibility', page)
+                self.assertEqual(code, 1)
+                self.assertIn('no page was loaded: nothing on the site was checked', report['problems'])
+                self.assertTrue(any(p.startswith(f'{self.site.origin}{path}: not checked: it ended on')
+                                    for p in report['problems']), report['problems'])
+        self.assertNotIn('/elsewhere', self.site.paths())
+        self.assertEqual(other.requests, [])       # a redirect to another origin is not followed
+        # With a page that is checked, the page that moved away is still a problem.
+        code, report = self.check('--path', '/meta', '--path', '/ok')
+        self.assertEqual([p['result'] for p in report['pages']],
+                         ['not checked: the page ended away from the origin', 'loaded'])
+        self.assertEqual(code, 1)
 
 
 if __name__ == '__main__':
