@@ -10,7 +10,8 @@ written in lower case; and what a review of the sixth version got past: the call
 (ct.py export --redact-key / --redact-pattern) read on rewritten text, and a header split across JSON Lines
 records that have another field; and what a review of the seventh version got past: a {name, value} pair or a
 header name in a list after a string ending in Bearer or in a secret key and a colon, whose name a joined
-reading took.
+reading took; and what a review of the last round got past: a list in a .cast recording that is not an
+event (["Authorization", "Bearer ..."], [0.1, "password=...", "o"]) read as one, its second item kept as a code.
 """
 import importlib.util
 import json
@@ -563,6 +564,63 @@ class LastRoundTest(unittest.TestCase):
                     if sentinel in after:
                         leaks.append((where, doc, after))
         self.assertGreater(hid, 3000)
+        self.assertEqual(leaks[:20], [], f'{len(leaks)} secrets V1 hid come through')
+
+
+# Lists in an asciinema recording that are not events: an event is [time, code, data] with a number for the
+# time and one of asciinema's codes; any other list's second item is data, scrubbed like every string.
+CAST_HEADER = '{"version": 2, "width": 80, "height": 24}\n'
+CAST_NOT_EVENTS = [["Authorization", "Bearer LEAKa1b2c3d4e5f6", "Host", "example.com"],
+                   [0.1, "password=LEAKhunter2x", "o"], [0.5, "https://u:LEAKpw99@h.example.com/", "o"],
+                   ["x", "token: LEAKq7", "i"], [True, "Cookie: sid=LEAKc0ok", "o"]]
+
+
+def cast(records):
+    return CAST_HEADER + ''.join(json.dumps(r) + '\n' for r in records)
+
+
+def cast_corpus():
+    """[(records, sentinel)]: every prefix before every secret name, in lists a .cast holds, events or not."""
+    cases, n = [], 0
+    for prefix in PREFIXES:
+        for name in PAIR_NAMES:
+            n += 1
+            s = f'LK{n:04d}Z'
+            cases += [([[prefix, f'{name}={s}', 'o']], s), ([[0.1, f'{name}: {s}', 'o']], s),
+                      ([[0.1, prefix, f'{name}={s}']], s), ([['X', prefix, name, s]], s),
+                      ([[0.1, 'o', prefix], [0.2, 'o', f'{name}: {s}']], s),
+                      ([[0.1, 'o', prefix], [prefix, f'{name}={s}', 'i']], s),
+                      ([[1, 'm', f'{name}={s}'], [{'name': name, 'value': s}, 'o', 'x']], s)]
+    return cases
+
+
+class CastRecordTest(unittest.TestCase):
+    """What a review of the last round got past: a .cast list read as an event whose second item is not a code."""
+
+    def test_a_list_that_is_not_an_event_is_scrubbed_as_data(self):
+        for record in CAST_NOT_EVENTS:
+            with self.subTest(record):
+                self.assertNotIn('LEAK', json.dumps(v1_scrub(record)))  # the first version's packet hid it
+                self.assertNotIn('LEAK', CR.scrub_text(cast([record]), '.cast'))
+        # Real events still keep their code and are still read as one stream: a token cut between two
+        # output events goes whole, next to a list that is not an event.
+        out = CR.scrub_text(cast([[0.1, 'o', 'curl -H "Authorization: Bearer ghp_LEAKa'],
+                                  [0.2, 'o', 'bcdefghijklmnopqrstuvwxyz0123"'], CAST_NOT_EVENTS[0]]), '.cast')
+        self.assertNotIn('LEAK', out)
+        self.assertNotIn('bcdefghijklmnop', out)
+        events = [json.loads(line) for line in out.splitlines()[1:3]]
+        self.assertEqual([e[:2] for e in events], [[0.1, 'o'], [0.2, 'o']])
+
+    def test_cast_corpus_never_worse_than_v1(self):
+        leaks, hid = [], 0
+        for records, sentinel in cast_corpus():
+            before = ''.join(json.dumps(v1_scrub(r)) for r in records)
+            if sentinel not in before:
+                hid += 1
+                after = CR.scrub_text(cast(records), '.cast')
+                if sentinel in after:
+                    leaks.append((records, after))
+        self.assertGreater(hid, 800)
         self.assertEqual(leaks[:20], [], f'{len(leaks)} secrets V1 hid come through')
 
 

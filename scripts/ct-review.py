@@ -116,8 +116,13 @@ def scrub_text(text, suffix):
 
 
 def is_event(record):
-    """An asciinema v2 event: [time, code, data]."""
-    return isinstance(record, list) and len(record) >= 3 and isinstance(record[1], str) and isinstance(record[2], str)
+    """An asciinema event: [time, code, data], the time a number and the code one of asciinema's event codes
+    (o output, i input, m marker, r resize, x exit). Any other list (["Authorization", "Bearer ...", ...],
+    [0.1, "password=...", "o"]) is data: its second item is text and is scrubbed like every other string,
+    never set aside as a code."""
+    return (isinstance(record, list) and len(record) >= 3 and isinstance(record[0], (int, float))
+            and not isinstance(record[0], bool) and isinstance(record[1], str)
+            and re.fullmatch(r'[oirmx]', record[1]) is not None and isinstance(record[2], str))
 
 
 def load_yaml(path):

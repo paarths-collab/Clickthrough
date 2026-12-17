@@ -62,7 +62,9 @@ password, api key, access key, private key or credential
 read as a whole, so a secret split across their strings (also a token cut
 mid-token between two records or list items) is masked, and the
 output events of a `.cast` recording are read as one stream (a token the
-terminal cut into two events is still one token). Binary artifacts are
+terminal cut into two events is still one token). An event is a list whose
+first item is a number and whose second is an asciinema code (`o`, `i`, `m`,
+`r`, `x`); any other list in a `.cast` file is scrubbed as data, item by item. Binary artifacts are
 listed by path and hash, and copied unredacted only with `--include-binaries`
 (a screenshot can show a secret; look before sharing). Redaction is
 pattern-based; it can miss a secret it has no pattern for.

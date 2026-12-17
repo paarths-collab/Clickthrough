@@ -194,7 +194,11 @@ piece before it ends in a letter or digit (`build ok` then `ghp_...`: a token
 without spaces is also looked for from the start of each piece); personal
 data is not looked for this way; packets read the output events of an
 asciinema recording (`.cast`) as one stream too, and read the events without
-their codes (`o`, `i`), so a match never replaces a code. A long run without
+their codes (`o`, `i`), so a match never replaces a code. Only a list whose
+first item is a number and whose second item is one of asciinema's codes
+(`o`, `i`, `m`, `r`, `x`) is an event; any other list in a `.cast` file
+(`["Authorization", "Bearer ..."]`, `[0.1, "password=...", "o"]`) is data,
+and its second item is scrubbed like every other string. A long run without
 spaces cut into many records is read in linear time. A stream is read as it was
 and again after each string's own secrets are replaced. Whatever any of these
 readings of the strings as they came finds goes. Where a match crosses
