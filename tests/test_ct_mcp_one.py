@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,12 +45,14 @@ def session(test, root, env=None, cwd=None, args=None):
 
 
 def data(reply):
+    assert 'result' in reply, f'a JSON-RPC error, not a tool result: {reply}'
     result = reply['result']
     assert not result['isError'], result['content'][0]['text']
     return result['structuredContent']
 
 
 def error_text(reply):
+    assert 'result' in reply, f'a JSON-RPC error, not a tool result: {reply}'
     result = reply['result']
     assert result['isError'], result
     return result['content'][0]['text']
@@ -352,10 +355,11 @@ class ConcurrencyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = ready_project(tmp)
             first, second = session(self, root), session(self, root)
-            jobs = {}
+            jobs, replies = {}, {}
 
             def prove(name, s, tool, arguments):
-                jobs[name] = data(s.call(tool, arguments))
+                replies[name] = s.call(tool, arguments)
+                jobs[name] = data(replies[name])
 
             threads = [threading.Thread(target=prove, args=('a', first, 'run_journey', {'flow_id': 'F1', 'wait_seconds': 55})),
                        threading.Thread(target=prove, args=('b', second, 'run_journey', {'flow_id': 'F1', 'wait_seconds': 55}))]
@@ -363,6 +367,7 @@ class ConcurrencyTest(unittest.TestCase):
                 thread.start()
             for thread in threads:
                 thread.join(150)
+            self.assertEqual(sorted(jobs), ['a', 'b'], replies)
             if jobs['a']['state'] != 'done':
                 jobs['a'] = data(first.call('run_status', {'job_id': jobs['a']['job_id'], 'wait_seconds': 55}))
             if jobs['b']['state'] != 'done':
@@ -387,6 +392,50 @@ class ConcurrencyTest(unittest.TestCase):
             self.assertEqual(history['ledger_conflicts'], [])
             first.close()
             second.close()
+
+    def test_a_server_that_loses_the_race_to_create_the_jobs_folder_still_starts_its_job(self):
+        # Both servers find no .clickthrough/jobs/.gitignore, then the other one creates it first. This server must
+        # carry on (CI once answered run_journey with JSON-RPC -32603 Internal error: FileExistsError here).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real_open = os.open
+
+            def other_server_first(path, flags, *rest, **kw):
+                if Path(path).name == '.gitignore' and flags & os.O_EXCL:
+                    Path(path).write_text('*\n')  # the other server's copy
+                return real_open(path, flags, *rest, **kw)
+
+            with unittest.mock.patch.object(ct_mcp_extra.os, 'open', other_server_first):
+                folder = ct_mcp_extra.private_folder(root, ct_mcp_extra.JOBS_DIR)
+            self.assertEqual(folder, root / ct_mcp_extra.JOBS_DIR)
+            self.assertEqual((folder / '.gitignore').read_text(), '*\n')
+            self.assertEqual(ct_mcp_extra.private_folder(root, ct_mcp_extra.JOBS_DIR), folder)
+
+    def test_two_servers_starting_jobs_at_the_same_moment_both_get_a_job(self):
+        # The tool calls arrive together, so both servers create the jobs folder at once; neither may answer with
+        # a protocol error. Repeated, because each round is one chance at the race.
+        for round_ in range(5):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = ready_project(tmp)
+                servers = [session(self, root), session(self, root)]
+                gate, replies = threading.Barrier(2), {}
+
+                def start(index):
+                    gate.wait()
+                    replies[index] = servers[index].call('run_journey', {'flow_id': 'F1', 'wait_seconds': 0})
+
+                threads = [threading.Thread(target=start, args=(i,)) for i in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(60)
+                self.assertEqual(sorted(replies), [0, 1], replies)
+                ids = {data(reply)['job_id'] for reply in replies.values()}
+                self.assertEqual(len(ids), 2, (round_, replies))
+                for reply in replies.values():
+                    self.assertIn(data(reply)['state'], ('queued', 'running', 'done'), reply)
+                for server in servers:
+                    server.close()
 
 
 STANDIN = '''#!{python}
