@@ -519,6 +519,17 @@ def return_type_body(text, k):
     return None
 
 
+# What ends a line in JavaScript: a "//" comment, a regular expression literal and a "/*" read only to the end of
+# its line stop at any of these. Line numbers still count "\n" only (a file is read with "\r\n" and "\r" as one).
+JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
+
+
+def js_line_end(text, k):
+    """Offset of the first JavaScript line terminator at or after text[k], or len(text)."""
+    m = JS_LINE_END.search(text, k)
+    return m.start() if m else len(text)
+
+
 def comment_opener_undecided(text, i, j):
     """Why the "/*" at text[i], whose first "*/" is at text[j], may not open a comment in JavaScript, or None.
 
@@ -528,8 +539,8 @@ def comment_opener_undecided(text, i, j):
     or in its text (`a glob such as /*`) is comment text and does not count."""
     if i and text[i - 1] == "\\":
         return 'whether this "/" starts a regular expression or a comment'
-    eol = text.find("\n", i)
-    if eol < 0 or j >= 0 and j < eol:
+    eol = js_line_end(text, i)
+    if eol == len(text) or j >= 0 and j < eol:
         return None
     k = text.find("/*", eol, j if j >= 0 else len(text))
     while k >= 0:
@@ -559,6 +570,9 @@ def blank_js_comments(text, notes=None, dialect="js"):
     stepped over. Inside a regular expression literal the quotes and brackets are masked, and in JSX text
     the quotes, for the readers that count them.
 
+    A line ends, as in JavaScript, at "\n", "\r", U+2028 or U+2029, so a "//" comment stops at any of them;
+    a string literal may hold U+2028 and U+2029. Offsets are kept, so line numbers still count "\n" only.
+
     What cannot be read for sure is added to `notes` as (offset, reason) and read only to the end of its
     line, so it never hides the rest of the file: a comment, string or template literal that never ends, a
     "/" where a regular expression must start that does not close on its line, a "/*" right after a
@@ -575,9 +589,8 @@ def blank_js_comments(text, notes=None, dialect="js"):
             log.append((k, out[k]))
             out[k] = ch
 
-    def eol(k):
-        j = text.find("\n", k)
-        return n if j < 0 else j
+    def eol(k):  # a line ends at "\n", "\r", U+2028 or U+2029, as in JavaScript
+        return js_line_end(text, k)
 
     def open_checkpoint(kind, start, name=None):
         stack.append([kind, start, name, (dict(state, i=start), len(log), len(pending), len(stack))])
@@ -585,7 +598,7 @@ def blank_js_comments(text, notes=None, dialect="js"):
     def on_new_line(k):  # only blanks, blanked comments and a line break between the token before and text[k]
         k -= 1
         while k >= 0 and out[k].isspace():
-            if out[k] == "\n":
+            if out[k] in "\n\r\u2028\u2029":
                 return True
             k -= 1
         return False
@@ -730,9 +743,9 @@ def blank_js_comments(text, notes=None, dialect="js"):
                 value_ends(end)
         elif c in "'\"":
             j = i + 1
-            while j < n and text[j] != c and text[j] != "\n":
+            while j < n and text[j] != c and text[j] not in "\n\r":  # U+2028 and U+2029 may sit in a string
                 j += 2 if text[j] == "\\" else 1
-            if j >= n or text[j] == "\n":
+            if j >= n or text[j] != c:
                 pending.append((i, "where the string that this quote opens ends: it does not close on its line"))
             value_ends(min(j + 1, n))
         elif c == "`":

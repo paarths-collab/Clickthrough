@@ -417,6 +417,45 @@ class TestJsLexer(unittest.TestCase):
         self.assertIn("`${`x /* y`}`", masked)  # template text is kept
         self.assertIn("<p>Don_t /* </p>", masked)  # JSX text is kept, its quote masked
 
+    def test_line_separators_end_a_line_comment(self):
+        # Last-round review of the lexer: U+2028 and U+2029 end a line in JavaScript, so a "//" comment stops at
+        # them; reading the comment to "\n" hid the route after one with no diagnostic. Line numbers count "\n"
+        # only (docs/applicability.md), so the route keeps the number of its physical line.
+        for sep in ("\u2028", "\u2029"):
+            for name in ("server.js", "server.ts"):
+                with self.subTest(sep=hex(ord(sep)), file=name), tempfile.TemporaryDirectory() as tmp:
+                    with open(os.path.join(tmp, name), "w", encoding="utf-8", newline="") as handle:
+                        handle.write(self.EXPRESS + "app.get('/one', h)\n// app.get('/dead', h) note" + sep
+                                     + 'app.get("/ls", h)\nconst r = /a' + sep + "app.get('/r', h)\n"
+                                     "const s = 'x" + sep + "y'; app.get('/s', h) // " + sep + "\napp.get('/two', h)\n")
+                    data = json.loads(subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True,
+                                                     text=True, check=True).stdout)
+                    routes = sorted((i["what"], i["where"]) for i in data["items"] if i["kind"] == "route")
+                    self.assertEqual(routes, [("GET /ls", f"{name}:4"), ("GET /one", f"{name}:3"),
+                                              ("GET /r", f"{name}:5"), ("GET /s", f"{name}:6"),
+                                              ("GET /two", f"{name}:7")])
+                    # The regular expression ends at the separator without closing: said, and read as a division.
+                    self.assertEqual([(d["path"], d["reason"]) for d in data["diagnostics"]],
+                                     [(f"{name}:5", "could not determine: whether this \"/\" starts a regular "
+                                       "expression: it does not close on its line; it is read as a division")])
+
+    def test_carriage_returns_end_a_line_comment(self):
+        # A file is read with "\r\n" and "\r" as "\n"; text given to the lexer as it is ends a comment there too.
+        for sep in ("\r", "\r\n", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                text = "// note" + sep + "app.get('/x', h) /* c */" + sep + "s = 'a\u2028b' // d\n"
+                masked = inventory.blank_js_comments(text, [], "js")
+                self.assertEqual(len(masked), len(text))
+                self.assertIn("app.get('/x', h)", masked)
+                self.assertNotIn("note", masked)
+                self.assertNotIn("/* c */", masked)
+                self.assertNotIn("// d", masked)
+                self.assertIn("s = 'a\u2028b'", masked)  # a string may hold U+2028
+        routes, notes = scan_routes({"server.js": self.EXPRESS.replace("\n", "\r\n") + "// note\rapp.get('/a', h)\r\n"
+                                     "// x\r\napp.get('/b', h)\n"})
+        self.assertEqual(routes, [("GET /a", "server.js:4"), ("GET /b", "server.js:6")])
+        self.assertEqual(notes, [])
+
     def test_vue_and_svelte_scripts_are_read_and_their_markup_is_left_alone(self):
         routes, notes = scan_routes({
             "src/router.vue": "<template>\n  <p>Don't use // here</p>\n</template>\n<script lang=\"ts\">\n"
