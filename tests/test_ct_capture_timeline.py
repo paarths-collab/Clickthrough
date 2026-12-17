@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import quote, quote_plus
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / 'scripts'
@@ -607,6 +608,148 @@ class DashboardTimelineTest(unittest.TestCase):
             self.assertIn('Network, one HAR 1.2 file per step', dashboard.captures_html(ctx, receipt))
             (out / 'F002/timeline.json').write_text('[]')            # changed after the receipt
             self.assertIn('not shown: missing or changed since it was recorded', dashboard.timeline_html(ctx, receipt, 'F002'))
+
+
+# Repair round 1: secrets a browser or app passes on encoded, quoted or echoed, and entered text at the cut.
+ECHO = {
+    'login_token': 'resp-token-NNNN1111', 'multipart': 'multipart-csrf-PPPP2222', 'x_auth': 'xauth-secret-QQQQ3333',
+    'x_auth_key': 'xauthkey-secret-RRRR4444', 'quoted_cookie': 'quotedck-SSSS3333', 'session_id': 'sessid-TTTT5555',
+    'hidden_csrf': 'hiddencsrf-UUUU6666', 'passwd_text': 'passwdtext-VVVV7777',
+}
+SPECIAL = {'CT_PIN': 'p@ss w0rd!Zeta99', 'CT_JSONPW': 'q"uo\\te-Zeta77'}
+ENTERED = 'Typed Person Name'
+BOUNDARY = '----ctboundary7'
+MULTIPART = (f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="title"\r\n\r\nhello there\r\n'
+             f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="csrf_token"\r\n\r\n{ECHO["multipart"]}\r\n'
+             f'--{BOUNDARY}--\r\n')
+
+
+def echo_traffic():
+    """(step, request) pairs whose secrets only the repair round-1 rules catch."""
+    origin = 'http://127.0.0.1:4391'
+    boundary = BOUNDARY
+    multipart = MULTIPART
+    login = Request('POST', f'{origin}/api/login', [('Content-Type', 'application/json'), ('X-Auth', ECHO['x_auth']),
+                                                    ('X-Auth-Key', ECHO['x_auth_key'])],
+                    json.dumps({'user': 'a', 'secret_word': SPECIAL['CT_JSONPW']}).encode(),
+                    Response(200, [('Content-Type', 'application/json'),
+                                   ('Set-Cookie', f'qsid="{ECHO["quoted_cookie"]}"; Path=/; Domain=example.com')],
+                             json.dumps({'access_token': ECHO['login_token'], 'sessionId': ECHO['session_id']}).encode()))
+    upload = Request('POST', f'{origin}/upload', [('Content-Type', f'multipart/form-data; boundary={boundary}')],
+                     multipart.encode(), Response(200, [('Content-Type', 'text/plain')],
+                                                  f'stored; passwd={ECHO["passwd_text"]}'.encode()))
+    form = Request('POST', f'{origin}/form', [('Content-Type', 'application/x-www-form-urlencoded')],
+                   ('user=a&pin=' + quote_plus(SPECIAL['CT_PIN']) + '&q=' + quote_plus(ENTERED)).encode(),
+                   Response(200, [('Content-Type', 'text/html')],
+                            (f'<p>welcome {ECHO["quoted_cookie"]}</p><input type="hidden" name="csrf_token" '
+                             f'value="{ECHO["hidden_csrf"]}">').encode()), 'document')
+    page = Request('GET', f'{origin}/long.html', [], None,
+                   Response(200, [('Content-Type', 'text/html')], ('z' * 1015 + ENTERED + 'z' * 50).encode()), 'document')
+    return [(1, login), (1, upload), (2, form), (2, page)]
+
+
+def echo_result(root):
+    """A ct.py check result with one journey, F003, fed echo_traffic(), run with the SPECIAL value_env values."""
+    out = root / '.clickthrough/runs/browser-test'
+    steps = [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#q', 'value': ENTERED}]
+    flow = {'id': 'F003', 'steps': steps}
+    capture, page = quick.Capture(flow, False), Page()
+    tag = capture.attach(page, 'user')
+    for step, request in echo_traffic():
+        capture.step = step
+        page.handlers['request'](request)
+        page.handlers['requestfinished'](request)
+    capture.step = 1
+    capture.console_message(ConsoleMessage('log', f'logged in with {ECHO["login_token"]}'), tag)
+    capture.console_message(ConsoleMessage('log', 'w' * 490 + ENTERED), tag)
+    folder = out / 'F003'
+    folder.mkdir(parents=True)
+    index = capture.write(folder, 2, lambda n: quick.describe_step(steps[n - 1]), SPECIAL, '145.0')
+    (folder / 'timeline.json').write_text('[]')
+    report = {'status': 'pass', 'mode': 'local', 'recorded_at': '2026-01-02T03:04:05+00:00', 'configured_flows': 1,
+              'capture': {'network': 'HAR 1.2', 'note': quick.CAPTURE_NOTE},
+              'flows': [{'id': 'F003', 'title': 'journey F003', 'status': 'pass', 'steps': steps, 'captures': index,
+                         'timeline': [], 'step_log': [{'step': n, 'actor': 'user', 'action': s['action'], 'status': 'done',
+                                                       'description': quick.describe_step(s)} for n, s in enumerate(steps, 1)],
+                         'artifacts': {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                       for p in sorted(folder.iterdir())}}]}
+    (out / 'summary.json').write_text(json.dumps(report, indent=2))
+    return out
+
+
+class EchoedSecretTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.out = echo_result(self.root)
+        self.har = json.loads((self.out / 'F003/step-1.har').read_text())
+
+    def forms(self, value):
+        return {value, quote(value, safe=''), quote_plus(value), json.dumps(value)[1:-1]}
+
+    def test_value_env_values_are_replaced_in_the_stored_files_also_url_encoded_and_json_escaped(self):
+        stored = ''.join(p.read_text() for p in (self.out / 'F003').iterdir())
+        for name, value in SPECIAL.items():
+            for form in self.forms(value):
+                self.assertNotIn(form, stored, (name, form))
+            self.assertIn(f'<value of {name}>', stored)
+        self.assertIn('user=a&pin=<value of CT_PIN>&q=', stored)
+
+    def test_a_token_a_login_api_returns_is_a_known_value_and_leaves_the_console(self):
+        known = ct_core.har_secret_values(self.har)
+        self.assertIn(ECHO['login_token'], known)
+        self.assertIn(ECHO['session_id'], known)                # sessionId: a session field name
+        pattern = ['|'.join(map(re.escape, known))]
+        console = json.loads((self.out / 'F003/step-1.console.json').read_text())
+        self.assertNotIn(ECHO['login_token'], json.dumps(ct_core.redact_console(console, (), pattern, 4000)))
+
+    def test_multipart_fields_with_secret_names_are_redacted_field_by_field(self):
+        # ct.py check stores no multipart body; a HAR from elsewhere, or a later capture, can hold one.
+        upload = next(e for e in self.har['log']['entries'] if e['request']['url'].endswith('/upload'))
+        text = upload['request']['postData']['text'] = MULTIPART
+        shared = json.dumps(ct_core.redact_har(self.har))     # without the known values: the field rule alone
+        self.assertNotIn(ECHO['multipart'], shared)
+        self.assertIn('name=\\"title\\"\\r\\n\\r\\nhello there', shared)
+        self.assertIn(ECHO['multipart'], ct_core.har_secret_values(self.har))
+        cut = {'log': {'entries': [dict(upload, request=dict(upload['request'], postData=dict(
+            upload['request']['postData'], text=text[:text.index(ECHO['multipart']) + 12])))]}}
+        self.assertNotIn(ECHO['multipart'][:12], json.dumps(ct_core.redact_har(cut)))   # a body stored cut mid-value
+
+    def test_auth_headers_and_quoted_cookies_are_removed_wherever_they_appear(self):
+        known = ct_core.har_secret_values(self.har)
+        self.assertIn(ECHO['quoted_cookie'], known)
+        self.assertNotIn('example.com', known)                  # a Set-Cookie attribute is not a cookie value
+        shared = json.dumps(ct_core.redact_har(self.har, (), ['|'.join(map(re.escape, known))]))
+        for name in ('x_auth', 'x_auth_key', 'quoted_cookie'):
+            self.assertNotIn(ECHO[name], shared, name)
+
+    def test_entered_text_is_masked_url_encoded_and_before_the_cut(self):
+        masks = [(re.compile(quick.encoded_forms(ENTERED)), '<entered text>')]
+        page = json.loads((self.out / 'F003/step-2.har').read_text())
+        bodies = json.dumps([[e['request'].get('postData', {}).get('text'), e['response']['content'].get('text')]
+                             for e in ct_core.redact_har(page, (), (), 1024, masks)['log']['entries']])
+        self.assertIn('&q=<entered text>', bodies)
+        self.assertIn('z<entered ', bodies)                    # masked first, then cut at 1024
+        self.assertNotIn('Typed', bodies)
+        console = json.loads((self.out / 'F003/step-1.console.json').read_text())
+        self.assertNotIn('Typed', json.dumps(ct_core.redact_console(console, (), (), 500, masks)))
+
+    def test_no_size_of_the_export_holds_an_echoed_secret_or_entered_text(self):
+        for size in ('full', 'standard', 'compact', 'minimal'):
+            with self.subTest(size=size):
+                text, _ = export(self.root, size)
+                for name, value in ECHO.items():
+                    self.assertNotIn(value, text, name)
+                for value in SPECIAL.values():
+                    for form in self.forms(value):
+                        self.assertNotIn(form, text, form)
+                for form in self.forms(ENTERED) | {'Typed Pers', 'Typed Per'}:
+                    self.assertNotIn(form, text, form)
+        text, _ = export(self.root, 'full', 'again.md')
+        self.assertIn('user=a&pin=<redacted>&q=<entered text>', text)          # pin: a short password name
+        self.assertIn('{"user": "a", "secret_word": "<redacted>"}', text)
+        self.assertIn('<input type="hidden" name="csrf_token" value="<redacted>">', text)
 
 
 def free_port():

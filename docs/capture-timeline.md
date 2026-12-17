@@ -47,7 +47,8 @@ In the journey's folder of the result (next to `trace.zip`, `events.json` and
 The files are **private evidence**, like the trace: they hold what the app
 sent, including session cookies and anything a page prints. Only values read
 with `value_env` are replaced (by `<value of NAME>`) before anything is
-written, as in `events.json`.
+written, as in `events.json`: as typed, and also percent-encoded (as a form
+POST sends them, a space as `+` or `%20`), JSON-escaped and HTML-escaped.
 
 ## Notes
 
@@ -102,27 +103,35 @@ shareable Markdown report at one of four sizes (default `standard`):
 | `minimal` | status, error | none | none | none | none | none |
 
 A result folder written before this version has no captures or timeline; its
-`standard` report is the report `export` wrote before.
+`standard` report has the same content as the report `export` wrote before
+(the closing line now also names the size and the network and console text).
 
 **What is removed before anything is shared**, at every size, through the
 redaction in `ct_core` (`redact_har`, `redact_console`, `redact`):
 
 - the values of credential and session headers (`Authorization`, `Cookie`,
-  `Set-Cookie`, anything with token, secret, password, API key, session, CSRF
-  or XSRF in its name) and every cookie value;
-- query, form and JSON fields with secret names (`password`, `token`,
-  `api_key`, ...), user names and passwords in URLs, and known secret
-  signatures (`Bearer ...`, `sk-...`, `ghp_...`, `AKIA...`, private keys) in
-  any text;
+  `Set-Cookie`, anything with auth, token, secret, password, API key, session,
+  CSRF or XSRF in its name, such as `X-Auth-Key`) and every cookie value;
+- query, form, multipart and JSON fields with secret names (`password`,
+  `passwd`, `token`, `api_key`, names with session, CSRF, XSRF or auth in them,
+  `sid`, `pin`, `pwd`, `pass`, `passcode`), in request and response bodies; the
+  value of an HTML `<input>` with such a name (a hidden `csrf_token`); user
+  names and passwords in URLs; and known secret signatures (`Bearer ...`,
+  `sk-...`, `ghp_...`, `AKIA...`, private keys) and `password=...`-style text
+  in any text;
 - every value found that way (of 8 characters or more) wherever else it
-  appears: a session ID a page echoes in its body or prints to the console is
-  removed there too;
+  appears: a session ID a page echoes in its body, or a token a login API
+  returned that the page prints to the console, is removed there too; a cookie
+  value counts also without its quotes and URL-decoded;
 - text typed into the page (`fill` values of 3 characters or more), also where
-  a request or a page echoes it, shown as `<entered text>`;
+  a request or a page echoes it, as typed or percent-encoded (a form POST sends
+  `Typed+Person+Name`), shown as `<entered text>`;
 - the project and home folders and other local paths, as before;
 - names from `--redact-key` and patterns from `--redact-pattern`.
 
-Bodies are cut after redaction. Binary bodies are never included. A capture
+Bodies and console messages are cut after redaction and after entered text is
+masked, so no part of a removed value is left at the cut. Binary bodies are
+never included. A capture
 file that is missing, unreadable or no longer has the hash the run recorded
 is not shown ("not shown (missing, unreadable or changed since the run)").
 The export still refuses to write a report in which a known secret signature
@@ -144,6 +153,12 @@ value, can be missed. Review the report before sharing it, more so at `full`.
 - Synthetic secrets in headers, cookies, query strings, JSON and form bodies,
   URL credentials, an echoed session ID, console messages and an exception:
   none appears in any report size, and each size holds what the table says.
+  Also: a login API's token printed to the console, multipart fields (also in
+  a body stored cut), `X-Auth` headers, a quoted cookie echoed in a page, a
+  JSON `sessionId`, a hidden `csrf_token` input, `passwd=` text, `value_env`
+  values with special characters in an ordinarily named form field and a JSON
+  body (stored files and every report size), and entered text sent
+  percent-encoded or falling at the cut of a body or a console message.
 - `ct.py note` (accepted and refused targets, symlinks, redaction, the
   unchanged `summary.json`), the `add_note` MCP tool over stdio, and the
   dashboard's timeline.

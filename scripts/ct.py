@@ -929,7 +929,7 @@ def export_browser_run(root, args):
     flows = report.get('flows') if isinstance(report, dict) else None
     if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
         raise ValueError('summary.json is not a quick-check summary (no flows list)')
-    from ct_quick import describe_step, merge_timeline, describe_marker, read_notes, capture_line
+    from ct_quick import describe_step, merge_timeline, describe_marker, read_notes, capture_line, encoded_forms
     from ct_core import redact_har, redact_console, har_secret_values
     size = REPORT_SIZES[args.size]
     keys = tuple(k.lower() for k in args.redact_key)
@@ -1051,12 +1051,14 @@ def export_browser_run(root, args):
                     yield ' '.join(step['value'].split())
                 yield from typed(step.get('steps'))
     entered = sorted({v for f in flows for v in typed(f.get('steps')) if len(v) >= 3}, key=len, reverse=True)
+    # Also as a request or page carries it (a form POST sends it percent-encoded); applied before a body is cut.
+    entered_masks = [(re.compile(encoded_forms(v)), '<entered text>') for v in entered]
 
     def captured_text(value, paths=True):
         """Text the app sent or logged: what was typed into the page is <entered text> there too."""
         text = ' '.join(str(value).split())
-        for value in entered:
-            text = text.replace(value, '<entered text>')
+        for pattern, replacement in entered_masks:
+            text = pattern.sub(replacement, text)
         return clean(text, paths=paths)
 
     def code(text):
@@ -1074,7 +1076,7 @@ def export_browser_run(root, args):
                 lines.append(f'   - {kind} capture: not shown (missing, unreadable or changed since the run)')
         if har is not None and size['network'] != 'none':
             try:
-                shared = redact_har(har, keys, patterns, size['body'])
+                shared = redact_har(har, keys, patterns, size['body'], entered_masks)
             except ValueError:
                 shared = {'log': {'entries': []}}
                 lines.append('   - Network capture: not a HAR file; not shown')
@@ -1107,7 +1109,7 @@ def export_browser_run(root, args):
                             lines.append(f'     - {label} ({clean(holder.get("mimeType") or "unknown type")}){cut}: '
                                          f'{code(captured_text(holder["text"]))}')
         if console is not None and size['console'] != 'none':
-            messages = redact_console(console, keys, patterns, size['text'])
+            messages = redact_console(console, keys, patterns, size['text'], entered_masks)
             if size['console'] == 'errors':
                 messages = [m for m in messages if m.get('type') in ('error', 'exception')]
             for message in messages:

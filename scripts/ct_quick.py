@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import fnmatch
+import functools
 import hashlib
 import html
 import json
@@ -484,17 +485,36 @@ def secret_names(config):
 
 
 def redact(value, secrets):
-    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}."""
+    """value with every secret string replaced, through lists and dicts, also where a request or a page carries it
+    percent-encoded (a form POST), JSON-escaped or HTML-escaped. secrets: {env name: value}."""
     if isinstance(value, str):
         for name, secret in secrets.items():
             if secret:
-                value = value.replace(secret, f'<value of {name}>')
+                value = _secret_form(secret).sub(lambda _, name=name: f'<value of {name}>', value)
         return value
     if isinstance(value, list):
         return [redact(v, secrets) for v in value]
     if isinstance(value, dict):
         return {k: redact(v, secrets) for k, v in value.items()}
     return value
+
+
+def encoded_forms(value):
+    """A regular expression that finds value as written and as a browser or an app passes it on: percent-encoded
+    (either hex case; a space also as +), JSON-escaped and HTML-escaped."""
+    chars = []
+    for ch in value:
+        forms = [re.escape(ch), '(?i:' + ''.join(f'%{b:02X}' for b in ch.encode('utf-8')) + ')']
+        if ch == ' ':
+            forms.append(r'\+')
+        chars.append('(?:' + '|'.join(forms) + ')')
+    escaped = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], html.escape(value)} - {value}
+    return '|'.join([''.join(chars)] + [re.escape(v) for v in sorted(escaped, key=len, reverse=True)])
+
+
+@functools.lru_cache(maxsize=64)
+def _secret_form(secret):
+    return re.compile(encoded_forms(secret))
 
 
 def flow_sessions(flow):

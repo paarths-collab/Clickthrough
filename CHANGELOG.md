@@ -50,10 +50,14 @@ failures); all are hashed in `summary.json` and in a `ct.py run` receipt, and
 agent's note to a run's timeline without changing any result. `report.html`,
 the dashboard and `ct.py export --from-browser-run` show the timeline with its
 notes. The export takes `--size full|standard|compact|minimal` (default
-`standard`, which for an older result is the report it wrote before); network
-and console text goes through the `ct_core` redaction first, which removes
-credential headers, every cookie value, secret fields and every such value
-wherever else it appears, and bodies are cut per size. Ideas only from an
+`standard`, which for an older result has the same content as the report it
+wrote before); network and console text goes through the `ct_core` redaction
+first, which removes credential headers, every cookie value, secret fields
+(JSON, form and multipart fields of requests and responses, and secret-named
+HTML inputs) and every such value wherever else it appears; text typed into the
+page is masked, also URL-encoded, before bodies and messages are cut per size.
+`value_env` values are replaced in the stored files also where a request
+carries them URL-encoded or JSON-escaped. Ideas only from an
 outside session recorder; no code was copied.
 
 ## 2.0.0 (unreleased)
