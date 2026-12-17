@@ -33,7 +33,8 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ct_core import (GENERATED, SUPPORT_DIRS, SUPPORT_SKIPPED, identity, left_out_of_product, local_file,  # noqa: E402
-                     pycache_name, read_registry, redact, resolve_named, runner_problem)
+                     pycache_name, read_registry, redact, resolve_named, runner_problem,
+                     command_dotdot_problem)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -206,9 +207,10 @@ def named_paths(project):
     and comes back mapped to where it lands), every link followed on the way, and every path on the way that
     HEAD records as a link (committed_links: one since removed or replaced by a folder), which must all be
     committed as they are (differs_from_head). `problems` lists, as "name (reason)", each name that cannot be
-    resolved inside the project, that leads into .git, or a test_file with a '..' after a link, which a test
-    runner reads as text and so runs another file than the resolver names (ct_core.runner_problem): a verdict
-    cannot be shown to rest on committed files, so none is posted as a pass (mismatches)."""
+    resolved inside the project, that leads into .git, or that has a '..' after a link, which a test runner
+    reads as text and so may run another file than the resolver names (ct_core.runner_problem), and each
+    receipt whose recorded command has such a word (ct_core.command_dotdot_problem): a verdict cannot be shown
+    to rest on committed files, so none is posted as a pass (mismatches)."""
     try:
         import yaml
     except ImportError:
@@ -232,10 +234,11 @@ def named_paths(project):
     def add(name, test=False):
         if name is None or name == "":
             return   # nothing named: the checker reports a flow without a test
-        if test and runner_problem(project, name):
+        if runner_problem(project, name):
             # Node, pytest and Go read a test's name as text: a link followed by '..' runs another file than
-            # the one compared here (and the one ct.py run hashes).
+            # the one compared here (and the one ct.py run hashes). Refused for every name, as resolve_named does.
             refuse(name, runner_problem(project, name))
+            return
         try:
             where = resolve_named(project, name)
         except ValueError as exc:
@@ -272,9 +275,13 @@ def named_paths(project):
             if i != len(texts) - 1 or not result:
                 continue   # receipts are read from the registry checked out only
             try:
-                imports = json.loads(local_file(project, result).read_text()).get("test_imports")
+                receipt = json.loads(local_file(project, result).read_text())
+                imports = receipt.get("test_imports")
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
+            if command_dotdot_problem(project, receipt.get("command")):
+                # The runner read a word of the command as text, the gate through a link: what ran is unknown.
+                refuse(result, "its command: %s" % command_dotdot_problem(project, receipt.get("command")))
             for name in imports if isinstance(imports, dict) else ():
                 add(name)
     return found | committed_links(project, steps - found), problems
@@ -346,10 +353,46 @@ def resolved_files(project, name):
     return found
 
 
-def differs_from_head(project, names):
+def same_as_head(project, name, blob, product=False):
+    """Whether the file `name` on disk, whose raw bytes are not the blob HEAD records (`blob`: differs_from_head
+    hashes them with `git hash-object --no-filters`), holds it all the same: when the path has no `filter`
+    driver, its bytes are what a checkout of HEAD writes (`git cat-file --filters`: the built-in line ending
+    and `ident` conversions, which cannot turn one content into another). A `filter` driver is a program the
+    local configuration names: its output is not taken as the committed content, except for a product file
+    (`product`), compared as `git status` does."""
+    code, attrs = git(project, "check-attr", "-z", "filter", "--", name)
+    values = attrs.split("\0")
+    if code != 0 or len(values) < 3:
+        raise Refusal("`git check-attr` failed, so it is unknown whether the tree matches HEAD.")
+    if values[2] not in ("unspecified", "unset"):
+        if not product:
+            return False
+        code, out = git(project, "hash-object", "--", name)
+        if code != 0 or len(out.split()) != 1:
+            raise Refusal("`git hash-object` failed, so it is unknown whether the tree matches HEAD.")
+        return out.split()[0] == blob
+    code, prefix = git(project, "rev-parse", "--show-prefix")   # --path is from the repository's top
+    if code != 0:
+        raise Refusal("`git rev-parse` failed, so it is unknown whether the tree matches HEAD.")
+    prefix = prefix[:-1] if prefix.endswith("\n") else prefix
+    code, checkout = git(project, "cat-file", "--filters", "--path=" + prefix + name, blob)
+    if code != 0:
+        raise Refusal("`git cat-file` failed, so it is unknown whether the tree matches HEAD.")
+    try:
+        with open(os.path.join(project, name), "rb") as handle:
+            return handle.read() == checkout.encode("utf-8", "surrogateescape")
+    except OSError:
+        return False
+
+
+def differs_from_head(project, names, product=frozenset()):
     """Which of `names` (project-relative files) differ from HEAD, read from the disk: whatever Git's status
     shows or hides (an ignored file, one marked skip-worktree or assume-unchanged). A file on one side only
-    differs; a link is compared by its target; a file is hashed with Git's own filters (line endings).
+    differs; a link is compared by its target. A file is compared by its raw bytes (same_as_head): it matches
+    when they are the committed blob, or what a checkout of HEAD writes with Git's built-in conversions (line
+    endings, `ident`), never through a clean filter, which could hide an edit (`ident` cleans any text inside
+    `$Id: ... $` to `$Id$`). A file with a `filter` driver differs unless its bytes are the blob, except one of
+    `product` (a product file, which Git LFS keeps as a pointer): that is compared through its filter.
     A path that is, or lies under, a link also differs when what the link leads to differs from HEAD (the file,
     or any file in the folder, read through the link), or when it leads outside the project."""
     names = sorted(set(names))
@@ -389,11 +432,12 @@ def differs_from_head(project, names):
         elif name in head or os.path.exists(path):
             changed.append(name)
     if plain:
-        code, out = git(project, "hash-object", "--", *plain)
+        code, out = git(project, "hash-object", "--no-filters", "--", *plain)
         hashes = out.split()
         if code != 0 or len(hashes) != len(plain):
             raise Refusal("`git hash-object` failed, so it is unknown whether the tree matches HEAD.")
-        changed += [name for name, blob in zip(plain, hashes) if blob != head[name][1]]
+        changed += [name for name, raw in zip(plain, hashes) if raw != head[name][1]
+                    and not same_as_head(project, name, head[name][1], name in product)]
     for name in linked:
         if name in changed:
             continue
@@ -443,8 +487,11 @@ def hidden_changes(project):
     dependency trees or the local test values: ignored_skipped, LOCAL_ONLY) and committed links there (what they lead to: differs_from_head) when
     they differ from HEAD; flows.yaml when its policy changed; and any tracked file marked
     skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD, or that is missing
-    from disk (except a skip-worktree file a sparse checkout leaves out that no verdict rests on: sparse_policy)."""
-    check = set(POLICY_FILES) | named_policy_files(project)
+    from disk (except a skip-worktree file a sparse checkout leaves out that no verdict rests on: sparse_policy);
+    and any tracked file with the `ident` attribute whose bytes differ from HEAD's (`git status` cleans an edit
+    inside `$Id: ... $` away). Contents are compared by their bytes (differs_from_head, same_as_head)."""
+    named = named_policy_files(project)
+    check = set(POLICY_FILES) | named
     folders = list(SUPPORT_DIRS) + [f.rstrip("/") for f in POLICY_FOLDERS]
     code, ignored = git(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *folders)
     if code != 0:
@@ -471,7 +518,15 @@ def hidden_changes(project):
         assume_only = tag.islower() and tag != "s"   # assume-unchanged without skip-worktree: never sparse
         if os.path.lexists(os.path.join(project, name)) or assume_only or not sparse or sparse_policy(name, check):
             check.add(name)
-    changed = differs_from_head(project, check)
+    # `git status` compares through clean filters: with `ident`, an edit inside `$Id: ... $` cleans away. Every
+    # tracked file with that attribute (committed or local, .git/info/attributes) is compared by its bytes.
+    code, idents = git(project, "ls-files", "-z", "--cached", "--", ":(attr:ident)")
+    if code != 0:
+        raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
+    # (A deleted one `git status` shows; one a sparse checkout leaves off the disk is not compared.)
+    check |= {name for name in idents.split("\0") if name and os.path.lexists(os.path.join(project, name))}
+    product = {name for name in check if not sparse_policy(name, named)}
+    changed = differs_from_head(project, check, product)
     if registry_policy_changed(project) and os.path.lexists(os.path.join(project, REGISTRY)):
         changed.append(REGISTRY)
     return changed

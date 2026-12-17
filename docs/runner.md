@@ -272,6 +272,14 @@ Everything else leaves the command unbound, including:
   an option;
 - a reporter given as a path, which is code the runner loads.
 
+A command with a path word (or an `--option=value` value) that has a `..`
+after a link, such as `node .claude/a/../t.spec.js` where `.claude/a` is a
+link, is not run at all: `ct.py run` refuses it before anything starts, and a
+receipt that records one is not bound. Node, pytest and Go drop `a/..` as text
+and open another file than the one the kernel, and so the gate, reaches
+through the link. A flow's `test_file`, case card or trace rules file named
+that way is refused the same way. Name the path without the link and `..`.
+
 `ct.py run` also does not bind a run when its own environment sets a variable
 that loads other code before the test, or changes what it checks: `BASH_ENV`,
 `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,

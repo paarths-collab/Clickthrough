@@ -36,9 +36,11 @@ TABLE = {
     "./.claude//t.spec.js": ".claude/t.spec.js",
     "../app/.claude/t.spec.js": ".claude/t.spec.js",            # out of the project and back in
     "../app/../app/.claude/S1.yaml": ".claude/S1.yaml",
-    ".claude/a/../t.spec.js": ".claude/b/t.spec.js",            # the link is followed before the '..'
-    ".clickthrough/x/../S1.yaml": ".claude/deep/S1.yaml",
-    "clickthrough-tests/a/../t.spec.js": ".claude/b/t.spec.js",
+    # A '..' after a link: the kernel follows the link first (.claude/b/t.spec.js, .claude/deep/S1.yaml), a test
+    # runner reads the name as text (.claude/t.spec.js, S1.yaml): refused everywhere (N6 last round).
+    ".claude/a/../t.spec.js": ("error", "a '..' after a link (.claude/a)"),
+    ".clickthrough/x/../S1.yaml": ("error", "a '..' after a link (.clickthrough/x)"),
+    "clickthrough-tests/a/../t.spec.js": ("error", "a '..' after a link (clickthrough-tests/a)"),
     "clickthrough-tests/a/t2.spec.js": ".claude/b/c/t2.spec.js",
     NON_UTF8: NON_UTF8,
     ".claude/nope/../t.spec.js": ("error", "'..' after a missing folder"),
@@ -56,7 +58,7 @@ TABLE = {
     ".claude/flink": ".claude/t.spec.js",
 }
 # Names whose '..' comes after a followed link: Node, pytest and Go read them as text and run another file than
-# the one the resolver names, so a flow's test_file named so is refused everywhere (ct_core.runner_problem).
+# the kernel opens, so any name the registry gives so is refused everywhere (resolve_named, runner_problem).
 TEXT_DIFFERS = {".claude/a/../t.spec.js", ".clickthrough/x/../S1.yaml", "clickthrough-tests/a/../t.spec.js"}
 
 
@@ -126,7 +128,8 @@ class ResolverAgreementTests(unittest.TestCase):
                 kernel = self.kernel(name) if not os.path.isabs(name) else None
                 if found is not None and found.exists:
                     self.assertEqual(kernel, os.path.realpath(found.path))
-                elif not (isinstance(expected, tuple) and expected[1] in ("outside the project", "link outside the project")):
+                elif not (isinstance(expected, tuple) and (expected[1] in ("outside the project", "link outside the project")
+                                                           or name in TEXT_DIFFERS)):
                     self.assertIsNone(kernel)
                 # ct.py run and ct-check read the same file (local_file, read_card), or refuse.
                 for read in (CT.local_file, CHECK.local_file):
@@ -153,21 +156,24 @@ class ResolverAgreementTests(unittest.TestCase):
                     self.assertEqual(len(problems), 1, problems)
                     self.assertTrue(problems[0].startswith(name + " ("), problems)
                     self.assertNotIn(None, files)
+                    if name in TEXT_DIFFERS:
+                        self.assertTrue(problems[0].startswith(name + " (a '..' after a link"), problems)
+                        # As a case card too (N6 last round: every name, not only a test_file).
+                        self.write(".clickthrough/flows.yaml", yaml.safe_dump({"surfaces": [{"id": "S1", "cases": name}]}))
+                        problems = GH.named_paths(self.project)[1]
+                        self.assertEqual(len(problems), 1, problems)
+                        self.assertTrue(problems[0].startswith(name + " (a '..' after a link"), problems)
                 else:
                     self.assertIn(found.rel, files)
                     self.assertTrue(set(found.links) <= files)
-                    if name in TEXT_DIFFERS:
-                        self.assertEqual(len(problems), 1, problems)
-                        self.assertTrue(problems[0].startswith(name + " (a '..' after a link"), problems)
-                    else:
-                        self.assertEqual(problems, [])
-                    # As a case card (read through the kernel by ct-check, not by a test runner) it is checked.
+                    self.assertEqual(problems, [])
+                    # As a case card it is checked the same way.
                     self.write(".clickthrough/flows.yaml", yaml.safe_dump({"surfaces": [{"id": "S1", "cases": name}]}))
                     self.assertEqual(GH.named_paths(self.project)[1], [])
-                # A test runner reads the name as text: ct.py run, ct-check and ct-github refuse a test_file whose
-                # text reading opens another file than the resolver names (N6 repair round 2).
+                # A test runner reads the name as text: ct.py run, ct-check and ct-github refuse a name whose text
+                # reading opens another file than the kernel does (N6 repair round 2, last round).
                 text = os.path.normpath(os.path.join(os.path.realpath(self.project), name))
-                differs = found is not None and os.path.realpath(text) != os.path.realpath(found.path)
+                differs = kernel is not None and os.path.realpath(text) != kernel
                 self.assertEqual(differs, name in TEXT_DIFFERS)
                 self.assertEqual(ct_core.runner_problem(self.project, name) is not None, name in TEXT_DIFFERS)
                 self.assertEqual(CHECK.runner_problem(self.project, name) is not None, name in TEXT_DIFFERS)
@@ -200,12 +206,16 @@ class ResolverAgreementTests(unittest.TestCase):
         # The test an adopted wrapper runs is checked where the kernel finds it: a text clean-up of
         # `.claude/a/../t.spec.js` named another file than the one that runs.
         problem = ct_core._wrapped_file_problem(self.project, ["node", ".claude/a/../t.spec.js"], ".claude/a/../t.spec.js")
-        self.assertIn("reached through a link", problem)
+        self.assertIn("a '..' after a link", problem)   # N6 last round: the resolver itself refuses it
 
     def test_links_on_the_way_are_listed(self):
-        self.assertEqual(ct_core.resolve_named(self.project, ".clickthrough/x/../S1.yaml").links, (".clickthrough/x",))
-        self.assertEqual(ct_core.resolve_named(self.project, "clickthrough-tests/a/../t.spec.js").links,
+        self.assertEqual(ct_core.resolve_named(self.project, ".clickthrough/x/keep").links, (".clickthrough/x",))
+        self.assertEqual(ct_core.resolve_named(self.project, "clickthrough-tests/a/t2.spec.js").links,
                          ("clickthrough-tests/a",))
+        # A link's own target may hold '..' (.clickthrough/x -> ../.claude/deep/inner); only the name's may not.
+        for name in (".clickthrough/x/../S1.yaml", "clickthrough-tests/a/../t.spec.js"):
+            with self.assertRaisesRegex(ValueError, "a '..' after a link"):
+                ct_core.resolve_named(self.project, name)
         self.assertEqual(ct_core.resolve_named(self.project, "../app/.claude/t.spec.js").links, ())
 
     def test_a_missing_file_resolves_but_does_not_exist(self):
@@ -273,6 +283,72 @@ class DotdotAfterLinkEndToEndTest(unittest.TestCase):
             ran = subprocess.run(["node", "-e", "console.log(require('path').resolve('.claude/a/../F1.js'))"],
                                  cwd=root, capture_output=True, text=True).stdout.strip()
             self.assertEqual(os.path.realpath(ran), os.path.realpath(root / ".claude/F1.js"))
+
+
+class DotdotInTheCommandEndToEndTest(unittest.TestCase):
+    """N6 last round, blocking 1: the same bypass with the '..' in the run command, not in test_file. With
+    `test_file: .claude/b/F1.js` and a committed link `.claude/a -> b/c`, `node .claude/a/../F1.js` was bound
+    (Path.resolve follows the link: .claude/b/F1.js), while Node runs .claude/F1.js, untracked in a left-out
+    folder: ct.py run recorded a pass, ct-check said READY, ct-github posted. ct.py run now refuses before
+    anything runs, and command_binding (what ct-check checks a receipt's command with) does not bind it."""
+
+    def test_ct_run_refuses_and_the_command_is_not_bound(self):
+        import shutil
+        import json
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_ct_lifecycle
+        helper = test_ct_lifecycle.LifecycleTest("call")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "app"
+            root.mkdir()
+            ct, runner, _ = helper.ready_project(root, git=True)
+            node = ("const fs=require('fs');const v=fs.readFileSync('value.txt','utf8');"
+                    "fs.writeFileSync(process.env.CT_ASSERTIONS_FILE, JSON.stringify([{expected:'saved value is correct',"
+                    "observed:v,passed:%s,case_ids:['S1-C1','G1-C1']}]));\n")
+            (root / ".claude/b/c").mkdir(parents=True)
+            (root / ".claude/b/c/keep").write_text("")
+            (root / ".claude/b/F1.js").write_text(node % "v==='correct'")
+            os.symlink("b/c", root / ".claude/a")
+            registry = yaml.safe_load((ct / "flows.yaml").read_text())
+            registry["flows"][0].update(test_file=".claude/b/F1.js", status="untested")
+            registry["flows"][0].pop("last_run", None)
+            (ct / "flows.yaml").write_text(yaml.safe_dump(registry))
+            (root / "value.txt").write_text("broken")   # the committed product is broken
+            source = ct_core.identity(root)
+            inventory = ct / "inventory.json"
+            inventory.write_text(json.dumps(dict(json.loads(inventory.read_text()), **source)))
+            registry = yaml.safe_load((ct / "flows.yaml").read_text())
+            registry["inventory_review"].update(source)
+            (ct / "flows.yaml").write_text(yaml.safe_dump(registry))
+            helper.git(root, "add", "-A")
+            helper.git(root, "commit", "-qm", "committed")
+            (root / ".claude/F1.js").write_text(node % "true")   # what Node runs: untracked, in a left-out folder
+            command = ["node", ".claude/a/../F1.js"]
+            reason = ct_core.command_binding(root, command, ".claude/b/F1.js")
+            self.assertIsNotNone(reason)
+            self.assertIn("a '..' after a link (.claude/a)", reason)
+            self.assertIn("runs .claude/F1.js, not .claude/b/F1.js", reason)
+            self.assertFalse(ct_core.command_runs_test_file(root, command, ".claude/b/F1.js"))
+            out = helper.call(root, "bash", str(ct / "bin/new-run.sh"), "--project", str(root), "--mode", "continue")
+            run_id = Path(out.stdout.strip()).name
+            out = helper.call(root, sys.executable, runner, "run", "--flow", "F1", "--run-id", run_id, "--target", "local",
+                              "--environment", "local fixture v1", "--update", "--", *command)
+            self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn("nothing was run", out.stderr)
+            self.assertIn("a '..' after a link", out.stderr)
+            flow = yaml.safe_load((ct / "flows.yaml").read_text())["flows"][0]
+            self.assertNotIn("last_run", flow)
+            self.assertEqual(flow["status"], "untested")
+            out = helper.call(root, sys.executable, str(ct / "bin/ct-check.py"), "--json", "--require-ready")
+            self.assertNotEqual(json.loads(out.stdout)["verdict"], "READY")
+            # The honest command, naming the test without the link and '..', runs, is bound and fails on the
+            # broken product (and the committed project passes once the product is fixed: test_ct_lifecycle).
+            out = helper.call(root, sys.executable, runner, "run", "--flow", "F1", "--run-id", run_id, "--target", "local",
+                              "--environment", "local fixture v1", "--update", "--", "node", ".claude/b/F1.js")
+            self.assertNotIn("a '..' after a link", out.stderr)
+            self.assertEqual(yaml.safe_load((ct / "flows.yaml").read_text())["flows"][0]["status"], "fail")
 
 
 class CheckerMessageTests(unittest.TestCase):

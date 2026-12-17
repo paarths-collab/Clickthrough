@@ -393,7 +393,10 @@ posted on. The script refuses (exit 1, nothing sent) when:
   count unless it is one of the audit files below. Git is asked with
   `core.fsmonitor` off, so a file system monitor that reports nothing changed
   cannot hide an edit, and file names are compared by their bytes, also when
-  they are not UTF-8.
+  they are not UTF-8. A tracked file with the `ident` attribute (from a
+  committed `.gitattributes` or the local `.git/info/attributes`) is compared
+  by its bytes too: `git status` cleans any text inside `$Id: ... $` to
+  `$Id$`, so an edit there does not show.
   Clickthrough's own directories (`.clickthrough/` and the others the product
   fingerprint leaves out) do not count, except for the files the verdict rests on;
 - the audit's own policy differs from HEAD, whether Git shows the change, ignores
@@ -449,13 +452,24 @@ posted on. The script refuses (exit 1, nothing sent) when:
   project (it ends outside it, is absolute, passes through a link outside it,
   has a `..` after a missing folder or a file, or loops), or that leads into
   `.git` (no commit holds what is there), stops the post as well, with the
-  reason. A `test_file` with a `..` after a link (`.claude/a/../t.spec.js`
-  where `.claude/a` is a link) stops the post too: Node, pytest and Go drop
-  `a/..` as text and run another file (`.claude/t.spec.js`) than the one the
-  resolver, the receipt and this check read. `ct.py run` refuses to run such a
-  flow and `ct-check.py` reports it as an error, with the same reason. A name
+  reason. Any of these names with a `..` after a link
+  (`.claude/a/../t.spec.js` where `.claude/a` is a link) stops the post too,
+  whichever file it lands on, and so does a receipt whose recorded command has
+  a word like that (`node .claude/a/../t.spec.js`): Node, pytest and Go drop
+  `a/..` as text and may run another file (`.claude/t.spec.js`) than the one
+  the resolver, the receipt and this check read. `ct.py run` refuses such a
+  flow or command before anything runs, and `ct-check.py` reports the name as
+  an error and does not bind the command, with the same reason. A name
   with anything after a file, even a trailing `/`, names nothing, as the
   kernel reads it;
+
+  Each of these files is compared with HEAD by its bytes on disk, never through
+  a clean filter: it matches when its bytes are the committed blob, or what a
+  checkout of HEAD writes with Git's built-in conversions (line endings,
+  `ident`). An edit inside `$Id: ... $` that `ident` would clean away
+  therefore counts. A file with a `filter` driver (a program the local Git
+  configuration names) counts unless its bytes are the committed blob, since
+  the driver's output is not taken as the committed content;
 
   Commit these with the code they judge. Run output (`.clickthrough/runs/` and
   other files under `.clickthrough/`) still does not count, nor do
@@ -466,6 +480,19 @@ posted on. The script refuses (exit 1, nothing sent) when:
   a different product tree than the one checked out;
 - product files changed while the checker ran;
 - `--sha` names a commit whose tree is not HEAD's tree (or is not in this clone).
+
+Limits of these checks:
+
+- A product file (not one of the audit's files above) with a `filter`
+  driver, such as Git LFS, is compared through that driver, as `git status`
+  compares it: a local driver that rewrites content can hide an edit there.
+- Git's line ending conversions (`text`, `eol`, `core.autocrlf`) are taken
+  as Git takes them: a product file that differs from HEAD only by them does
+  not count, and an audit file matches when it is what a checkout writes.
+- The `..`-after-a-link check reads the words of the command and the names
+  in the registry. A path a runner reads from elsewhere (its configuration
+  file's contents, an environment variable) is not checked this way; such
+  files count only as product or helper content.
 
 `--allow-mismatch` posts anyway, but the status is never `success`, its
 description starts with "Not for this commit: " and the reason, and a check run

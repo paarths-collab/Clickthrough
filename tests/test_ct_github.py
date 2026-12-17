@@ -1041,7 +1041,9 @@ class TreeBindingTests(Fixture):
 
     def test_a_committed_link_is_followed_before_a_later_dotdot(self):
         # N6 final repair, blocking 2: the kernel (and so the checker and the tests) follows a link before the
-        # '..' after it; a text clean-up removed `x/..` and compared another file, or none.
+        # '..' after it; a text clean-up removed `x/..` and compared another file, or none. N6 last round: a
+        # test runner reads a name as text, so any name with a '..' after a link is refused outright; a card
+        # named through the link without '..' is still compared with HEAD through it.
         cases = (
             ("a card through a link in .clickthrough",
              "surfaces:\n- id: S1\n  cases: .clickthrough/x/../S1.yaml\nflows: []\n",
@@ -1052,6 +1054,9 @@ class TreeBindingTests(Fixture):
             ("a test through a link in the tests folder",
              "flows:\n- id: F001\n  test_file: clickthrough-tests/a/../t.spec.js\n  status: pass\n",
              "clickthrough-tests/a", "../.claude/b/c", ".claude/b/t.spec.js"),
+            ("a card through a link in .clickthrough, no '..'",
+             "surfaces:\n- id: S1\n  cases: .clickthrough/x/S1.yaml\nflows: []\n",
+             ".clickthrough/x", "../.claude/deep", ".claude/deep/S1.yaml"),
         )
         for label, registry, link, target, real in cases:
             with self.subTest(label):
@@ -1061,9 +1066,10 @@ class TreeBindingTests(Fixture):
                 self.link(link, target)
                 self.commit_all()
                 self.assertEqual(GH.uncommitted_product_changes(self.project), [])
-                if "test_file" in registry:
-                    # N6 repair round 2: a test runner reads `a/../t.spec.js` as text (.claude/t.spec.js or
-                    # clickthrough-tests/t.spec.js), not the file the gate checks: never posted as a pass.
+                if "/../" in registry:
+                    # N6 repair round 2 and last round: a test runner reads `a/../t.spec.js` as text
+                    # (.claude/t.spec.js or clickthrough-tests/t.spec.js), not the file the gate checks: never
+                    # posted as a pass, whichever name of the registry it is.
                     code, _, err = self.run_main("status")
                     self.assertEqual(code, 1, err)
                     self.assertIn("cannot be checked against this commit", err)
@@ -1083,7 +1089,8 @@ class TreeBindingTests(Fixture):
                 git(self.project, "add", "-A")
                 git(self.project, "commit", "-q", "--allow-empty", "-m", "real file committed again")
                 with self.subTest(label + ", the link retargeted: the same file is read through an uncommitted link"):
-                    self.write(os.path.join(os.path.dirname(real), "other", "keep"), "")
+                    self.write(os.path.join(os.path.dirname(os.path.dirname(real)), "other", os.path.basename(real)),
+                               "cases:\n- id: C1\n")
                     git(self.project, "add", "-A")
                     git(self.project, "commit", "-q", "--allow-empty", "-m", "a sibling folder")
                     self.link(link, os.path.dirname(target) + "/other")
@@ -1091,28 +1098,26 @@ class TreeBindingTests(Fixture):
                     self.reset()
 
     def test_a_committed_link_on_the_way_replaced_by_a_folder_refuses(self):
-        # N6 final repair 2, blocking 1: at HEAD `.claude/a/../S1.yaml` means .claude/b/S1.yaml (the link is
-        # followed first, as ct-check reads a card). With the link replaced by a folder the gate reads
-        # .claude/S1.yaml, committed as it is; `git status` shows the link's deletion only in a folder the
-        # product leaves out. (A test_file named this way is refused outright: a test runner reads it as text.)
-        self.write(".clickthrough/flows.yaml", "surfaces:\n- id: S1\n  cases: .claude/a/../S1.yaml\nflows: []\n")
+        # N6 final repair 2, blocking 1: at HEAD `.claude/a/S1.yaml` means .claude/b/S1.yaml (the link is
+        # followed). With the link replaced by a folder the gate reads .claude/a/S1.yaml, never committed;
+        # `git status` shows the link's deletion only in a folder the product leaves out. (A name with a '..'
+        # after the link is refused outright since the last round: a test runner reads it as text.)
+        self.write(".clickthrough/flows.yaml", "surfaces:\n- id: S1\n  cases: .claude/a/S1.yaml\nflows: []\n")
         self.write(".claude/b/S1.yaml", "cases:\n- id: C1\n")
-        self.write(".claude/b/c/keep", "")
-        self.write(".claude/S1.yaml", "cases: []\n")
-        self.link(".claude/a", "b/c")
+        self.link(".claude/a", "b")
         self.commit_all()
         self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
         os.unlink(os.path.join(self.project, ".claude/a"))
-        self.write(".claude/a/keep", "")
+        self.write(".claude/a/S1.yaml", "cases: []\n")
         self.assertIn(".claude/a", GH.uncommitted_product_changes(self.project))
         code, _, err = self.run_main("status")
         self.assertEqual(code, 1, err)
         self.assertIn("uncommitted changes", err)
         self.reset()
-        os.unlink(os.path.join(self.project, ".claude/a"))   # removed: the '..' then has nothing to leave
+        os.unlink(os.path.join(self.project, ".claude/a"))   # removed: the card is missing, the link deleted
         code, _, err = self.run_main("status")
         self.assertEqual(code, 1, err)
-        self.assertIn("cannot be checked against this commit", err)
+        self.assertIn("uncommitted changes (1 path, e.g. .claude/a)", err)
 
     def test_a_test_file_with_dotdot_after_a_link_is_never_posted_as_a_pass(self):
         # N6 repair round 2: the resolver follows the committed link `.claude/a -> b/c` before the '..', so the
@@ -1138,6 +1143,120 @@ class TreeBindingTests(Fixture):
         self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/b/t.spec.js\n  status: pass\n")
         self.commit_all()
         self.assertEqual(self.run_main("status")[0], 0)
+
+    def test_a_dotdot_after_a_link_in_the_run_command_is_never_posted_as_a_pass(self):
+        # N6 last round, blocking 1: with `test_file: .claude/b/t.spec.js` (no '..'), the command
+        # `node .claude/a/../t.spec.js` was bound (Path.resolve follows the link `.claude/a -> b/c` first and
+        # lands on the test file), while Node drops `a/..` as text and runs .claude/t.spec.js, untracked in a
+        # folder the product leaves out. A receipt recording such a command is refused, as is the command itself.
+        import ct_core
+        self.write(".gitignore", ".clickthrough/runs/\n")
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/b/t.spec.js\n  status: pass\n"
+                   "  last_run: {result: .clickthrough/runs/r1/receipt.json}\n")
+        self.write(".claude/b/t.spec.js", "// the committed test\n")
+        self.write(".claude/b/c/keep", "")
+        self.link(".claude/a", "b/c")
+        self.commit_all()
+        self.write(".claude/t.spec.js", "process.exit(0) // what node runs, never committed\n")
+        for command in (["node", ".claude/a/../t.spec.js"], ["npx", "playwright", "test", ".claude/a/../t.spec.js"],
+                        ["npx", "playwright", "test", "--config=.claude/a/../pw.config.js", ".claude/b/t.spec.js"]):
+            with self.subTest(command=command):
+                reason = ct_core.command_binding(self.project, command, ".claude/b/t.spec.js")
+                self.assertIsNotNone(reason)
+                self.assertIn("a '..' after a link (.claude/a)", reason)
+                self.write(".clickthrough/runs/r1/receipt.json", json.dumps({"command": command, "test_imports": {}}))
+                self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+                problems = GH.named_paths(self.project)[1]
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(".clickthrough/runs/r1/receipt.json (its command:", problems[0])
+                code, out, err = self.run_main("status")
+                self.assertEqual(code, 1, err)
+                self.assertIn("cannot be checked against this commit", err)
+                self.assertNotIn('"state": "success"', out)
+        # The same command naming the test without the link and '..' is bound and posted.
+        self.assertIsNone(ct_core.command_binding(self.project, ["node", ".claude/b/t.spec.js"], ".claude/b/t.spec.js"))
+        self.write(".clickthrough/runs/r1/receipt.json", json.dumps({
+            "command": ["node", ".claude/b/t.spec.js"], "product_sha256": GH.identity(self.project)["product_sha256"]}))
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 0, err)
+
+    def test_any_name_with_a_dotdot_after_a_link_is_refused_even_when_both_readings_agree(self):
+        # N6 last round: a '..' after a link is refused in every name of the registry, not only when the text
+        # and kernel readings are known to land on different files today (here both are .claude/S1.yaml).
+        self.write(".claude/S1.yaml", "cases:\n- id: C1\n")
+        self.write(".claude/b/keep", "")
+        self.link(".claude/a", "b")
+        for registry in ("surfaces:\n- id: S1\n  cases: .claude/a/../S1.yaml\nflows: []\n",
+                         "flows:\n- id: F001\n  test_file: .claude/a/../S1.yaml\n  status: pass\n",
+                         "flows:\n- id: F001\n  test_file: clickthrough-tests/f.spec.js\n  status: pass\n"
+                         "  trace_rules: {rules: .claude/a/../S1.yaml, file: trace.json}\n"):
+            with self.subTest(registry=registry):
+                self.write("clickthrough-tests/f.spec.js", "// test\n")
+                self.write(".clickthrough/flows.yaml", registry)
+                self.commit_all()
+                problems = GH.named_paths(self.project)[1]
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("a '..' after a link (.claude/a)", problems[0])
+                self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_an_edit_hidden_by_the_ident_clean_filter_is_never_posted_as_a_pass(self):
+        # N6 last round, blocking 2: `git hash-object` (and `git status`) clean a file with the `ident` attribute,
+        # turning any text inside `$Id: ... $` into `$Id$`, so an edit there hashed the same as HEAD. Contents
+        # are now compared by their bytes, or with what a checkout of HEAD writes.
+        committed, edited = "/* $Id$ */ expect(total).toBe(30);\n", "/* $Id: */ return; /* $ */ expect(total).toBe(30);\n"
+        # (`git reset --hard` keeps the edited file: its index entry matches HEAD; it is removed by hand.)
+        cases = (("committed .gitattributes, a test in .claude", ".gitattributes", ".claude/t.spec.js"),
+                 ("committed .gitattributes, a test in the tests folder", ".gitattributes", "clickthrough-tests/t.spec.js"),
+                 ("only .git/info/attributes, never committed", ".git/info/attributes", "clickthrough-tests/t.spec.js"))
+        for label, attributes, test in cases:
+            with self.subTest(label):
+                self.write(attributes, "*.js ident\n")
+                self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: %s\n  status: pass\n" % test)
+                self.write(test, committed + "// %s\n" % label)
+                edited_here = edited + "// %s\n" % label
+                self.commit_all()
+                # An honest checkout (Git writes `$Id: <blob> $`) is the committed content: posted.
+                os.remove(os.path.join(self.project, test))
+                git(self.project, "checkout", "--", test)
+                self.assertNotEqual(open(os.path.join(self.project, test)).read(), committed)
+                self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+                self.assertEqual(self.run_main("status")[0], 0)
+                self.write(test, edited_here)
+                git(self.project, "add", "-A")   # `git status` itself sees nothing
+                self.assertEqual(git(self.project, "status", "--porcelain"), "")
+                self.assertIn(test, GH.uncommitted_product_changes(self.project))
+                self.assert_policy_refusal(test)
+                os.remove(os.path.join(self.project, test))
+                self.reset()
+                if attributes.startswith(".git/"):
+                    os.remove(os.path.join(self.project, attributes))
+        with self.subTest("a product file"):
+            self.write(".gitattributes", "*.js ident\n")
+            self.write("src/app.js", "/* $Id$ */ module.exports = 1;\n")
+            self.commit_all()
+            os.remove(os.path.join(self.project, "src/app.js"))
+            git(self.project, "checkout", "--", "src/app.js")
+            self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+            self.write("src/app.js", "/* $Id: */ module.exports = 2; /* $ */ module.exports = 1;\n")
+            git(self.project, "add", "-A")
+            self.assertEqual(git(self.project, "status", "--porcelain"), "")
+            self.assertIn("src/app.js", GH.uncommitted_product_changes(self.project))
+            self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_a_filter_driver_does_not_vouch_for_a_test(self):
+        # N6 last round: a `filter` driver is a program local configuration names; its clean output is not
+        # taken as the committed content of a file a verdict rests on (only raw bytes equal to HEAD's are).
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/t.spec.js\n  status: pass\n")
+        self.write("clickthrough-tests/t.spec.js", "expect(total).toBe(30);\n")
+        self.commit_all()
+        self.write(".git/info/attributes", "*.js filter=hide\n")
+        git(self.project, "config", "filter.hide.clean", "sed -e 's/^process.exit(0); //'")
+        self.assertEqual(self.run_main("status")[0], 0)   # unchanged bytes: posted
+        self.write("clickthrough-tests/t.spec.js", "process.exit(0); expect(total).toBe(30);\n")
+        git(self.project, "add", "-A")
+        self.assertEqual(git(self.project, "status", "--porcelain"), "")
+        self.assertIn("clickthrough-tests/t.spec.js", GH.uncommitted_product_changes(self.project))
+        self.assertEqual(self.run_main("status")[0], 1)
 
     def test_a_named_path_that_leads_into_git_is_never_posted_as_a_pass(self):
         # N6 final repair 2, blocking 1 (helpers): a committed link into .git leads to a file no commit holds.
@@ -1180,10 +1299,19 @@ class TreeBindingTests(Fixture):
                 self.commit_all()
                 self.write(".claude/b/h.js", "module.exports = () => true; // never committed\n")
                 imports = ct_core.test_imports(self.project, name)
-                self.assertEqual(list(imports["files"]), [".claude/b/h.js"])
-                self.write(".clickthrough/runs/r1/receipt.json", json.dumps({"test_imports": imports["files"]}))
-                self.assertIn(".claude/b/h.js", GH.uncommitted_product_changes(self.project))
-                self.assertEqual(self.run_main("status")[0], 1)
+                if "/../" in name:
+                    # N6 last round: a '..' after a link is refused by the resolver: nothing is followed, and
+                    # ct-github refuses the name itself.
+                    self.assertEqual(imports["files"], {})
+                    self.assertEqual([u["path"] for u in imports["unresolved"]], [name])
+                    code, _, err = self.run_main("status")
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("a '..' after a link", err)
+                else:
+                    self.assertEqual(list(imports["files"]), [".claude/b/h.js"])
+                    self.write(".clickthrough/runs/r1/receipt.json", json.dumps({"test_imports": imports["files"]}))
+                    self.assertIn(".claude/b/h.js", GH.uncommitted_product_changes(self.project))
+                    self.assertEqual(self.run_main("status")[0], 1)
                 self.reset()
                 git(self.project, "rm", "-rq", "--cached", ".")
                 for entry in os.listdir(self.project):

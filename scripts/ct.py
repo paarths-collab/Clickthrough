@@ -52,7 +52,7 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, resolve_named, runner_problem, SECRET_TEXT, ARTIFACT_TYPES,
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, resolve_named, runner_problem, command_dotdot_problem, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
@@ -497,6 +497,9 @@ def main():
                          f'ct.py run --flow {args.flow} ... -- python3 clickthrough-tests/{args.flow}.py')
     if args.timeout <= 0:
         raise ValueError('--timeout must be a positive number of seconds')
+    if command_dotdot_problem(root, command):
+        # The runner would read the word as text, the gate through the link: refused before anything runs.
+        raise ValueError(f'{args.flow}: nothing was run: {command_dotdot_problem(root, command)}')
     preflight(root, registry, args)
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:

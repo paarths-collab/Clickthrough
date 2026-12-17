@@ -136,7 +136,8 @@ def resolve_named(root, relative):
             or os.path.isabs(relative):
         raise ValueError('expected a project-relative file path')
     base = os.path.realpath(root)
-    current, pending, links, hops, broken = base, relative.split('/')[::-1], [], 0, False
+    # Each part pending is (part, True when it is the name's own, False when it comes from a link's target).
+    current, pending, links, hops, broken = base, [(p, True) for p in relative.split('/')[::-1]], [], 0, False
     steps = []
 
     def step(path):
@@ -144,12 +145,17 @@ def resolve_named(root, relative):
         if where not in (None, '.') and where not in steps:
             steps.append(where)
     if os.sep != '/':
-        pending = [q for p in pending for q in p.split(os.sep)[::-1]]
+        pending = [(q, own) for p, own in pending for q in p.split(os.sep)[::-1]]
     while pending:
-        part = pending.pop()
+        part, own = pending.pop()
         if part in ('', '.'):
             continue
         if part == '..':
+            if own and links:
+                # A test runner (Node, pytest, Go) reads the name as text and drops 'link/..'; the kernel follows
+                # the link first. Whichever file each lands on, the name is not read one way: refused.
+                raise ValueError(f"a '..' after a link ({links[-1]}): a test runner reads the name as text, the "
+                                 f"gate follows the link; name the path without the link and '..': {relative}")
             if broken:
                 raise ValueError(f"'..' after a missing folder or a file: {relative}")
             current = os.path.dirname(current)
@@ -180,7 +186,7 @@ def resolve_named(root, relative):
             links.append(where)
             if os.path.isabs(target):
                 current = os.path.abspath(os.sep) if os.sep == '/' else os.path.splitdrive(target)[0] + os.sep
-            pending += [q for p in target.split('/') for q in p.split(os.sep)][::-1]
+            pending += [(q, False) for p in target.split('/') for q in p.split(os.sep)][::-1]
             continue
         # Anything after a file, even a trailing '/' or '/.', is refused by the kernel (ENOTDIR): nothing there.
         current, broken = candidate, not stat.S_ISDIR(mode) and bool(pending)
@@ -192,26 +198,57 @@ def resolve_named(root, relative):
     return NamedPath(current, rel, links, not broken and os.path.lexists(current), steps)
 
 
-def runner_problem(root, relative):
-    """Why a test runner would run another file than the one resolve_named names for `relative` (a flow's
-    test_file), or None. Node (path.resolve), pytest (abspath) and Go (filepath.Clean) drop `x/..` from the name
-    as text before they open it, while the kernel, and so resolve_named, ct.py run's hash and ct-check, follow
-    a link `x` first: with a link followed by '..' the gate would bind and check one file while another runs.
-    Such a name is refused (fail closed). A name that cannot be resolved is named_problem's to report."""
-    if not isinstance(relative, str) or '..' not in relative.replace(os.sep, '/').split('/'):
+def link_dotdot_problem(root, word):
+    """Why a path (a name the registry gives, or a word of a run command, relative to the project or absolute)
+    may be read as two different files, or None: it has a '..' after a part that is a link. Node
+    (path.resolve), pytest (abspath) and Go (filepath.Clean) drop `link/..` as text before they open the name,
+    while the kernel, and so resolve_named, ct.py run's hash and ct-check, follow the link first. Refused
+    whichever file each lands on (fail closed); also when the two readings land on different files without a
+    link the walk can see."""
+    if not isinstance(word, str) or '\0' in word:
         return None
-    try:
-        found = resolve_named(root, relative)
-    except ValueError:
+    parts = word.replace(os.sep, '/').split('/')
+    if '..' not in parts:
         return None
     base = os.path.realpath(root)
-    textual = os.path.realpath(os.path.normpath(os.path.join(base, relative)))
-    if textual == os.path.realpath(found.path):
+    try:
+        textual = os.path.realpath(os.path.normpath(os.path.join(base, word)))
+        kernel = os.path.realpath(os.path.join(base, word))
+    except (OSError, ValueError):
+        textual = kernel = None
+
+    def shown(path):
+        where = _within(base, path)
+        return path if where in (None, '.') else where
+    runs = (', runs %s, not %s, the file the gate checks' % (shown(textual), shown(kernel))
+            if textual != kernel else '')
+    last = max(i for i, part in enumerate(parts) if part == '..')
+    for i in range(last):
+        if parts[i] in ('', '.', '..'):
+            continue
+        prefix = os.path.join(base, '/'.join(parts[:i + 1]) or '/')
+        try:
+            linked = os.path.islink(prefix)
+        except (OSError, ValueError):
+            linked = False
+        if linked:
+            return ("a '..' after a link (%s): a test runner (Node, pytest, Go) reads the name as text%s, while "
+                    "the gate follows the link first; name the path without the link and '..'"
+                    % (shown(os.path.abspath(prefix)), runs or " and drops 'link/..'"))
+    if runs:
+        return ("a '..' read as text by a test runner (Node, pytest, Go)%s; name the path without the '..'" % runs)
+    return None
+
+
+def runner_problem(root, relative):
+    """Why a test runner would run another file than the one resolve_named names for `relative` (a flow's
+    test_file, or any other name the registry gives), or None: a '..' after a link (link_dotdot_problem). Node,
+    pytest and Go drop `x/..` from the name as text before they open it, while the kernel, and so
+    resolve_named, ct.py run's hash and ct-check, follow a link `x` first: the gate would bind and check one
+    file while another runs. Such a name is refused (fail closed); resolve_named refuses it too."""
+    if not isinstance(relative, str):
         return None
-    shown = _within(base, textual)
-    return ("a '..' after a link: a test runner (Node, pytest, Go) reads the name as text and runs %s, not %s, "
-            "the file the gate checks; name the test file without the link and '..'"
-            % (shown if shown not in (None, '.') else textual, found.rel))
+    return link_dotdot_problem(root, relative)
 
 
 def named_problem(root, relative, need_file=False):
@@ -1357,6 +1394,22 @@ RUNNER_SPECS = {
 }
 
 
+def command_dotdot_problem(root, command):
+    """Why a word of a run command (or the value of an `--option=value` or `NAME=value` word) is a path with a
+    '..' after a link (link_dotdot_problem), or None. The runner reads such a name as text and may run another
+    file than the one the gate binds and hashes: the whole command is refused, whatever runs it."""
+    if not isinstance(command, list):
+        return None
+    for word in command:
+        if not isinstance(word, str):
+            continue
+        for value in (word, word.partition('=')[2]):
+            problem = link_dotdot_problem(root, value) if value else None
+            if problem:
+                return f'{word!r}: {problem}'
+    return None
+
+
 def command_names_file(root, command, test_file):
     """Whether a word of a recorded command is the flow's test file, bound or not: an unbound command that names
     it needs a change of option or shape, not the file named."""
@@ -1410,6 +1463,9 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
     if not isinstance(test_file, str) or not test_file:
         return 'the flow names no test_file'
     root = Path(root).resolve()
+    dotdot = command_dotdot_problem(root, command)
+    if dotdot:
+        return dotdot
 
     def path_problem(word):
         """A program given with a path is not bound, unless it is the interpreter running ct.py."""
