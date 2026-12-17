@@ -870,15 +870,28 @@ environment variable values (`NAME=value`, and the values set in the
 environment export runs in: a value of a variable named like a credential,
 such as `PGPASSWORD`, however short, and of a variable holding a URL, such as
 a webhook, everything after its scheme and host, shown as
-`https://hooks.example.com/<redacted>`), `Authorization` headers, cookies,
+`https://hooks.example.com/<redacted>`, in any spelling: every URL on the same
+host, whatever its letter case, port, slashes or trailing `/`, loses its path
+and parameters (on a loopback host such as `localhost`, only on the same
+port), and the URL's path alone (`POST /<redacted>`), its password and its
+long path segments go wherever they stand), `Authorization` headers, cookies,
 API keys, session tokens, passwords and other credential fields (also
 `pass=VALUE`, a `Basic` credential with or without its `Authorization` label,
 and values written with a space, as in `--password VALUE`, `api_key VALUE` or
-`X-Api-Key VALUE` when the value holds a digit, `password is VALUE` whatever
-it holds unless it describes the field, such as `password is required`,
-`curl -u user:pass` and `-pVALUE`), a one-time token after a reset, verify or
-invite step in any path, not only in a URL (`GET /reset/<redacted>`,
-`POST /api/verify-email/<redacted>`), payment card numbers (digits that pass
+`X-Api-Key VALUE` when the value holds a digit, `curl -u user:pass` and
+`-pVALUE`), a secret said in a sentence (after `password`, `passcode`, `pw`,
+`pin`, `secret`, `token` or `key`, the next word that is not a common word of
+a message, quoted or not and whatever its letters, with the plain lowercase
+words straight after it as a passphrase: `Your password is now <redacted>`,
+`password changed to <redacted>`, `password is '<redacted>'`, unless a word
+describing it comes first, as in `password is required` or `the token
+expired`), every path segment after a sensitive step (`reset`, `verify`,
+`invite`, `token`, `auth`, `magic`, `confirm`, `unsubscribe`, `share`,
+`download`, also joined as in `verify-email` or `password_resets`, and `/s/`,
+`/t/`) in any path, not only in a URL, whatever its letters and however many
+segments it takes (`GET /reset/<redacted>`, `GET /verify-email/<redacted>`
+for `/verify-email/42/abcdef`), except a single landing word of the product
+(`/verify-email/success`, `/invite/accept`, `/tokens/new`), payment card numbers (digits that pass
 the card checksum, also a JSON number), text the
 project's quick
 check journeys type or choose (from `clickthrough.json`) and values echoed by
@@ -886,21 +899,36 @@ check journeys type or choose (from `clickthrough.json`) and values echoed by
 parameter value except paging and sorting (`page`, `limit`, `sort`, ...), email
 addresses, and inline `data:` images. It prints what it removed, by class, with
 `review_required`: a person must review the copy before sharing it.
-In a JSON or JSONL file the value of every key that names a credential
-(`password`, `pass`, `token`, `secret`, `authorization`, `cookie`, `api_key`,
-`auth`, `session`, `sessionid`, `sid`, `csrf`, `jwt`, `credentials`,
-`private_key`, `bearer`), a card, identity or one-time code field (`card`,
-`card_number`, `cc_number`, `cvv`, `cvc`, `ssn`, `otp`, `pin`), or an
-environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env` or
-`environment`) is masked whole. So is every other value of an object whose
-`name`, `key`, `field`, `header`, `param`, `variable` or `label` is such a
-name, in any pair shape: `{"name": "Cookie", "value": ...}` (how a HAR stores
-headers), `{"key": "X-Session-Key", "value": ...}` (Postman) or
-`{"field": "password", "value": ...}`; when that name only mentions one
-(`"Reset password"`), or a form control's `type`, `id`, `selector` or `label`
-names one (`{"type": "password", "value": ...}`, `"#password"`, `"API key"`),
-its `value` is masked, and so is the second item of a two-item list whose
-first names one (`["X-Session-Key", ...]`). The same pair shapes written as
+One list of credential names is used by every rule, in text fields
+(`password=...`), JSON keys, pair shapes and command options: `password`,
+`passwd`, `pwd`, `pw`, `passphrase`, `passcode`, `pass`, `secret`, `token`,
+`api_key`, `access_key`, `private_key`, `auth`, `authorization`, `bearer`,
+`cookie`, `session`, `sessionid`, `PHPSESSID`, `JSESSIONID`, `sid`, `csrf`,
+`xsrf`, `jwt`, `credentials`, `card`, `card_number`, `cc_number`, `cvv`, `cvc`,
+`otp`, `pin` and `ssn`, also joined to other words (`X-Session-Key`,
+`db_pass`). In a JSON or JSONL file the value of every key that is such a name,
+or an environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env`
+or `environment`), is masked whole. Shareable JSON is default-deny for pair
+shapes: in any object where a member's value, under any key, names a
+credential, every other value of that object is masked whole, whatever the
+pair shape (`{"name": "Cookie", "value": ...}` as a HAR stores headers,
+`{"key": "X-Session-Key", "value": ...}` as Postman does,
+`{"paramName": "token", "paramValue": ...}`, `{"attribute": "password",
+...}`, `{"type": "password", "text": ...}`, `{"name": "Api Key", "data":
+...}`, `{"selector": "#password", ...}`, and a name held in a small object of
+its own, `{"header": {"name": "Cookie"}, "value": ...}`). The everyday words on
+the list (`pass`, `pin`, `card`, `auth`, `session`, `sid`, `secret`, `cookie`,
+`bearer`) name a credential only under a key that names its object's other
+values (`name`, `key`, `field`, `type`, `id`, `label`, ...), so a result such
+as `{"status": "pass"}` stays. A member that only mentions one (`"Reset
+password link"`) masks the values its object holds under a value-like key
+(`value`, `data`, `text`, ...), and a two-item list whose first item names one
+loses its second (`["X-Session-Key", ...]`). A command stored as a list of
+its arguments (under `command`, `cmd`, `argv` or `args`, or any list that
+holds an option such as `--password`) is cleaned as one command line, so
+`["mysql", "--password", "..."]` loses its password as the same text would,
+then split back; if the cleaned line no longer splits into as many arguments
+(a path took the rest of its clause), it is kept as one cleaned line. The same pair shapes written as
 text are masked too: JSON inside a line of text or inside a JSON string (a
 logged `{"key": "Cookie", "value": ...}`, a HAR's response text) is cleaned as
 JSON; a `value=...` beside a `name`, `key`, `field` or `type` that names a
@@ -974,8 +1002,11 @@ removed), the routes the run's journeys open (such as `/home/dashboard` or
 a request path right after an HTTP method (`GET /api/users/42`), and plain
 words such as `text/html` or `2/3`. Any other word with a `/` (an absolute or
 relative path, a `file:` URL, `-I/opt/...`), a percent-encoded path
-(`%2F`), or a Windows path (any word with a `\`, even one, as in
-`out\Final Report.pdf`, except one escaping a quote or a colon), is replaced together with the rest of its clause
+(`%2F`), or a Windows path (any word with a `\` anywhere, even one, as in
+`out\Final Report.pdf`, a folder with a trailing backslash such as
+`Acme Merger\` or `"Acme Merger\"`, or a backslash before a space as in
+`out\ Final Report.pdf`; only a backslash before a colon or an escaped quote,
+which no Windows file name holds, as in `.md\:flex` or `\"hi\"`, is not), is replaced together with the rest of its clause
 by `<local path>`, and so are the words in front of it back to the last word
 that says what happened to it (`wrote`, `see`, `saved to`, `Error:`, an HTTP
 method): a relative folder name may hold spaces, brackets or quotes, so
@@ -1007,8 +1038,8 @@ at the root (`HOME=/`) a request path that ends like a file or starts with a
 home folder (`GET /Documents/taxes.pdf`) is not kept either. A kept URL is
 shown without the user or machine name, even inside a word
 (`http://<user>-laptop.local:3000`), without matrix parameter values
-(`;jsessionid=<redacted>`) and without a one-time token after a reset, verify
-or invite step (`/reset/<redacted>`), as in any other path. When its path or `#` fragment is the home
+(`;jsessionid=<redacted>`) and without the segments after a sensitive step
+(`/reset/<redacted>`), as in any other path. When its path or `#` fragment is the home
 or project, starts like a machine folder (`/#/home/NAME/...`) or is a path
 encoded twice (`%252F`), the URL is shown as `http://localhost:8000/<local path>`
 and the rest of its clause goes with it. The user name is also replaced where
@@ -1019,6 +1050,21 @@ report ends with what it removed, by class, and a reminder that a person must
 review it before it is shared: selectors and page text are copied as recorded,
 and no pattern-based scanner removes everything sensitive. Never commit raw
 traces or session logs.
+
+Known limits of the shareable export. Its rules are default-deny for the
+classes above, so it can remove more than the secret (a value beside any
+credential name in the same object, ordinary words after `token` or `key` in a
+sentence, several words of a passphrase, the path of every URL on an
+environment URL's host). It can still miss rarer shapes outside those classes,
+among them: a secret after a word that is not on the list (`temporary code
+4821` is kept, `pin 4821` is not); a passphrase whose later words are
+capitalised or hold digits (only plain lowercase words after the first are
+taken); a token path written with an encoded slash (`/reset%2F...`) or a step
+name that is not listed (`/otp/...`, `/login/...`); a card number written with
+dots, underscores or non-breaking spaces, or joined to a word; base64
+credentials without a `Basic` label; and personal details in page text,
+selectors or ordinary keys. A shareable export must still be reviewed by a
+person before it is posted.
 
 With `--private` the report is the full local evidence: errors as recorded,
 typed text, and the capture names (not the files). It says at the top that it

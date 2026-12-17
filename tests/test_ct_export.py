@@ -443,9 +443,30 @@ CORPUS = {
     'php print_r': '[password] => phpprint-synth7',
     'colon equals': 'password := colonequals-synth8',
     'json pair line': '{"key":"Cookie","value":"jsonline-synth9"}',
+    # Final round (default-deny): a one-time token of letters only or of several segments, a password said in a
+    # sentence or quoted, a passphrase, passcode= and pw=, a session cookie name, an environment URL in another
+    # spelling or by its path or password alone, and a Windows folder with a trailing backslash or a backslash and
+    # a space.
+    'letters token': 'GET /reset/lettersonlytokqq 200',
+    'letters invite token': 'GET /invite/InviteLettersXyQ 302',
+    'multi segment token': 'GET /verify-email/42/multisegtokzz 200',
+    'password now': 'Your password is now pwnowsynth',
+    'quoted password': "password is 'pwquotedsynth'",
+    'password changed': 'password changed to pwchangedsynth.',
+    'passphrase': 'password is correct horsesynth batterysynth',
+    'passcode': 'passcode=passcodesynth1',
+    'pw': 'pw=pwsynthvalue2',
+    'jsessionid': 'JSESSIONID: jsessionsynth3',
+    'env url port': 'posted to https://hooks.example.test:443/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl ok',
+    'env url case': 'posted to HTTPS://HOOKS.EXAMPLE.TEST//services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl ok',
+    'env url path': 'POST /services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl 200',
+    'env url password': 'database said dbsynthpw9 was wrong',
+    'windows trailing backslash': 'copied to Wintrail Folder\\',
+    'windows backslash space': 'saved winbs\\ Winspace Report.pdf',
 }
 SECRET_ENV_EXTRA = {'CT_SYNTHETIC_WEBHOOK_URL': 'https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl',
-                    'CT_SYNTHETIC_PGPASSWORD': 'shrt9x'}
+                    'CT_SYNTHETIC_PGPASSWORD': 'shrt9x',
+                    'CT_SYNTHETIC_DB_URL': 'postgres://dbuser:dbsynthpw9@db.example.test:5432/app'}
 MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthetic', 'cookie-sid', 'cookie-theme',
            'cookie-csrf', 'setcookie-abc', 'apikeyhdr', 'apikeyfield', 'synthetic0123456789abcdef', 'SyntheticGithubToken',
            'SYNTHETIC0000KEY', 'synthetic-slack-token', 'eyJhbGciOiJIUzI1NiJ9', 'sesstok-', 'pw-synthetic', 'pwjson-synthetic',
@@ -454,7 +475,9 @@ MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthe
            'winout', 'Winrel', 'Winacme', 'Merger', 'rptok9Xq2Lm', 'rpverify7Lm3', 'passfield-hunter',
            'c3ludGh1c2VyOmJhc2ljbm9sYWJlbDk', 'correcthorsesynthetic', 'T0SYNTH1', 'B0SYNTH2', 'whsecretpath', 'shrt9x',
            'htmlpw-', 'htmltype-', 'textpair-', 'reprtuple-', 'rubyhash-', 'arrowkey-', 'phpprint-', 'colonequals-',
-           'jsonline-')
+           'jsonline-', 'lettersonlytokqq', 'InviteLettersXyQ', 'multisegtokzz', 'pwnowsynth', 'pwquotedsynth',
+           'pwchangedsynth', 'horsesynth', 'batterysynth', 'passcodesynth', 'pwsynthvalue', 'jsessionsynth', 'dbsynthpw9',
+           'Wintrail', 'Winspace', 'winbs')
 
 # The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
 JSON_CORPUS = {
@@ -477,11 +500,20 @@ JSON_CORPUS = {
                  {'selector': '#password', 'value': 'jsonfsel-3'}, {'label': 'API key', 'value': 'jsonlabkey-4'}],
     'pairs': [['X-Session-Key', 'jsontuple-5']],
     'params': [{'param': 'password', 'value': 'jsonfparam-6'}, {'name': 'pass', 'value': 'jsonpairpass-7'}],
+    # Final round: pair shapes under any key, a nested name, a session cookie name, passcode and pw keys, and a
+    # command stored as a list of its arguments.
+    'shapes': [{'paramName': 'token', 'paramValue': 'jsonparamval-1'}, {'attribute': 'password', 'value': 'jsonattr-2'},
+               {'type': 'password', 'text': 'jsontypetext-3'}, {'name': 'Api Key', 'data': 'jsonnamedata-4'},
+               {'header': {'name': 'Cookie'}, 'value': 'jsonnested-5'}, {'key': 'PHPSESSID', 'value': 'jsonphpsess-6'}],
+    'names': {'passcode': 'jsonpasscode-7', 'pw': 'jsonpw-8'},
+    'command': ['mysql', '-u', 'root', '--password', 'jsonargv-9'],
+    'tool': {'argv': ['curl', '-u', 'user:jsonargvu-10', 'https://api.example.test/x']},
 }
 JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
                 'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-', 'jsonpmcookie-', 'jsonpmsess-', 'jsonpmbasic-',
                 'jsonfieldpw-', '6011111111111117', 'jsonftype-', 'jsonfid-', 'jsonfsel-', 'jsonlabkey-', 'jsontuple-',
-                'jsonfparam-', 'jsonpairpass-')
+                'jsonfparam-', 'jsonpairpass-', 'jsonparamval-', 'jsonattr-', 'jsontypetext-', 'jsonnamedata-',
+                'jsonnested-', 'jsonphpsess-', 'jsonpasscode-', 'jsonpw-', 'jsonargv-', 'jsonargvu-')
 
 
 def corpus_summary(root):
@@ -591,6 +623,8 @@ class ShareableExportPolicyTest(unittest.TestCase):
                          'https://hooks.example.test/<redacted>'):
                 self.assertIn(kept, made, where)
         for kept in ('GET /reset/<redacted> 200', 'POST /api/verify-email/<redacted> 404', 'pass=<redacted>',
+                     'Your password is now <redacted>', "password is '<redacted>'", 'passcode=<redacted>',
+                     'JSESSIONID: <redacted>', 'GET /verify-email/<redacted> 200', 'copied to <local path>',
                      'Basic <redacted>', 'password is <redacted>', 'Error: wrote <local path>', 'see <local path>',
                      '<input name="password" value="<redacted>">', "['X-Session-Key', '<redacted>']",
                      'X-Api-Key => <redacted>', '[password] => <redacted>', '{"key":"Cookie","value":"<redacted>"}'):
@@ -1102,6 +1136,156 @@ class ShareableExportLastRound2Test(unittest.TestCase):
                 credential = next(item for item in printed['removed'] if item.startswith('Authorization headers'))
                 self.assertTrue(credential.endswith(': 7 found'), credential)
 
+
+
+class ShareableExportFinalRoundTest(unittest.TestCase):
+    """The final round of the shareable export: default-deny rules for the seven classes the last review still found
+    (sweep N102, export-privacy final round)."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+    HOMES = ShareableExportLastRoundTest.HOMES
+    HOOK = 'https://hooks.example.com/services/T0ABCDEF1/B0ABCDEF2/abcdefghijklmnopqrstuvwx'
+
+    def test_every_segment_after_a_sensitive_step_is_removed_whatever_its_letters(self):
+        lines = ['GET /reset/kXqLmPzAbCdE 200', 'GET /invite/AbCdEfGhIjKl 302', 'GET /reset/abcdefghijklmnop 200',
+                 'GET /verify-email/42/abcdefghijxy 200', 'GET /api/password_resets/qwertyuiop 200',
+                 'GET /magic-link/QWERTYUIOPAS 200', 'GET /auth/zxcvbnmasdfg 200', 'GET /download/plmoknijbuhv 200',
+                 'GET /t/uhbygvtfcrdx 200', 'opened http://localhost:3000/confirm/edcrfvtgbyhn',
+                 'GET /api/users/42 200', 'open /dashboard', 'GET /verify-email/success 200', 'GET /tokens/new 200']
+        secrets = ('kXqLmPzAbCdE', 'AbCdEfGhIjKl', 'abcdefghijklmnop', 'abcdefghijxy', 'qwertyuiop', 'QWERTYUIOPAS',
+                   'zxcvbnmasdfg', 'plmoknijbuhv', 'uhbygvtfcrdx', 'edcrfvtgbyhn')
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 't.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made.splitlines(), [
+                    'GET /reset/<redacted> 200', 'GET /invite/<redacted> 302', 'GET /reset/<redacted> 200',
+                    'GET /verify-email/<redacted> 200', 'GET /api/password_resets/<redacted> 200',
+                    'GET /magic-link/<redacted> 200', 'GET /auth/<redacted> 200', 'GET /download/<redacted> 200',
+                    'GET /t/<redacted> 200', 'opened http://localhost:3000/confirm/<redacted>',
+                    'GET /api/users/42 200', 'open /dashboard', 'GET /verify-email/success 200', 'GET /tokens/new 200'])
+                made, _ = self.file_export(tmp, 't.json', json.dumps({'url': 'https://app.example.test/reset/kXqLmPzAbCdE',
+                                                                      'lines': lines}), home=home)
+                text = self.browser_export(tmp, '; '.join(lines[:3]) + '; open /dashboard to retry', home=home)
+                for out in (made, text):
+                    for secret in secrets:
+                        self.assertNotIn(secret, out)
+                self.assertIn('open /dashboard to retry', text)
+
+    def test_a_password_said_in_a_sentence_or_quoted_is_removed(self):
+        lines = ['Your password is now hunterxyz', "password is 'correcthorse'", 'the password is "correct horse"',
+                 'password is: hunterxyz', 'password changed to hunterxyz', 'Your password was set to hunterxyz.',
+                 'password -> hunterxyz', 'password is correct horse battery staple', 'Password: correct horse battery',
+                 'PIN is 4821', 'passcode is qwertyui', 'the secret is qwertyui', 'token qwertyuiopasdf in body',
+                 'Password is required', 'the token expired, sign in again', 'press the Enter key to continue',
+                 'Click Save to keep your changes.', 'F001: pass → fail', 'pass rate 99%', 'Basic plan selected']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 's.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made.splitlines(), [
+                    'Your password is now <redacted>', "password is '<redacted>'", 'the password is "<redacted>"',
+                    'password is: <redacted>', 'password changed to <redacted>', 'Your password was set to <redacted>.',
+                    'password -> <redacted>', 'password is <redacted> <redacted> <redacted> <redacted>',
+                    'Password: <redacted> <redacted> <redacted>', 'PIN is <redacted>', 'passcode is <redacted>',
+                    'the secret is <redacted>', 'token <redacted> in body', 'Password is required',
+                    'the token expired, sign in again', 'press the Enter key to continue',
+                    'Click Save to keep your changes.', 'F001: pass → fail', 'pass rate 99%', 'Basic plan selected'])
+                made, _ = self.file_export(tmp, 's.json', json.dumps({'msg': lines[:13]}), home=home)
+                text = self.browser_export(tmp, '; '.join(lines[:13]), home=home)
+                for out in (made, text):
+                    for secret in ('hunterxyz', 'correcthorse', 'correct horse', 'horse', 'battery', '4821', 'qwertyui'):
+                        self.assertNotIn(secret, out)
+
+    def test_a_credential_named_by_any_member_of_its_object_is_masked(self):
+        record = {'shapes': [{'paramName': 'token', 'paramValue': 'tk12345678'}, {'attribute': 'password', 'value': 'hunter2a'},
+                             {'type': 'password', 'text': 'hunter2b'}, {'name': 'Api Key', 'data': 'akv12345'},
+                             {'header': {'name': 'Cookie'}, 'value': 'b1c2d3e4'}, {'key': 'PHPSESSID', 'value': 'phpS3ss10n'},
+                             {'JSESSIONID': 'jS3ss10nid'}, {'label': 'Password', 'input': 'hunter2c'},
+                             {'headerName': 'X-Api-Key', 'headerValue': 12345678901}, {'name': 'sid', 'value': 'session_abcdefgh'}],
+                  'kept': [{'id': 'F001', 'status': 'pass', 'title': 'Sign in'}, {'name': 'theme', 'value': 'dark'},
+                           {'name': 'Reset password link', 'value': 'resetlink-66', 'note': 'kept-note'}]}
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'p.json', json.dumps(record), home=home)
+                logged, _ = self.file_export(tmp, 'p.log', 'got ' + json.dumps(record) + '\n', home=home)
+                for out in (made, logged):
+                    for secret in ('tk12345678', 'hunter2', 'akv12345', 'b1c2d3e4', 'phpS3ss10n', 'jS3ss10nid',
+                                   '12345678901', 'abcdefgh', 'resetlink-66'):
+                        self.assertNotIn(secret, out)
+                self.assertEqual(json.loads(made)['kept'], [
+                    {'id': 'F001', 'status': 'pass', 'title': 'Sign in'}, {'name': 'theme', 'value': 'dark'},
+                    {'name': 'Reset password link', 'value': '<redacted>', 'note': 'kept-note'}])
+                self.assertEqual(json.loads(made)['shapes'][4], {'header': {'name': 'Cookie'}, 'value': '<redacted>'})
+
+    def test_an_environment_url_in_any_spelling_or_by_its_parts_is_masked(self):
+        env = {'SLACK_WEBHOOK_URL': self.HOOK + '/', 'DATABASE_URL': 'postgres://app:s3cretpwd@db.internal:5432/app'}
+        lines = [self.HOOK.replace('.com/', '.com:443/') + ' ok', self.HOOK.replace('.com/', '.com//') + ' ok',
+                 self.HOOK.upper() + ' ok', self.HOOK + ' ok', self.HOOK.replace('https:', 'http:') + ' ok',
+                 'POST /services/T0ABCDEF1/B0ABCDEF2/abcdefghijklmnopqrstuvwx 200',
+                 'POST //services/T0ABCDEF1//B0ABCDEF2/abcdefghijklmnopqrstuvwx/ 200', self.HOOK + '?retry=1 ok',
+                 'psql said s3cretpwd is wrong', 'open https://plain.example.test/dashboard']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'e.log', '\n'.join(lines) + '\n', home=home, extra_env=env)
+                logged, _ = self.file_export(tmp, 'e.json', json.dumps({'calls': lines}), home=home, extra_env=env)
+                for out in (made, logged):
+                    for secret in ('T0ABCDEF1', 'B0ABCDEF2', 'abcdefghijklmnopqrstuvwx', 's3cretpwd'):
+                        self.assertNotIn(secret.lower(), out.lower())
+                self.assertEqual(made.splitlines()[:6], [
+                    'https://hooks.example.com:443/<redacted> ok', 'https://hooks.example.com/<redacted> ok',
+                    'HTTPS://HOOKS.EXAMPLE.COM/<redacted> ok', 'https://hooks.example.com/<redacted> ok',
+                    'http://hooks.example.com/<redacted> ok', 'POST /<redacted> 200'])
+                self.assertIn('open https://plain.example.test/dashboard', made)
+
+    def test_every_rule_uses_one_list_of_credential_names(self):
+        lines = ['passcode=hunter2a', 'PASSCODE: hunter2b', 'pw=hunter2c', 'db_pw=hunter2d', '--pw hunter2e',
+                 '--passcode hunter2f', '"pw": "hunter2g"', "['pw', 'hunter2h']", 'JSESSIONID: hunter2i',
+                 'phpsessid=hunter2j', 'cookie a=hunter2k']
+        record = {'passcode': 'hunter2l', 'pw': 'hunter2m', 'pair': {'name': 'passcode', 'value': 'hunter2n'},
+                  'list': ['pw', 'hunter2o'], 'command': ['app', '--pw', 'hunter2p']}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'n.log', '\n'.join(lines) + '\n')
+            self.assertEqual(made.splitlines(), [
+                'passcode=<redacted>', 'PASSCODE: <redacted>', 'pw=<redacted>', 'db_pw=<redacted>', '--pw <redacted>',
+                '--passcode <redacted>', '"pw": <redacted>', "['pw', '<redacted>']", 'JSESSIONID: <redacted>',
+                'phpsessid=<redacted>', 'cookie <redacted>'])
+            made, _ = self.file_export(tmp, 'n.json', json.dumps(record))
+            self.assertNotIn('hunter2', made)
+            self.assertEqual(json.loads(made)['command'], ['app', '--pw', '<redacted>'])
+
+    def test_a_command_stored_as_a_list_is_cleaned_as_one_command_line(self):
+        record = {'command': ['mysql', '-u', 'root', '--password', 'hunter2a'],
+                  'curl': {'argv': ['curl', '-u', 'user:hunter2b', 'https://api.example.test/x']},
+                  'cmd': ['psql', '--password=hunter2c'], 'deploy': ['deploy', '--token', 'hunter2d'],
+                  'copy': {'command': ['cp', '/home/bob/Secret Plans.pdf', 'out']},
+                  'test': {'command': ['npm', 'test', '--', '--grep', 'login']}}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'c.json', json.dumps(record), home='/home/al')
+            logged, _ = self.file_export(tmp, 'c.log', 'ran ' + json.dumps(record) + '\n', home='/home/al')
+            for out in (made, logged):
+                for secret in ('hunter2', 'bob', 'Secret', 'Plans'):
+                    self.assertNotIn(secret, out)
+            shown = json.loads(made)
+            self.assertEqual(shown['command'], ['mysql', '-u', '<redacted>', '--password', '<redacted>'])
+            self.assertEqual(shown['curl']['argv'], ['curl', '-u', '<redacted>', 'https://api.example.test/x'])
+            self.assertEqual(shown['test']['command'], ['npm', 'test', '--', '--grep', 'login'])
+
+    def test_a_backslash_anywhere_in_a_word_makes_it_a_path(self):
+        lines = ['copied to Acme Merger\\', 'saved out\\ Final Report.pdf', 'wrote "Acme Merger\\"', 'in out\\',
+                 'opened C:\\Users\\bob\\ Docs', 'locator(\'.md\\:flex\') not found']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'w.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made.splitlines(), ['copied to <local path>', 'saved <local path>', 'wrote <local path>',
+                                                     'in <local path>', 'opened <local path>',
+                                                     'locator(\'.md\\:flex\') not found'])
+                logged, _ = self.file_export(tmp, 'w.json', json.dumps({'lines': lines[:5]}), home=home)
+                text = self.browser_export(tmp, '; '.join(lines[:5]), home=home)
+                for out in (logged, text):
+                    for private in ('Acme', 'Merger', 'Final', 'Report', 'bob', 'Docs', 'out\\'):
+                        self.assertNotIn(private, out)
 
 if __name__ == '__main__':
     unittest.main()

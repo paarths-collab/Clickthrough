@@ -48,6 +48,22 @@ or a JSON string, HTML form markup (`<input name="password" value=...>`),
 `name=password value=...`, tuples (`['X-Session-Key', ...]`) and `=>` or `:=`
 pairs (`"password"=>...`, `[password] => ...`); a `.JSON` or `.Jsonl` file is
 cleaned as JSON.
+The shareable rules are now default-deny for the classes the last review still
+found: every rule uses one list of credential names (so `passcode=`, `pw=`,
+`JSESSIONID` and `PHPSESSID` are masked like `password=`); in JSON, a member
+naming a credential under any key masks every other value of its object
+(`{"paramName": "token", "paramValue": ...}`, `{"type": "password", "text":
+...}`, `{"name": "Api Key", "data": ...}`); a command stored as a list is
+cleaned as one command line; every path segment after a reset, verify, invite,
+token, auth, magic, confirm, unsubscribe, share or download step goes, whatever
+its letters; an environment URL is matched in any spelling (letter case,
+default port, repeated or trailing slashes), every URL on its host loses its
+path and parameters, and its path or password alone is removed; after
+`password`, `passcode`, `pw`, `pin`, `secret`, `token` or `key` in a sentence
+the next value goes, quoted or not (`Your password is now <redacted>`); and a
+backslash anywhere in a word, also at its end or before a space, makes it a
+path. The export docs list the known limits; a shareable export must still be
+reviewed before it is posted.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 
