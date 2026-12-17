@@ -55,7 +55,8 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
-                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
+                         explore_problem)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -263,6 +264,12 @@ def doctor(root):
         except Exception as exc:  # any reason it cannot be read is the finding
             add('clickthrough.json', False, 'clickthrough.json is not usable: ' + ' '.join(str(exc).split()),
                 'Correct clickthrough.json (docs/quickstart.md lists the fields)', required=False)
+    # The MCP server's opt-in groups (.clickthrough/mcp.yaml, docs/one-mcp.md): checked only when that file exists.
+    try:
+        from ct_mcp_extra import doctor_checks
+        checks.extend(doctor_checks(root))
+    except ImportError:  # an install that predates the prove and explore tools
+        pass
     failing = [c for c in checks if c['required'] and not c['ok']]
     stage = next((c for c in checks if c['id'] in ('inventory', 'coverage') and not c['ok']), None)
     if failing:
@@ -326,6 +333,10 @@ def preflight(root, registry, args):
         raise ValueError(f'flow {args.flow} is declared for target {declared} in .clickthrough/flows.yaml, not {args.target}; '
                          f'nothing was run and no receipt was written. Either {where}, or, if it is meant to be '
                          f'tested on {args.target}, change its target: there first')
+    # Exploration by the MCP explore tools (docs/one-mcp.md) is never evidence, whatever file it left.
+    for path in [*getattr(args, 'artifact', []), *([args.observations] if getattr(args, 'observations', None) else [])]:
+        if explore_problem(root, path):
+            raise ValueError(explore_problem(root, path) + '; nothing was run or recorded')
     if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
         raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
                          'python3 .clickthrough/bin/ct-new-run.py --mode continue and pass the folder name it prints as '

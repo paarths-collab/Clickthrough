@@ -8,7 +8,12 @@ and what independent review findings are open. It needs only Python and PyYAML,
 the same as the rest of the pack.
 
 It is read-only. Execution stays with the CLI on purpose (see
-[What it does not do](#what-it-does-not-do)).
+[What it does not do](#what-it-does-not-do)). In v2.1 a project can opt in, with
+`.clickthrough/mcp.yaml`, to tools that run registered flows through `ct.py run`
+and to browser exploration that is never evidence; without that file the server
+is exactly what this page describes. See
+[One MCP server for Claude Code, Codex and Cursor](one-mcp.md), which also
+covers `clickthrough init --agents claude,codex,cursor`.
 
 ## Verified with a real client
 
@@ -68,7 +73,10 @@ Three review nits, each decided:
 The server speaks MCP over stdio: the client starts it as a child process and
 exchanges newline-delimited JSON-RPC messages on its standard input and output.
 `--project` names the product root (the directory that contains
-`.clickthrough/`); it is fixed when the server starts. The installer copies the
+`.clickthrough/`); it is fixed when the server starts. Without `--project` (or
+with an empty one, or one that still holds a literal `${`), the server serves the
+first folder at or above its working directory that has `.clickthrough/`, not
+past the Git root, and exits with a message when there is none. The installer copies the
 server into the product as `.clickthrough/bin/ct-mcp.py` in every mode.
 
 ### With the installer (Claude Code, project scope)
@@ -159,7 +167,9 @@ log lines go to standard error.
 
 ## Tools
 
-All tools are read-only. No tool takes a path or a command. Every result is JSON
+All tools are read-only. No tool takes a path or a command. (The opt-in tools of
+[one-mcp.md](one-mcp.md) are listed only when `.clickthrough/mcp.yaml` turns
+them on.) Every result is JSON
 capped in size (see [Notes](#notes-on-results)).
 
 | Tool | Arguments | Returns |
@@ -243,9 +253,12 @@ It declares the `tools` capability only. There are no resources, prompts,
 subscriptions or list-changed notifications, and the tool list is one page.
 `notifications/cancelled` is honored for a running `tools/call`. When stdin
 closes the server finishes the calls already running (bounded by `--timeout`)
-and exits.
+and exits; prove jobs ([one-mcp.md](one-mcp.md)) are cancelled first.
 
 ## What it does not do
+
+Without `.clickthrough/mcp.yaml` (see [one-mcp.md](one-mcp.md) for what that file
+turns on, and its limits):
 
 - It does not run flows or any project command. There is no `run`, `recheck`,
   `export` or `new-run` tool. Executing project code and recording receipts is a

@@ -59,8 +59,8 @@ stderr that untracked files cannot be told apart there.
 
 | Command | Runs |
 |---|---|
-| `clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp]` | `scripts/ct-install.py`, the path `install.sh` takes; MODE is `claude`, `codex`, `cursor`, `both` or `plugin` (default `both`), PROJECT defaults to the current folder |
-| `clickthrough mcp [--project DIR]` | the read-only MCP server over stdio (`scripts/ct-mcp.py`, [MCP server](mcp.md)) |
+| `clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]` | `scripts/ct-install.py`, the path `install.sh` takes; MODE is `claude`, `codex`, `cursor`, `both` or `plugin` (default `both`), PROJECT defaults to the current folder |
+| `clickthrough mcp [--project DIR]` | the MCP server over stdio (`scripts/ct-mcp.py`, [MCP server](mcp.md); read-only unless `.clickthrough/mcp.yaml` turns on more, [one-mcp.md](one-mcp.md)) |
 | `clickthrough doctor` | `ct.py doctor` for the project in the current folder |
 | `clickthrough check ...` | the readiness gate, `scripts/ct-check.py` |
 | `clickthrough run ...` | `ct.py run`; `status`, `resume`, `recheck`, `record` and `export` work the same way |
@@ -68,8 +68,9 @@ stderr that untracked files cannot be told apart there.
 | `clickthrough <tool> ...` | the matching tool script, `ct-<tool>.py`: `clickthrough history`, `clickthrough risk`, `clickthrough watch` and every other tool |
 | `clickthrough version` | the package version |
 
-`clickthrough init` accepts only `--with-hook` and `--with-mcp` as options;
-any other option is refused with its usage before anything is written.
+`clickthrough init` accepts only `--with-hook`, `--with-mcp` and
+`--agents LIST` as options (`--agents` registers `clickthrough mcp` for each
+client named, [one-mcp.md](one-mcp.md)); any other option is refused with its usage before anything is written.
 `clickthrough help` lists every tool. Each command takes the options of the
 script it runs, and runs it with the Python that runs `clickthrough`.
 
@@ -82,8 +83,10 @@ tools are in `.clickthrough/bin/`, as after `install.sh`.
 
 ## MCP clients
 
-`clickthrough mcp` serves the project in the current folder; `--project DIR`
-names another. For a client that starts it through uvx:
+`clickthrough mcp` serves the first folder with `.clickthrough/` at or above the
+current folder (not past the Git root); `--project DIR` names another.
+`clickthrough init MODE . --agents claude,codex,cursor` writes the entry for
+each client ([one-mcp.md](one-mcp.md)). For a client that starts it through uvx:
 
 ```json
 {"mcpServers": {"clickthrough": {"command": "uvx", "args": ["--from", "/path/to/clickthrough-2.1.0.dev0-py3-none-any.whl", "clickthrough", "mcp", "--project", "."]}}}

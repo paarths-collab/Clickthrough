@@ -191,8 +191,10 @@ def interrupts_held():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-USAGE = 'usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--with-hook] [--with-mcp]'
+USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--with-hook] [--with-mcp] '
+         '[--agents=claude,codex,cursor]')
 FLAGS = ('--with-hook', '--with-mcp')
+AGENTS = ('claude', 'codex', 'cursor')
 CLAUDE_MODES = ('claude', 'both', 'plugin')
 SETTINGS = '.claude/settings.json'
 HOOK_EXAMPLE = 'hooks/claude-code-stop-hook.example.json'
@@ -201,14 +203,48 @@ MCP_FILE = '.mcp.json'
 # ${CLAUDE_PROJECT_DIR} a default (https://code.claude.com/docs/en/mcp, environment variable expansion).
 MCP_ENTRY = {'command': 'python3', 'args': ['${CLAUDE_PROJECT_DIR:-.}/.clickthrough/bin/ct-mcp.py',
                                             '--project', '${CLAUDE_PROJECT_DIR:-.}']}
+# --agents: one server, the same command for every client (docs/one-mcp.md). `clickthrough mcp` finds the project
+# from the folder the client starts it in, so no entry holds a path or a ${...} a client might not expand.
+AGENT_FILES = {'claude': '.mcp.json', 'cursor': '.cursor/mcp.json', 'codex': '.codex/config.toml'}
+AGENT_ENTRIES = {'claude': {'type': 'stdio', 'command': 'clickthrough', 'args': ['mcp']},
+                 'cursor': {'command': 'clickthrough', 'args': ['mcp']},
+                 'codex': {'command': 'clickthrough', 'args': ['mcp'], 'startup_timeout_sec': 20, 'tool_timeout_sec': 120}}
+CODEX_TABLE = ('[mcp_servers.clickthrough]\n'
+               'command = "clickthrough"\n'
+               'args = ["mcp"]\n'
+               'startup_timeout_sec = 20\n'
+               'tool_timeout_sec = 120\n')
+AGENT_APPROVAL = {
+    'claude': 'Claude Code asks each person once to approve a project server: start claude here and approve '
+              '"clickthrough" (claude mcp list shows it as pending until then)',
+    'codex': 'Codex reads .codex/config.toml only in a trusted project: accept the trust prompt when codex starts '
+             'here. For every project instead: codex mcp add clickthrough -- clickthrough mcp',
+    'cursor': 'Cursor asks to approve a project server: approve "clickthrough" in Cursor, or run '
+              'cursor-agent mcp enable clickthrough',
+}
+
+
+def parse_agents(values):
+    """The clients named by --agents=LIST (comma-separated, each once), in AGENTS order."""
+    if len(values) > 1:
+        raise ValueError(USAGE)
+    if not values:
+        return []
+    names = values[0].split(',')
+    if not names or any(n not in AGENTS for n in names) or len(set(names)) != len(names):
+        raise ValueError('--agents takes a comma-separated list of %s, each once (for example --agents=claude,codex,cursor). '
+                         'No files changed' % ', '.join(AGENTS))
+    return [a for a in AGENTS if a in names]
 
 
 def main():
     args = sys.argv[1:]
-    flags = [a for a in args if a.startswith('--')]
+    agent_values = [a[len('--agents='):] for a in args if a.startswith('--agents=')]
+    flags = [a for a in args if a.startswith('--') and not a.startswith('--agents=')]
     positional = [a for a in args if not a.startswith('--')]
     if len(positional) != 2 or any(f not in FLAGS for f in flags) or len(set(flags)) != len(flags):
         raise ValueError(USAGE)
+    agents = parse_agents(agent_values)
     target, destination = positional
     root = Path(destination).resolve()
     pack = Path(__file__).resolve().parent.parent
@@ -217,10 +253,13 @@ def main():
     if flags and target not in CLAUDE_MODES:
         raise ValueError('%s registers something for Claude Code; use it with claude, both or plugin mode. No files changed'
                          % ' and '.join(flags))
+    if agents and '--with-mcp' in flags:
+        raise ValueError('use --agents or --with-mcp, not both: --agents=claude registers the same server in .mcp.json '
+                         'with the clickthrough mcp command. No files changed')
     lock = root / '.ct-install.lock'
     lock_fd = acquire_lock(lock)
     try:
-        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags)
+        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents)
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
@@ -300,6 +339,66 @@ def plan_mcp_server(root):
     servers['clickthrough'] = MCP_ENTRY
     data['mcpServers'] = servers
     return data
+
+
+def plan_json_agent(root, agent):
+    """(new file text, or None when the entry is already there) for a JSON client file (Claude Code, Cursor).
+
+    Other servers and keys are kept; a "clickthrough" entry with other settings is refused before any change. An
+    identical entry is not rewritten (Cursor ties its approval to the entry). The --with-mcp entry in .mcp.json is
+    the same server, so it is kept as it is."""
+    name, entry = AGENT_FILES[agent], AGENT_ENTRIES[agent]
+    data = read_json_object(root / name, name)
+    servers = data.get('mcpServers', {})
+    if not isinstance(servers, dict):
+        raise ValueError('%s: "mcpServers" is not a JSON object; fix it, then rerun. No files changed' % name)
+    if 'clickthrough' in servers:
+        if servers['clickthrough'] == entry or (agent == 'claude' and servers['clickthrough'] == MCP_ENTRY):
+            return None
+        raise ValueError('%s already has a server named "clickthrough" with other settings; remove or rename it, '
+                         'then rerun. No files changed' % name)
+    servers['clickthrough'] = entry
+    data['mcpServers'] = servers
+    return json.dumps(data, indent=2) + '\n'
+
+
+def plan_codex(root):
+    """(new file text or None, why it is printed instead of written or None) for .codex/config.toml.
+
+    The table is appended to the file as it is, so its other tables, comments and layout stay; the result is parsed
+    again and must hold exactly the old settings plus this server, or nothing is written."""
+    try:
+        import tomllib
+    except ImportError:
+        return None, 'this Python (%s) has no TOML reader (Python 3.11 or newer has one)' % sys.version.split()[0]
+    path = root / AGENT_FILES['codex']
+    text = ''
+    if path.exists():
+        try:
+            text = path.read_text(encoding='utf-8')
+            data = tomllib.loads(text)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError('%s is not valid TOML (%s); fix it, then rerun. No files changed' % (AGENT_FILES['codex'], exc))
+    else:
+        data = {}
+    servers = data.get('mcp_servers', {})
+    if not isinstance(servers, dict):
+        raise ValueError('%s: mcp_servers is not a table; fix it, then rerun. No files changed' % AGENT_FILES['codex'])
+    if 'clickthrough' in servers:
+        if servers['clickthrough'] == AGENT_ENTRIES['codex']:
+            return None, None
+        raise ValueError('%s already has [mcp_servers.clickthrough] with other settings; remove or rename it, then '
+                         'rerun. No files changed' % AGENT_FILES['codex'])
+    new_text = text + ('\n' if text and not text.endswith('\n') else '') + ('\n' if text.strip() else '') + CODEX_TABLE
+    expected = json.loads(json.dumps(data))
+    expected.setdefault('mcp_servers', {})['clickthrough'] = AGENT_ENTRIES['codex']
+    try:
+        merged = tomllib.loads(new_text)
+    except ValueError:
+        merged = None
+    if merged != expected:
+        return None, 'the table cannot be added to the end of %s without changing what it says' % AGENT_FILES['codex']
+    return new_text, None
 
 
 def migrate_registry_paths(root, registry, renamed):
@@ -525,7 +624,7 @@ def put(project, destination, sources):
         os.close(top)
 
 
-def install(target, root, pack, with_hook=False, with_mcp=False):
+def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
     paths = ['.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
              '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
     rules = []
@@ -539,6 +638,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False):
         paths.append(SETTINGS)
     if with_mcp:
         paths.append(MCP_FILE)
+    paths.extend(AGENT_FILES[a] for a in agents if AGENT_FILES[a] not in paths)
     # A symlinked CLAUDE.md or AGENTS.md is edited (and backed up) at its target.
     rule_files = list(dict.fromkeys(rule_target(root, name) for name in rules))
     paths.extend(name for name in rule_files if name not in paths)
@@ -562,6 +662,14 @@ def install(target, root, pack, with_hook=False, with_mcp=False):
     # Checked now, so a settings file the merge cannot handle stops the install before any change.
     hook_settings = plan_stop_hook(root, pack) if with_hook else None
     mcp_settings = plan_mcp_server(root) if with_mcp else None
+    agent_texts, agent_printed = {}, {}
+    for agent in agents:
+        if agent == 'codex':
+            agent_texts[agent], why = plan_codex(root)
+            if why:
+                agent_printed[agent] = why
+        else:
+            agent_texts[agent] = plan_json_agent(root, agent)
     migrations = []
     for old, new in RENAMES:
         old_present = (root / old).exists() or (root / old).is_symlink()
@@ -598,6 +706,13 @@ def install(target, root, pack, with_hook=False, with_mcp=False):
             write_json_atomic(root / SETTINGS, hook_settings)
         if mcp_settings is not None:
             write_json_atomic(root / MCP_FILE, mcp_settings)
+        for agent, text in agent_texts.items():
+            if text is not None:
+                # Through put, which never follows a symlink (a link put in place after the checks above is refused).
+                staged = backup / ('agent-' + agent)
+                staged.write_text(text, encoding='utf-8')
+                put(str(root), AGENT_FILES[agent], [str(staged)])
+                staged.unlink()
         if run_transaction(pack, target, root):
             raise ValueError('installer step failed')
     except BaseException as exc:
@@ -626,6 +741,20 @@ def install(target, root, pack, with_hook=False, with_mcp=False):
         print('mcp      -> ' + ('registered the read-only Clickthrough MCP server in ' if mcp_settings is not None
                                 else 'the Clickthrough MCP server is already in ') + MCP_FILE
               + '; Claude Code asks each person to approve it once, and it needs a python3 with PyYAML (docs/mcp.md)')
+    for agent in agents:
+        name = AGENT_FILES[agent]
+        if agent in agent_printed:
+            print('%-8s -> not written: %s. Add this to %s yourself:\n%s' % (agent, agent_printed[agent], name,
+                                                                           '\n'.join('           ' + line for line in CODEX_TABLE.splitlines())))
+        elif agent_texts[agent] is not None:
+            print('%-8s -> registered the Clickthrough MCP server (clickthrough mcp) in %s' % (agent, name))
+        else:
+            print('%-8s -> %s already registers the Clickthrough MCP server; left as it is' % (agent, name))
+        print('           ' + AGENT_APPROVAL[agent])
+    if agents:
+        print('agents   -> every client starts the same server, clickthrough mcp, on this project (docs/one-mcp.md)'
+              + ('' if shutil.which('clickthrough') else '. clickthrough is not on PATH here: install the clickthrough package '
+                 'where the clients find it on PATH (docs/package.md), or they cannot start the server'))
     print('Backup of replaced files: ' + str(backup))
 
 
