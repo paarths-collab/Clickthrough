@@ -46,6 +46,7 @@ judgment that must last is also written in the case card or an ADR.
 | `scripts/ct-history.py` | Per-flow stability and bug-fix verification from receipts (`flows`, `bugs`); `snapshot` appends what it saw to the ledger `.clickthrough/history.jsonl`, so facts survive pruning. |
 | `scripts/ct_compare.py` | What a flow's run observed compared with an earlier receipt: changed, added and removed assertions and changed steps. Used by `ct-dashboard.py` and `ct.py status --compare`; decides nothing. |
 | `scripts/ct-new-run.py` | Creates a private run folder with `run.json` recording the product identity. `scripts/new-run.sh` wraps it. |
+| `scripts/ct-import-session.py` | Reads a session-recorder ZIP or a HAR (in memory, never extracted) into a draft bug and a draft journey under `.clickthrough/imports/`, labelled reported, not proven; `link` records the run that reproduced it. Never evidence; not part of the gate. |
 | `scripts/ct-complaint.py` | Starts complaint records (`new`) and checks each one's outcome against validated receipts, the registry and the bug register (`check`). Prints no complaint text; not part of the gate. |
 | `scripts/ct-prune.py` | Lists old run folders, and removes them only with `--delete`. A run named by the registry or the bug register, the `CURRENT` run and a run with an open review record are kept; receipts must be in the ledger first. |
 | `scripts/ct_core.py` | Shared helpers: atomic JSON writes, registry reads, flow digests and the locked registry update. |
@@ -197,6 +198,7 @@ data validated, not that the product is ready.
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |
 | `.clickthrough/runs/watch/` | `ct-watch.py`'s lock (`watch.lock`, holding its pid), its last cycle (`status.json`) and the last batch's output. |
 | `.clickthrough/runs/budget.json`, `runs/budget-state.json` | The cap a person set (with its history), and the budget hook's counters and the session logs it read. |
+| `.clickthrough/imports/<id>/` | Imported sessions: drafts and redacted requests, Git-ignored by their own `.gitignore`; never evidence ([import](import.md)). |
 | `.clickthrough/proof/<bug-id>/`, `.clickthrough/complaints/`, `.clickthrough/next.md` | Bug recordings, complaint records and the note for a long audit. |
 | `.clickthrough/bin/`, `.clickthrough/templates/`, `.clickthrough/guide.md` | Installed scripts, templates and guide. |
 | `clickthrough-tests/` | Flow test files. |

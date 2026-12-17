@@ -56,7 +56,7 @@ try:
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
-                         explore_problem)
+                         not_evidence_problem)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -333,10 +333,11 @@ def preflight(root, registry, args):
         raise ValueError(f'flow {args.flow} is declared for target {declared} in .clickthrough/flows.yaml, not {args.target}; '
                          f'nothing was run and no receipt was written. Either {where}, or, if it is meant to be '
                          f'tested on {args.target}, change its target: there first')
-    # Exploration by the MCP explore tools (docs/one-mcp.md) is never evidence, whatever file it left.
+    # Exploration by the MCP explore tools (docs/one-mcp.md) and imported session recordings (docs/import.md) are
+    # never evidence, whatever file they left.
     for path in [*getattr(args, 'artifact', []), *([args.observations] if getattr(args, 'observations', None) else [])]:
-        if explore_problem(root, path):
-            raise ValueError(explore_problem(root, path) + '; nothing was run or recorded')
+        if not_evidence_problem(root, path):
+            raise ValueError(not_evidence_problem(root, path) + '; nothing was run or recorded')
     if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
         raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
                          'python3 .clickthrough/bin/ct-new-run.py --mode continue and pass the folder name it prints as '

@@ -1038,6 +1038,9 @@ def main():
                 err(f"{fid}: variant `{f.get('variant')}` is not one of {sorted(VARIANTS)}")
             if f.get("status") not in STATUSES:
                 err(f"{fid}: status `{f.get('status')}` is not one of {sorted(STATUSES)}")
+            if "draft" in f:
+                err(f"{fid}: is a draft journey from an imported session (reported, not proven; docs/import.md). "
+                    "Write its test, remove `draft:` and run it with ct.py run; a draft never counts")
             if not f.get("start"):
                 err(f"{fid}: `start` is empty. Say where the user begins")
             steps = f.get("steps") or []
@@ -1459,6 +1462,9 @@ def main():
                     err(f"bug {b.get('id')}: severity must be critical, high, medium or low")
                 if b.get("status") not in ("open", "fixed", "wont_fix", "duplicate"):
                     err(f"bug {b.get('id')}: status must be open, fixed, wont_fix or duplicate")
+                if "draft" in b:
+                    err(f"bug {b.get('id')}: is a draft bug from an imported session (reported, not proven; "
+                        "docs/import.md). Reproduce it with a run, then record it with how_known: ran and no `draft:`")
                 if not b.get("title"):
                     err(f"bug {b.get('id')}: needs a title (what a user or attacker experiences)")
                 if b.get("status") == "fixed":
