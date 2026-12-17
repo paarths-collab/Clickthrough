@@ -26,14 +26,17 @@ See docs/visual-checks.md.
 """
 import argparse
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
+import unicodedata
 import zlib
 from itertools import accumulate
 from pathlib import Path
@@ -50,19 +53,40 @@ MAX_SIDE = 16384             # pixels per side
 MAX_PIXELS = 16 * 1024 * 1024  # e.g. 1280 x 13107: a long full-page screenshot
 MAX_FILE_BYTES = 128 * 1024 * 1024   # checked before reading: an uncompressed 16-bit RGBA PNG at MAX_PIXELS fits
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+# Patterns end in \Z, not $: with re.match, $ also matches before a trailing newline ('checkout\n').
+NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 # A flow id, or JOURNEY@VIEWPORT as a flow with `viewports` names its variants (long@desktop). One folder name:
 # no slash, no backslash, no "..", so the id can never point outside the run or the baselines folder.
-FLOW = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.-]*)?$')
-STEP = re.compile(r'^[0-9]+(?:-[A-Za-z0-9_.-]+)?$')
-SHOT = re.compile(r'^step-([0-9]+(?:-[A-Za-z0-9_.-]+)?)\.png$')
-VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$')
-IGNORE = re.compile(r'^\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s+(\S.*?)\s*$')
+FLOW = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.-]*)?\Z')
+# A step number has at most MAX_STEP_DIGITS digits: int() of a longer one is slow, and above 4300 digits Python
+# refuses it with ValueError. No journey has a billion steps.
+MAX_STEP_DIGITS = 9
+STEP = re.compile(r'^[0-9]{1,%d}(?:-[A-Za-z0-9_.-]+)?\Z' % MAX_STEP_DIGITS)
+SHOT = re.compile(r'^step-([0-9]{1,%d}(?:-[A-Za-z0-9_.-]+)?)\.png\Z' % MAX_STEP_DIGITS)
+# A flow, step or run id names one file or folder: longer than this, the system refuses the name (ENAMETOOLONG)
+# instead of reporting it. 100 leaves room for "STEP-VIEWPORT.png" well inside the usual 255-byte name limit.
+MAX_ID = 100
+# Numbers in --ignore: an image side is at most MAX_SIDE (5 digits); int() of thousands of digits is slow,
+# and above 4300 Python refuses it with ValueError.
+MAX_NUMBER_DIGITS = 9
+VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})\Z')
+IGNORE = re.compile(r'^\s*([0-9]{1,%d})\s*,\s*([0-9]{1,%d})\s*,\s*([0-9]{1,%d})\s*,\s*([0-9]{1,%d})\s+(\S.*?)\s*$'
+                    % ((MAX_NUMBER_DIGITS,) * 4))
 CELL = 16                    # changed pixels are clustered on a 16 px grid
 # Per-channel difference not counted as a change. Repeated captures of the same page in one browser image
 # were bit-identical, so this is only room for rounding; a difference a person could see is counted.
 DEFAULT_TOLERANCE = 2
 DEFAULT_MAX_IGNORED = 0.25
+# Hard ceiling for --max-ignored: with more than half of the image ignored, a "same" says little about the page
+# (and with all of it ignored, nothing at all), so no option can raise the limit above this.
+MAX_IGNORED_CEILING = 0.5
+MAX_APPROVER = 200           # characters in approved_by / --by
+MAX_INDEX_BYTES = 8 * 1024 * 1024   # index.yaml: thousands of entries fit; checked before reading
+EARLIEST_APPROVAL = datetime.date(2000, 1, 1)   # an approved_on before this is a damaged entry, not a date
+HEX64 = re.compile(r'^[0-9a-f]{64}\Z')
+ISO_DATE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z')
+ENTRY_FIELDS = ('flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on',
+                'ignore', 'record_sha256')
 # LOOSENED_FLAG goes on a passing assertion reached only with loosened settings, as ct_quick.py flags
 # "browser clock only"; IMAGE_FLAG on one whose screenshot was given with --image instead of taken from the
 # run folder. Both are defined in ct_core.py, which the readiness gate reads them from.
@@ -96,6 +120,15 @@ class Parser(argparse.ArgumentParser):
 
 class CannotCompare(Exception):
     pass
+
+
+def resolved(path):
+    """Path(path).resolve(), failing only with OSError: on Python 3.11 and 3.12 a symbolic link loop raises
+    RuntimeError ("Symlink loop from ...") instead, which every caller here would otherwise miss."""
+    try:
+        return Path(path).resolve()
+    except RuntimeError:
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
 
 
 class Image(object):
@@ -188,10 +221,17 @@ def _to_rgba(row, color, width, palette):
     return bytes(out)
 
 
-def read_capped(path):
-    """Read a PNG file, refusing one larger than MAX_FILE_BYTES before loading it into memory."""
+def read_capped(path, check=None):
+    """Read a PNG file, refusing one larger than MAX_FILE_BYTES before loading it into memory, and anything
+    that is not a regular file (a FIFO would block the read forever). check, if given, is called with the
+    os.stat_result of the open file, so a test of what is read cannot be raced by a path swapped after it."""
+    if not stat.S_ISREG(os.stat(str(path)).st_mode):
+        raise CannotCompare('not a regular file')
     with open(str(path), 'rb') as stream:
-        size = os.fstat(stream.fileno()).st_size
+        info = os.fstat(stream.fileno())
+        if check:
+            check(info)
+        size = info.st_size
         if size > MAX_FILE_BYTES:
             raise CannotCompare(f'file is {size} bytes, above the {MAX_FILE_BYTES} byte limit')
         data = stream.read(MAX_FILE_BYTES + 1)
@@ -444,57 +484,169 @@ def check_rect(r, where):
         raise InputError(f'{where}: ignore region coordinates must be non-negative integers with a nonzero size')
     if not isinstance(r['reason'], str) or not r['reason'].strip():
         raise InputError(f'{where}: ignore region needs a reason')
+    if invisible(r['reason']):
+        raise InputError(f'{where}: ignore region reason must be one line of visible text')
+
+
+def approver_problem(by):
+    """Why `by` cannot name an approver, or None: it is one line of visible text."""
+    if not isinstance(by, str) or not by.strip():
+        return 'must name who approved'
+    if by != by.strip():
+        return 'must not start or end with spaces'
+    if len(by) > MAX_APPROVER:
+        return f'is longer than {MAX_APPROVER} characters'
+    if invisible(by):
+        return 'must be one line of visible text (no control, format, line or paragraph separator characters)'
+    return None
+
+
+def invisible(text):
+    """Whether text has a character that is not visible on one line: control characters (C0, C1), format
+    characters (zero-width spaces and joiners, bidi overrides), line and paragraph separators (U+2028, U+2029),
+    surrogates, private-use and unassigned code points."""
+    return any(unicodedata.category(c)[0] == 'C' or unicodedata.category(c) in ('Zl', 'Zp') for c in text)
+
+
+def check_entry(e, where):
+    """Every field of one index entry, before anything is compared against it."""
+    if not isinstance(e, dict):
+        raise InputError(f'{where}: must be a mapping of fields, not {type(e).__name__}')
+    if not all(isinstance(k, str) for k in e):
+        raise InputError(f'{where}: field names must be strings')
+    if not set(ENTRY_FIELDS) <= set(e):
+        raise InputError(f'{where}: missing fields ({", ".join(sorted(set(ENTRY_FIELDS) - set(e)))})')
+    extra = set(e) - set(ENTRY_FIELDS) - {'source'}
+    if extra:
+        # record_sha256 does not cover an unknown field, so it could change the meaning unseen.
+        raise InputError(f'{where}: unknown fields ({", ".join(sorted(extra))})')
+    if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
+                                                'approved_on', 'record_sha256')):
+        raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
+    if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
+        raise InputError(f'{where}: invalid flow, step or viewport')
+    if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
+        raise InputError(f'{where}: file must be {baseline_file(e["flow"], e["step"], e["viewport"])}')
+    if not HEX64.match(e['sha256']) or not HEX64.match(e['record_sha256']):
+        raise InputError(f'{where}: sha256 and record_sha256 must be 64 lowercase hex digits')
+    if any(type(e[k]) is not int or e[k] <= 0 for k in ('width', 'height')):
+        raise InputError(f'{where}: width and height must be positive integers')
+    if e['width'] > MAX_SIDE or e['height'] > MAX_SIDE or e['width'] * e['height'] > MAX_PIXELS:
+        raise InputError(f'{where}: {e["width"]}x{e["height"]} is above the image size limit '
+                         f'({MAX_SIDE} pixels per side, {MAX_PIXELS} in total)')
+    problem = approver_problem(e['approved_by'])
+    if problem:
+        raise InputError(f'{where}: approved_by {problem}')
+    try:
+        day = datetime.date.fromisoformat(e['approved_on']) if ISO_DATE.match(e['approved_on']) else None
+    except ValueError:
+        day = None
+    if day is None:
+        raise InputError(f'{where}: approved_on must be a date written YYYY-MM-DD')
+    if day > datetime.date.today() + datetime.timedelta(days=1):   # one day of slack for time zones
+        raise InputError(f'{where}: approved_on {day} is in the future')
+    if day < EARLIEST_APPROVAL:
+        raise InputError(f'{where}: approved_on {day} is before {EARLIEST_APPROVAL}')
+    if 'source' in e:
+        src = e['source']
+        if (not isinstance(src, str) or not src or src.startswith(('/', '\\')) or '\\' in src
+                or '..' in src.split('/') or any(ord(c) < 32 for c in src)):
+            raise InputError(f'{where}: source must be a path relative to the project, without ..')
+    if not isinstance(e['ignore'], list):
+        raise InputError(f'{where}: ignore must be a list')
+    for r in e['ignore']:
+        check_rect(r, where)
+        if r['x'] + r['width'] > e['width'] or r['y'] + r['height'] > e['height']:
+            raise InputError(f'{where}: ignore region {r["x"]},{r["y"]},{r["width"]},{r["height"]} extends outside '
+                             f'the {e["width"]}x{e["height"]} image')
 
 
 def load_index(root):
-    path = root / BASELINES / 'index.yaml'
-    if not path.exists():
+    folder = root / BASELINES
+    path = folder / 'index.yaml'
+    name = BASELINES / 'index.yaml'
+    damaged = folder_problem(folder)
+    if damaged:
+        raise InputError(damaged)
+    if not os.path.lexists(path):
         return []
     try:
-        data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        raise InputError('baseline index cannot be read as YAML: ' + str(BASELINES / 'index.yaml'))
+        inside = resolved(folder).is_relative_to(resolved(root))
+        linked = resolved(path) != resolved(folder) / 'index.yaml'
+    except OSError as exc:   # a link loop or a name the system refuses
+        raise InputError(f'baseline index {name} cannot be read: {exc.strerror or exc}')
+    if not inside:
+        raise InputError(f'{BASELINES} is a link out of the project; approved baselines must live in it')
+    if linked:
+        raise InputError(f'baseline index {name} is a link, not a file inside {BASELINES}')
+    try:
+        info = os.stat(str(path))
+        if not stat.S_ISREG(info.st_mode):   # a FIFO would block the read forever
+            raise InputError(f'baseline index {name} is not a regular file')
+        with open(str(path), 'rb') as stream:
+            raw = stream.read(MAX_INDEX_BYTES + 1)
+    except OSError as exc:
+        raise InputError(f'baseline index {name} cannot be read: {exc.strerror}')
+    if len(raw) > MAX_INDEX_BYTES:
+        raise InputError(f'baseline index {name} is larger than the {MAX_INDEX_BYTES} byte limit')
+    try:
+        data = yaml.safe_load(raw.decode('utf-8'))
+    except Exception:
+        # Not only YAMLError: PyYAML's constructors raise ValueError for an impossible date (2026-13-45),
+        # AttributeError for a tagged value that does not match its tag (!!timestamp yesterday), and others.
+        # Whatever the cause, a damaged index is invalid input, never a traceback.
+        raise InputError('baseline index cannot be read as YAML: ' + str(name))
     if data is None:
         return []
-    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('baselines'), list):
+    if (not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1
+            or not isinstance(data.get('baselines'), list)):
         raise InputError('baseline index must be a mapping with version: 1 and a baselines list')
-    seen = set()
+    seen, files = set(), {}
     for n, e in enumerate(data['baselines'], 1):
         where = f'baseline index entry {n}'
-        need = {'flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on',
-                'ignore', 'record_sha256'}
-        if not isinstance(e, dict):
-            raise InputError(f'{where}: must be a mapping of fields, not {type(e).__name__}')
-        if not need <= set(e):
-            raise InputError(f'{where}: missing fields ({", ".join(sorted(need - set(e)))})')
-        if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
-                                                    'approved_on', 'record_sha256')):
-            raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
-        if any(type(e[k]) is not int or e[k] <= 0 for k in ('width', 'height')):
-            raise InputError(f'{where}: width and height must be positive integers')
-        if 'source' in e and not isinstance(e['source'], str):
-            raise InputError(f'{where}: source must be a string')
-        if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
-            raise InputError(f'{where}: invalid flow, step or viewport')
-        if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
-            raise InputError(f'{where}: file must be {baseline_file(e["flow"], e["step"], e["viewport"])}')
-        if not isinstance(e['ignore'], list):
-            raise InputError(f'{where}: ignore must be a list')
-        for r in e['ignore']:
-            check_rect(r, where)
+        check_entry(e, where)
         key = (e['flow'], e['step'], e['viewport'])
         if key in seen:
             raise InputError(f'{where}: duplicate baseline for flow {key[0]} step {key[1]} at {key[2]}')
         seen.add(key)
+        folded = e['file'].casefold()
+        if folded in files:
+            # On a case-insensitive filesystem both entries name one image: approve refuses this.
+            raise InputError(f'{where}: {e["file"]} differs only in letter case from entry {files[folded]}; '
+                             'on a case-insensitive filesystem they would share one file')
+        files[folded] = n
     return data['baselines']
 
 
-FLOW_RULE = ('--flow must be a flow id (letters, digits, _ . -), or JOURNEY@VIEWPORT as a flow with viewports '
-             'names its variants, e.g. checkout@phone')
+def folder_problem(folder):
+    """Why folder (the baselines folder) is damaged, or None: missing is fine (no baselines yet), but a
+    regular file, a dangling link or a link loop in its place is not an empty index."""
+    name = BASELINES
+    try:
+        os.lstat(str(folder))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f'{name} cannot be read: {exc.strerror}'
+    try:
+        info = os.stat(str(folder))
+    except OSError as exc:
+        return f'{name} is a link that leads nowhere ({exc.strerror}); restore the baselines folder'
+    if not stat.S_ISDIR(info.st_mode):
+        return f'{name} is not a folder; restore the baselines folder'
+    return None
+
+
+FLOW_RULE = (f'--flow must be a flow id (letters, digits, _ . -; at most {MAX_ID} characters), or '
+             'JOURNEY@VIEWPORT as a flow with viewports names its variants, e.g. checkout@phone')
 
 
 def valid_flow(flow):
-    return bool(FLOW.match(flow)) and '..' not in flow
+    return len(flow) <= MAX_ID and bool(FLOW.match(flow)) and '..' not in flow
+
+
+def valid_step(step):
+    return len(step) <= MAX_ID and bool(STEP.match(step))
 
 
 def baseline_file(flow, step, viewport):
@@ -525,12 +677,18 @@ def parse_viewport(text):
 def approve(root, args):
     if not valid_flow(args.flow):
         raise InputError(FLOW_RULE)
-    if not STEP.match(args.step):
-        raise InputError('--step must be a step number, optionally with an actor: 3 or 3-alice')
+    if not valid_step(args.step):
+        raise InputError(f'--step must be a step number of at most {MAX_STEP_DIGITS} digits, optionally with an '
+                         f'actor: 3 or 3-alice (at most {MAX_ID} characters in all)')
     viewport = parse_viewport(args.viewport)
     by = (args.by or '').strip()
     if not by:
         raise InputError('--by must name who approved, e.g. "product owner, in chat"')
+    problem = approver_problem(by)
+    if problem:
+        raise InputError(f'--by {problem}')
+    if not 0 <= args.max_ignored <= MAX_IGNORED_CEILING:
+        raise InputError(f'--max-ignored must be a fraction between 0 and {MAX_IGNORED_CEILING}')
     try:
         data = read_capped(args.image)
     except OSError as exc:
@@ -545,7 +703,8 @@ def approve(root, args):
     for text in args.ignore or []:
         m = IGNORE.match(text)
         if not m:
-            raise InputError('--ignore must look like "X,Y,WIDTH,HEIGHT reason", e.g. "1100,10,160,30 clock"')
+            raise InputError('--ignore must look like "X,Y,WIDTH,HEIGHT reason", e.g. "1100,10,160,30 clock" '
+                             f'(numbers of at most {MAX_NUMBER_DIGITS} digits)')
         r = {'x': int(m.group(1)), 'y': int(m.group(2)), 'width': int(m.group(3)), 'height': int(m.group(4)),
              'reason': m.group(5)}
         check_rect(r, '--ignore')
@@ -557,42 +716,77 @@ def approve(root, args):
         raise InputError(f'ignore regions cover {ignored / (image.width * image.height):.1%} of the image; '
                          f'the limit is {args.max_ignored:.0%} (--max-ignored)')
     folder = root / BASELINES
-    folder.mkdir(parents=True, exist_ok=True)
     lock_dir = root / RUNS
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    with open(str(lock_dir / '.baselines.lock'), 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        entries = load_index(root)
-        relative = baseline_file(args.flow, args.step, viewport)
-        target = folder / relative
-        existing = [e for e in entries if (e['flow'], e['step'], e['viewport']) == (args.flow, args.step, viewport)]
-        clash = [e for e in entries if e not in existing and e['file'].casefold() == relative.casefold()]
-        if clash:
-            # On a case-insensitive filesystem (macOS and Windows by default) both would be one file, and
-            # approving one would silently replace the other's image.
-            raise InputError(f'flow {args.flow} step {args.step} differs only in letter case from the baseline for '
-                             f'flow {clash[0]["flow"]} step {clash[0]["step"]} ({BASELINES / clash[0]["file"]}); '
-                             'on a case-insensitive filesystem they would share one file. Use the same spelling')
-        if (existing or target.exists()) and not args.replace:
-            raise InputError(f'a baseline already exists for flow {args.flow} step {args.step} at {viewport} '
-                             f'({BASELINES / relative}); approving a new one needs --replace')
-        entry = {'flow': args.flow, 'step': args.step, 'viewport': viewport, 'file': relative, 'sha256': sha256(data),
-                 'width': image.width, 'height': image.height, 'approved_by': by,
-                 'approved_on': datetime.date.today().isoformat(), 'ignore': rects}
-        source = Path(args.image).resolve()
-        if source.is_relative_to(root):   # never record a path outside the project
-            entry['source'] = str(source.relative_to(root))
-        entry['record_sha256'] = record_hash(entry)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix='.ct-')
+    damaged = folder_problem(folder)
+    if damaged:
+        raise InputError(damaged)
+    for place in (folder, lock_dir):
         try:
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(data)
-            os.replace(tmp, target)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        save_index(root, [e for e in entries if e not in existing] + [entry])
+            place.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:   # a regular file or a dangling link where the folder belongs
+            raise InputError(f'cannot create {place.relative_to(root)}: {exc.strerror or exc}')
+    try:
+        lock = open(str(lock_dir / '.baselines.lock'), 'a')
+    except OSError as exc:
+        raise InputError(f'cannot open the baselines lock in {RUNS}: {exc.strerror or exc}')
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return write_baseline(root, args, folder, data, image, by, viewport, rects)
+        except OSError as exc:   # a link loop, a name the system refuses, a full or read-only disk
+            raise InputError(f'cannot write the baseline for flow {args.flow} step {args.step}: '
+                             f'{exc.strerror or exc}')
+
+
+def write_baseline(root, args, folder, data, image, by, viewport, rects):
+    """The part of approve that runs under the baselines lock; OSError is the caller's to report."""
+    entries = load_index(root)
+    relative = baseline_file(args.flow, args.step, viewport)
+    target = folder / relative
+    existing = [e for e in entries if (e['flow'], e['step'], e['viewport']) == (args.flow, args.step, viewport)]
+    clash = [e for e in entries if e not in existing and e['file'].casefold() == relative.casefold()]
+    if clash:
+        # On a case-insensitive filesystem (macOS and Windows by default) both would be one file, and
+        # approving one would silently replace the other's image.
+        raise InputError(f'flow {args.flow} step {args.step} differs only in letter case from the baseline for '
+                         f'flow {clash[0]["flow"]} step {clash[0]["step"]} ({BASELINES / clash[0]["file"]}); '
+                         'on a case-insensitive filesystem they would share one file. Use the same spelling')
+    if (existing or target.exists()) and not args.replace:
+        raise InputError(f'a baseline already exists for flow {args.flow} step {args.step} at {viewport} '
+                         f'({BASELINES / relative}); approving a new one needs --replace')
+    entry = {'flow': args.flow, 'step': args.step, 'viewport': viewport, 'file': relative, 'sha256': sha256(data),
+             'width': image.width, 'height': image.height, 'approved_by': by,
+             'approved_on': datetime.date.today().isoformat(), 'ignore': rects}
+    try:
+        source = resolved(args.image)
+    except OSError:
+        source = None
+    if source is not None and source.is_relative_to(root):   # never record a path outside the project
+        entry['source'] = str(source.relative_to(root))
+    entry['record_sha256'] = record_hash(entry)
+    linked = InputError(f'{BASELINES / args.flow} is a link out of {BASELINES}; refusing to write through it')
+    if os.path.lexists(target.parent):   # checked before mkdir too: a dangling link would make mkdir fail
+        # A link that leads nowhere or loops is refused like one leading out (resolve() of a loop fails on
+        # Python 3.11 and 3.12 and returns the link itself on 3.13).
+        if os.path.islink(target.parent) and not os.path.isdir(target.parent):
+            raise linked
+        if resolved(target.parent) != resolved(folder) / args.flow:
+            raise linked
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise InputError(f'cannot create {BASELINES / args.flow}: {exc.strerror}')
+    if resolved(target.parent) != resolved(folder) / args.flow:
+        raise linked
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix='.ct-')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    save_index(root, [e for e in entries if e not in existing] + [entry])
     return {'approved': entry, 'replaced': bool(existing), 'baseline': str(BASELINES / relative)}
 
 
@@ -611,10 +805,21 @@ def load_baseline(root, entry, max_ignored):
         raise CannotCompare('baseline index entry was edited after approval (record hash mismatch); '
                             'restore it or have a person re-approve with --replace')
     path = root / BASELINES / entry['file']
+    # islink first: a link loop (of the image or its flow folder) resolves to itself and reads as missing.
+    try:
+        moved = os.path.lexists(path) and resolved(path) != resolved(root / BASELINES) / entry['file']
+    except OSError:
+        moved = True
+    if os.path.islink(path.parent) or os.path.islink(path) or moved:
+        # A link (of the image or its flow folder) would compare against an image nobody approved here.
+        raise CannotCompare(f'approved baseline image {BASELINES / entry["file"]} is a link, not a file inside '
+                            f'{BASELINES}; restore the file or have a person re-approve with --replace')
     try:
         data = read_capped(path)
     except OSError:
         raise CannotCompare(f'approved baseline image is missing: {BASELINES / entry["file"]}')
+    except CannotCompare as exc:
+        raise CannotCompare(f'approved baseline image {BASELINES / entry["file"]}: {exc}')
     if sha256(data) != entry['sha256']:
         raise CannotCompare(f'baseline image {BASELINES / entry["file"]} does not match its approved SHA-256; '
                             'it was replaced outside ct-visual.py. Restore it or have a person re-approve with --replace')
@@ -632,19 +837,24 @@ def load_baseline(root, entry, max_ignored):
 def compare(root, args):
     if not valid_flow(args.flow):
         raise InputError(FLOW_RULE)
-    if not NAME.match(args.run) or '..' in args.run:
-        raise InputError('--run must be a run id: a folder name under .clickthrough/runs/')
+    if len(args.run) > MAX_ID or not NAME.match(args.run) or '..' in args.run:
+        raise InputError(f'--run must be a run id: a folder name under .clickthrough/runs/ (at most {MAX_ID} '
+                         'characters)')
     viewport = parse_viewport(args.viewport)
     if not 0 <= args.tolerance <= 255:
         raise InputError('--tolerance must be between 0 and 255')
-    if not 0 <= args.max_changed <= 1 or not 0 <= args.max_ignored <= 1:
-        raise InputError('--max-changed and --max-ignored are fractions between 0 and 1')
+    if not 0 <= args.max_changed <= 1:
+        raise InputError('--max-changed is a fraction between 0 and 1')
+    if not 0 <= args.max_ignored <= MAX_IGNORED_CEILING:
+        raise InputError(f'--max-ignored is a fraction between 0 and {MAX_IGNORED_CEILING}: with more of the '
+                         'image ignored the comparison means little')
     run = root / RUNS / args.run
     if not run.is_dir():
         raise InputError(f'run folder not found: {RUNS / args.run}')
     for step in args.step or []:
-        if not STEP.match(step):
-            raise InputError(f'--step {step}: must be a step number, optionally with an actor')
+        if not valid_step(step):
+            raise InputError(f'--step {step[:40]}: must be a step number of at most {MAX_STEP_DIGITS} digits, '
+                             'optionally with an actor')
     index = load_index(root)
     entries = {e['step']: e for e in index if e['flow'] == args.flow and e['viewport'] == viewport}
     shots, supplied = {}, set()
@@ -653,11 +863,17 @@ def compare(root, args):
         for p in flow_dir.iterdir():
             m = SHOT.match(p.name)
             if m and p.is_file():
+                if is_baseline(root, p, index):
+                    # A link (symbolic or hard) to an approved image, or a run flow folder that is a link into
+                    # the baselines folder: comparing a baseline with itself proves nothing about the run.
+                    raise InputError(f'{p.relative_to(root)}: that is an approved baseline under {BASELINES} '
+                                     '(by a link or another path to the same file), not a screenshot of this run')
                 shots[m.group(1)] = p
     for pair in args.image or []:
         step, sep, path = pair.partition('=')
-        if not sep or not STEP.match(step) or not path:
-            raise InputError('--image must look like STEP=PATH, e.g. 3=shots/step-3.png')
+        if not sep or not valid_step(step) or not path:
+            raise InputError(f'--image must look like STEP=PATH, e.g. 3=shots/step-3.png (a step number has at most '
+                             f'{MAX_STEP_DIGITS} digits)')
         shot = Path(path)
         if is_baseline(root, shot, index):
             # Comparing a baseline with itself proves nothing about the run.
@@ -677,7 +893,11 @@ def compare(root, args):
         entry = entries.get(step)
         shot = shots.get(step)
         if shot is not None:
-            item['image'] = str(shot.resolve().relative_to(root)) if shot.resolve().is_relative_to(root) else shot.name
+            try:
+                where = resolved(shot)
+            except OSError:   # a link loop: reported below as a screenshot that cannot be read
+                where = shot
+            item['image'] = str(where.relative_to(root)) if where.is_relative_to(root) else shot.name
             if step in supplied:
                 item['image_supplied'] = True
         if entry is None:
@@ -692,8 +912,14 @@ def compare(root, args):
             base = load_baseline(root, entry, args.max_ignored)
             if shot is None:
                 raise CannotCompare('the run has no screenshot for this step')
+            def not_a_baseline(info, shot=shot, step=step):
+                # Again on the file actually opened: a run shot swapped for a link to the baseline after the
+                # is_baseline check above would otherwise be compared with itself.
+                if any(same_file(info, root / BASELINES / e['file']) for e in index):
+                    raise InputError(f'{shot}: that is an approved baseline under {BASELINES}, not a screenshot '
+                                     f'of this run (step {step})')
             try:
-                data = read_capped(shot)
+                data = read_capped(shot, not_a_baseline)
             except OSError as exc:
                 raise CannotCompare(f'cannot read screenshot: {exc.strerror}')
             cur = read_png(data)
@@ -780,18 +1006,18 @@ def is_baseline(root, shot, index):
     path comparison alone misses."""
     folder = root / BASELINES
     try:
-        resolved = shot.resolve()
-        if resolved.is_relative_to(folder.resolve()):
+        real = resolved(shot)
+        if real.is_relative_to(resolved(folder)):
             return True
         if folder.is_dir():
             here = folder.stat()
-            for parent in resolved.parents:
+            for parent in real.parents:
                 try:
                     if os.path.samestat(parent.stat(), here):
                         return True
                 except OSError:
                     continue
-        mine = resolved.stat()
+        mine = real.stat()
     except OSError:
         return False   # no such file: reported as a screenshot that cannot be read
     for e in index:
@@ -801,6 +1027,13 @@ def is_baseline(root, shot, index):
         except OSError:
             continue
     return False
+
+
+def same_file(info, path):
+    try:
+        return os.path.samestat(info, os.stat(str(path)))
+    except OSError:
+        return False
 
 
 def record_failure(target, expected, observed, outcome, exc):
@@ -892,6 +1125,26 @@ def unwritable(target, exc):
 
 
 def main(argv=None):
+    """Run the command line; whatever goes wrong ends as a clean error and exit 1, never a traceback, and for
+    compare also as a failing assertion in CT_ASSERTIONS_FILE, so a test that ignores the exit code cannot pass."""
+    state = {}
+    try:
+        return run_command(argv, state)
+    except Exception as exc:   # a bug or an input nobody foresaw: report it, never pass
+        problem = f'unexpected error: {type(exc).__name__}: {str(exc)[:500]}'
+        target = state.get('target')
+        if target and not state.get('recorded'):
+            try:
+                append_assertions(target, [{'expected': state.get('expected', '[visual] ct-visual.py compare runs'),
+                                            'observed': f'ERROR: {problem}; no verdict was recorded',
+                                            'passed': False, 'outcome': 'error'}])
+            except Exception as also:
+                problem += f'; and it could not be recorded in CT_ASSERTIONS_FILE: {str(also)[:200]}'
+        print(json.dumps({'error': problem}), file=sys.stderr)
+        return 1
+
+
+def run_command(argv, state):
     parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', default='.', help='project root (default: current folder)')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -906,7 +1159,8 @@ def main(argv=None):
     ok.add_argument('--ignore', action='append', metavar='"X,Y,W,H reason"',
                     help='rectangle excluded from comparison (clock, avatar, ad); repeatable')
     ok.add_argument('--max-ignored', type=float, default=0.25,
-                    help='refuse ignore regions covering more than this fraction of the image (default 0.25)')
+                    help='refuse ignore regions covering more than this fraction of the image (default 0.25, '
+                         f'at most {MAX_IGNORED_CEILING})')
     ok.add_argument('--replace', action='store_true', help='replace an existing baseline')
     cmp_ = sub.add_parser('compare', help='compare a run\'s screenshots with their baselines')
     cmp_.add_argument('--flow', required=True)
@@ -922,7 +1176,8 @@ def main(argv=None):
                            'a step that is "same" only because of it is labelled loosened')
     cmp_.add_argument('--max-ignored', type=float, default=DEFAULT_MAX_IGNORED,
                       help=f'cannot compare when ignore regions cover more than this fraction (default '
-                           f'{DEFAULT_MAX_IGNORED}); a step that is "same" only because of a higher value is labelled loosened')
+                           f'{DEFAULT_MAX_IGNORED}, at most {MAX_IGNORED_CEILING}); a step that is "same" only because of a '
+                           'higher value is labelled loosened')
     cmp_.add_argument('--max-regions', type=int, default=20, help='changed regions listed per step (default 20)')
     try:
         try:
@@ -935,26 +1190,37 @@ def main(argv=None):
                 record_failure(target, '[visual] ct-visual.py compare is given a valid command line',
                                f'INVALID INPUT: {exc}; no screenshot was compared', 'invalid_input', exc)
             raise
-        root = Path(args.root).resolve()
         target = os.environ.get('CT_ASSERTIONS_FILE') if args.command == 'compare' else None
+        expected = (f'[visual {str(args.flow)[:MAX_ID]}] run {str(args.run)[:MAX_ID]} can be compared with approved '
+                    'baselines' if target else None)
+        state.update(target=target, expected=expected)
+        try:
+            root = resolved(args.root)
+        except OSError as exc:
+            root = InputError(f'--root cannot be used: {exc.strerror or exc}')
         if args.command == 'baseline':
+            if isinstance(root, InputError):
+                raise root
             print(json.dumps(approve(root, args), indent=2))
             return 0
-        expected = f'[visual {args.flow}] run {args.run} can be compared with approved baselines'
         try:
+            if isinstance(root, InputError):
+                raise root
             report = compare(root, args)
         except InputError as exc:
             # Record the failure too, so a test that ignores this exit code cannot pass.
             if target:
                 record_failure(target, expected, f'INVALID INPUT: {exc}; no screenshot was compared',
                                'invalid_input', exc)
+                state['recorded'] = True
             raise
         except Exception as exc:
-            # An unexpected crash is still a recorded failure, never a missing one; the traceback follows.
+            # An unexpected crash is still a recorded failure, never a missing one, and a clean error.
             if target:
-                record_failure(target, expected, f'ERROR: {type(exc).__name__}: {exc}; no screenshot was compared',
-                               'error', exc)
-            raise
+                record_failure(target, expected, f'ERROR: {type(exc).__name__}: {str(exc)[:500]}; no screenshot '
+                               'was compared', 'error', exc)
+                state['recorded'] = True
+            raise InputError(f'unexpected error: {type(exc).__name__}: {str(exc)[:500]}')
     except InputError as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 1
@@ -970,6 +1236,7 @@ def main(argv=None):
             problem = str(exc) if isinstance(exc, InputError) else unwritable(target, exc)
             print(json.dumps({'error': f'{problem}; the verdicts above were not recorded'}), file=sys.stderr)
             return 1
+        state['recorded'] = True
     return 0 if all(r['verdict'] == 'same' for r in report['steps']) else 4
 
 

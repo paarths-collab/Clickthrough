@@ -63,9 +63,16 @@ Rules:
 - An existing baseline is never overwritten without `--replace`. A stray image
   at the baseline path without an index entry also needs `--replace`.
 - The image must be a PNG the tool can decode; otherwise nothing is recorded.
+- `--by` is one line of visible text, at most 200 characters: no control
+  characters, no line or paragraph separators (U+2028, U+2029), no format
+  characters such as zero-width spaces or bidi overrides.
+- `.clickthrough/baselines/<flow>` must be a real folder inside the baselines
+  folder: a link there (even a dangling one) is refused, never written through.
 - Ignore regions (for clocks, avatars, ads, anything that differs on every
   run) must lie inside the image and carry a reason. Ignore regions covering
-  more than 25% of the image are refused (`--max-ignored`).
+  more than 25% of the image are refused (`--max-ignored`). `--max-ignored`
+  can be raised to at most 0.5: with more than half of the image ignored, a
+  comparison says little about the page, and with all of it ignored, nothing.
 - To change ignore regions, approve again with `--replace`.
 - A flow, step or actor name that differs from an existing baseline's only in
   letter case (`Checkout` and `checkout`) is refused: on a case-insensitive
@@ -85,7 +92,14 @@ python3 .clickthrough/bin/ct-visual.py compare --flow checkout@phone --viewport 
 
 A flow id is one folder name: letters, digits, `_ . -`, and at most one `@`
 between two such names. A slash, a backslash or `..` is refused, so an id
-cannot point outside the run or baselines folder.
+cannot point outside the run or baselines folder. A step is a number of at
+most 9 digits, optionally followed by `-` and an actor (`3`, `3-alice`), as in
+`step-3.png`; a longer number is refused (`--step`, `--image STEP=PATH`, an
+index entry), and a run file `step-<longer number>.png` is not a step
+screenshot. A flow id, a step (with its actor) and a `--run` id each have at
+most 100 characters, and each number in `--ignore` at most 9 digits; longer
+ones are invalid input (exit 1), so a name the filesystem would refuse is
+never a traceback.
 
 Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
 Git-ignored: baselines are expectations, like approved case cards.
@@ -118,8 +132,35 @@ The index also makes a hand edit visible without CI:
 | Image replaced outside `ct-visual.py` (hash differs from `sha256`) | **cannot compare**, naming the file |
 | Index entry edited (ignore regions, approver, hash...) | **cannot compare**: record hash mismatch |
 | Approved image deleted | **cannot compare** |
+| Approved image, or its flow folder, is a link (even to a copy with the approved hash, or a link loop) | **cannot compare**: it is not a file inside the baselines folder |
+| Approved image is not a regular file (a folder, a FIFO) | **cannot compare** |
 | Entry with `source` approved before `record_sha256` covered `source` | **cannot compare**: a person re-approves it with `--replace` |
-| Index not valid YAML or wrong shape (an entry that is not a mapping, a `width` or `height` that is not a positive integer...) | invalid input, exit 1, recorded as a failing assertion |
+| Index not valid YAML (including a value that does not match its tag, such as `!!timestamp yesterday`) or wrong shape, or any entry (of any flow) fails validation | invalid input, exit 1, recorded as a failing assertion |
+| Index is not a regular file (a FIFO), is larger than 8 MiB, or is a link; or the baselines folder is a link out of the project | invalid input, exit 1, recorded as a failing assertion |
+| Baselines folder is a regular file, a dangling link or a link loop (`compare` and `baseline approve`; a missing folder is just "no baselines yet") | invalid input, exit 1, recorded as a failing assertion by `compare` |
+
+Every entry is validated before anything is compared, whichever flow it
+belongs to:
+
+- `version` is the integer 1 and `baselines` a list of mappings with exactly
+  the fields above (`source` optional). An unknown field is refused:
+  `record_sha256` does not cover it.
+- `flow`, `step` and `viewport` follow the command-line rules (a trailing
+  newline is not part of a valid id), and `file` is
+  exactly `<flow>/<step>-<viewport>.png`, so it cannot point outside the folder.
+- `sha256` and `record_sha256` are 64 lowercase hex digits.
+- `width` and `height` are positive integers within the decoder's limits
+  (16384 per side, 16,777,216 pixels).
+- `approved_by` is one line of visible text, at most 200 characters, without
+  leading or trailing spaces (the same characters as `--by`).
+- `approved_on` is a real date written `YYYY-MM-DD`, not before 2000-01-01
+  and not later than tomorrow (one day of slack for time zones).
+- `source`, when present, is a project-relative path without `..`.
+- Each ignore region has non-negative integer `x`, `y`, a nonzero `width` and
+  `height`, a reason (one line of visible text), and lies inside `width` x
+  `height`.
+- No two entries share a flow, step and viewport, or a `file` that differs
+  only in letter case.
 
 Anyone can recompute a SHA-256, so the hashes catch accidents and careless
 edits, not a deliberate swap. Only review of the protected folder stops that.
@@ -161,6 +202,10 @@ as invalid input: comparing a baseline with itself proves nothing. So is any
 other path to the same file: another letter case on a case-insensitive
 filesystem, a bind mount, or a hard link to an approved baseline image (a
 copy is a different file and is not detected).
+The run's own screenshots get the same check: a `step-N.png` in the run that
+is a symbolic or hard link to an approved baseline image, or a run flow folder
+that is a link into `.clickthrough/baselines/`, is refused as invalid input
+(exit 1, recorded as a failing assertion).
 Only `same` passes: a step with no baseline is never reported as a pass.
 
 Options and defaults:
@@ -170,7 +215,7 @@ Options and defaults:
 | `--viewport` | `1280x800` | Which baselines to use. |
 | `--tolerance` | `2` | Per-channel difference (0-255) not counted as a change. |
 | `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. The verdict is decided on the exact pixel counts (`changed_pixels > max_changed x compared_pixels`), so with the default one changed pixel in any size of image is `changed`. |
-| `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. |
+| `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. At most `0.5`; a higher value is invalid input. |
 | `--max-regions` | `20` | Changed regions listed per step; the total is always reported. |
 
 Every compared step reports the `tolerance` it was compared with and
@@ -191,9 +236,9 @@ Loosening is allowed but never silent. A step is loosened when it is `same`
 only because of a `--tolerance` above 2 or a nonzero `--max-changed` (it would
 be `changed` with the defaults; the check always recounts at tolerance 2, so a
 stricter `--tolerance` with `--max-changed` is not loosened when the defaults
-would also say `same`), or because a `--max-ignored` above 0.25 let
-ignore regions cover more than a quarter of the image (with the defaults it
-cannot be compared; with everything ignored, nothing was compared at all). The
+would also say `same`), or because a `--max-ignored` above 0.25 (at most
+0.5) let ignore regions cover more than a quarter of the image (with the
+defaults it cannot be compared). The
 step then carries `"loosened": true`, `loosened_by` (the options responsible)
 and, for the first case, `changed_pixels_at_defaults`; the report lists it in
 `loosened_steps` with a `notice`, printed to stderr too. The recorded
@@ -241,8 +286,12 @@ atomic write, as `ct-trace.py` does. A file that is not a valid list of
 assertions is never overwritten (exit 1). Invalid input is also appended as a
 failing assertion (outcome `invalid_input`), so a test that ignores the exit
 code cannot pass: that includes an invalid command line (an unknown option,
-`--tolerance abc`), which exits 1, not argparse's usual 2. An unexpected crash
-during `compare` is appended too (outcome `error`) before the traceback. When the
+`--tolerance abc`), which exits 1, not argparse's usual 2. An unexpected error
+(an input nobody foresaw, or a bug) in either command prints
+`{"error": "unexpected error: ..."}` and exits 1, never a traceback and never 0;
+for `compare` it is appended too (outcome `error`). Link loops are invalid input
+or a step that cannot be compared on every supported Python, including 3.11 and
+3.12, where `Path.resolve()` of a loop raises `RuntimeError`. When the
 file cannot be written at all (its folder is missing or read-only), the report
 with every verdict is still printed, stderr says
 `cannot write CT_ASSERTIONS_FILE ...; the verdicts above were not recorded`,

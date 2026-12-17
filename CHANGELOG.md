@@ -163,6 +163,20 @@ for another tree, and `ct-check.py --json` adds `product_sha256` and `commit`.
 `ct-visual.py` decides on pixel counts, `ct-applicable.py` says "cannot tell"
 unless it can positively classify a repository as having no interface, and
 `ct-adopt.py` records failures outside test cases.
+`ct-visual.py` validates every baseline index entry before comparing (hashes,
+dimensions, date, approver, ignore regions inside the image, no unknown fields
+or letter-case duplicates) and refuses a baseline image linked out of the
+baselines folder; `--max-ignored` can no longer be raised above 0.5.
+A damaged index (a value that does not match its YAML tag, a FIFO, a link, over
+8 MiB) is invalid input, never a traceback or a hang, and a run screenshot that
+is a link to its approved baseline is refused like `--image` (checked again on
+the file actually read). A step number has at most 9 digits, and a baselines
+folder that is a file, a dangling link or a loop is invalid input for `compare`
+and `baseline approve`.
+A link loop (index, flow folder, `--root`, `--image`) is no longer a traceback
+on Python 3.11 and 3.12; flow, step and run ids have at most 100 characters and
+`--ignore` numbers at most 9 digits; and any unexpected error exits 1 with a
+JSON error (and, for `compare`, a failing assertion), never a traceback.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
