@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Read-only checks on a live website, with recorded consent (docs/live-checks.md).
+
+Usage:
+    clickthrough live consent --origin https://example.com --by NAME --scope read-only --expires DATE
+    clickthrough live revoke --origin https://example.com
+    clickthrough live consents
+    clickthrough live check --origin https://example.com [--path /] [--path /pricing] [--max-links 100]
+        [--interval 1.0] [--max-requests 300] [--impact serious] [--screenshots] [--json]
+
+`consent` writes a record to .clickthrough/live/consent.yaml: who gave it, for which origin, the scope (only
+read-only exists), when it was made, when it expires, and a hash of those fields. `check` runs only with a
+record for that exact origin (scheme, host and port) that is unexpired and unedited; otherwise it refuses
+before any request is sent.
+
+A check loads the given pages of that origin in Chromium and reports page loads, console and page errors,
+failed requests, basic accessibility (axe-core) and broken links (same origin only, HEAD then GET). It
+respects robots.txt, spaces its own requests at least --interval seconds apart, and is read-only in the
+browser: every request that is not GET or HEAD, every form submission, every navigation the page starts on
+its own and every WebSocket is blocked, and each blocked attempt is recorded. Results are labelled
+"live check" and are never journey evidence: they cannot make READY.
+
+Exit codes (check):
+    0  no problems found on the pages and links checked
+    1  problems found (a page or link failed, console or page errors, failed requests, accessibility)
+    2  refused (no valid consent for this origin), invalid input, or the browser could not start
+Other commands exit 0 on success and 2 on a refusal or invalid input.
+
+Needs PyYAML; `check` also needs Playwright with Chromium (the browser extra of the package).
+"""
+import argparse
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+import urllib.robotparser
+from urllib.parse import urldefrag, urlsplit
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import yaml  # noqa: E402
+from ct_core import LIVE_DIR, LIVE_PNG_MARK, UnsafeWrite, project_write_text, redact  # noqa: E402
+
+CONSENT_FILE = LIVE_DIR + '/consent.yaml'
+CHECKS_DIR = LIVE_DIR + '/checks'
+LABEL = 'live check'
+SCOPES = ('read-only',)
+RECORD_FIELDS = ('origin', 'by', 'scope', 'created', 'expires', 'statement')
+STATEMENT = ('The person named in `by` states that the owner of this origin allows read-only automated checks '
+             'of it by Clickthrough until `expires`.')
+MAX_CONSENT_DAYS = 366
+ROBOTS_AGENT = 'ClickthroughLiveCheck'
+USER_AGENT_TAG = ROBOTS_AGENT + '/1.0 (read-only; consent recorded)'
+READ_METHODS = ('GET', 'HEAD')
+MIN_INTERVAL = 0.25
+NOT_EVIDENCE = ('A live check is not journey evidence: it never counts toward READY, and its files are refused '
+                'as receipts, artifacts and captures (docs/live-checks.md).')
+# The same default selectors as the browser run's blur rules; a project adds its own under
+# sensitive_selectors in .clickthrough/config.yaml.
+DEFAULT_SENSITIVE = ('input[type="password" i]', 'input[type="email" i]', '[autocomplete~="email" i]',
+                     '[autocomplete*="cc-" i]', '[autocomplete~="one-time-code" i]', '[data-ct-sensitive]')
+MAX_SELECTORS = 50
+BAD_SELECTOR = re.compile(r'[{};<]|/\*')
+IMPACTS = ('minor', 'moderate', 'serious', 'critical')
+# Runs in every document before the page's own scripts: a form submission is recorded and stopped, whether it
+# comes from a submit event (a click, Enter, requestSubmit) or from form.submit(), which fires no event.
+FORM_GUARD = r'''(() => {
+  const report = (detail) => { try { window.__ctLiveBlocked(detail); } catch (e) {} };
+  const describe = (form, via) => ({kind: 'form submission', via: via,
+    method: String((form && form.getAttribute && form.getAttribute('method')) || 'get').toUpperCase(),
+    url: String((form && form.action) || location.href)});
+  window.addEventListener('submit', (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    report(describe(event.target, 'submit event'));
+  }, true);
+  const proto = HTMLFormElement.prototype;
+  Object.defineProperty(proto, 'submit', {configurable: false, writable: false,
+    value: function () { report(describe(this, 'form.submit()')); }});
+})();'''
+
+
+class Refused(Exception):
+    """The check may not run (no valid consent, robots.txt, input)."""
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(moment):
+    return moment.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+
+def parse_iso(text):
+    if not isinstance(text, str):
+        raise ValueError('not a date and time')
+    moment = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    if moment.tzinfo is None:
+        raise ValueError(f'{text} has no time zone')
+    return moment.astimezone(timezone.utc)
+
+
+def normalize_origin(text):
+    """scheme://host[:port] in lower case, with the default port left out. Anything else is refused."""
+    if not isinstance(text, str) or not text.strip():
+        raise Refused('give --origin as scheme://host[:port], for example https://example.com')
+    parts = urlsplit(text.strip())
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https'):
+        raise Refused(f'{text}: an origin starts with http:// or https://')
+    if parts.username is not None or parts.password is not None:
+        raise Refused(f'{text}: an origin has no user name or password')
+    if parts.path not in ('', '/') or parts.query or parts.fragment:
+        raise Refused(f'{text}: an origin is scheme://host[:port] with no path, query or fragment; '
+                      'give pages with --path')
+    try:
+        port = parts.port
+    except ValueError:
+        raise Refused(f'{text}: the port is not a number from 0 to 65535') from None
+    host = parts.hostname
+    if not host:
+        raise Refused(f'{text}: no host')
+    try:
+        host = host.encode('idna').decode('ascii').lower() if not host.startswith('[') and ':' not in host else host
+    except UnicodeError:
+        raise Refused(f'{text}: the host is not a valid name') from None
+    shown = f'[{host}]' if ':' in host else host
+    default = {'http': 80, 'https': 443}[scheme]
+    return f'{scheme}://{shown}' + (f':{port}' if port is not None and port != default else '')
+
+
+def url_origin(url):
+    try:
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+            return None
+        return normalize_origin(f'{parts.scheme}://{parts.netloc.rsplit("@", 1)[-1]}')
+    except (Refused, ValueError):
+        return None
+
+
+def parse_expires(text, now):
+    """A date (valid to the end of that day, UTC) or a date and time with a zone; in the future, within a year."""
+    try:
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text or ''):
+            moment = datetime.combine(date.fromisoformat(text), datetime.min.time(), timezone.utc) + timedelta(days=1)
+        else:
+            moment = parse_iso(text)
+    except ValueError as exc:
+        raise Refused(f'--expires {text!r}: give a date (YYYY-MM-DD, valid to the end of that day, UTC) or a date '
+                      f'and time with a zone ({exc})') from None
+    if moment <= now:
+        raise Refused(f'--expires {text}: that is not in the future')
+    if moment > now + timedelta(days=MAX_CONSENT_DAYS):
+        raise Refused(f'--expires {text}: consent lasts at most {MAX_CONSENT_DAYS} days; record it again when it ends')
+    return moment
+
+
+def record_hash(record):
+    body = json.dumps({k: record.get(k) for k in RECORD_FIELDS}, sort_keys=True, separators=(',', ':'))
+    return 'sha256:' + hashlib.sha256(body.encode()).hexdigest()
+
+
+def make_record(origin, by, scope, expires, now):
+    by = ' '.join(str(by or '').split())
+    if not by or len(by) > 200:
+        raise Refused('give --by: the name of the person who records the consent (at most 200 characters)')
+    if scope not in SCOPES:
+        raise Refused(f'--scope {scope!r}: the only scope is read-only')
+    record = {'origin': normalize_origin(origin), 'by': by, 'scope': scope, 'created': iso(now),
+              'expires': iso(expires), 'statement': STATEMENT}
+    record['hash'] = record_hash(record)
+    return record
+
+
+def real_file(root, relative):
+    """The path of a project file that is a regular file reached without symbolic links, or None when missing."""
+    root = Path(root).resolve()
+    path = root
+    for name in Path(relative).parts:
+        path = path / name
+        if path.is_symlink():
+            raise Refused(f'{relative}: {path.relative_to(root)} is a symbolic link; refusing to read through it')
+    if not os.path.lexists(path):
+        return None
+    if not path.is_file():
+        raise Refused(f'{relative} is not a regular file')
+    return path
+
+
+def read_consents(root):
+    path = real_file(root, CONSENT_FILE)
+    if path is None:
+        return []
+    try:
+        data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise Refused(f'{CONSENT_FILE} cannot be read: {" ".join(str(exc).split())}') from None
+    if data is None:
+        return []
+    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('consents'), list):
+        raise Refused(f'{CONSENT_FILE} is not a consent file (version: 1 with a list of consents); record consent '
+                      'again with clickthrough live consent')
+    return data['consents']
+
+
+def write_consents(root, records):
+    text = ('# Written by `clickthrough live consent` (docs/live-checks.md). Each record is hashed: an edited\n'
+            '# record is refused. Record consent again instead of editing it.\n'
+            + yaml.safe_dump({'version': 1, 'consents': records}, sort_keys=False, allow_unicode=True))
+    try:
+        project_write_text(root, CONSENT_FILE, text)
+    except UnsafeWrite as exc:
+        raise Refused(str(exc)) from None
+
+
+def consent_problem(record, origin, now):
+    """Why this record does not allow a check of origin now, or None."""
+    if not isinstance(record, dict):
+        return 'the record is not a mapping'
+    if record.get('origin') != origin:
+        return f'the record is for {record.get("origin")}, not {origin}'
+    if record.get('hash') != record_hash(record):
+        return 'the record was edited after it was written (its hash does not match); record consent again'
+    if record.get('scope') not in SCOPES:
+        return f'its scope is {record.get("scope")!r}, not read-only'
+    try:
+        created, expires = parse_iso(record.get('created')), parse_iso(record.get('expires'))
+    except ValueError:
+        return 'its created or expires time cannot be read'
+    if created > now + timedelta(minutes=5):
+        return f'it was created in the future ({record["created"]})'
+    if expires <= now:
+        return f'it expired at {record["expires"]}'
+    return None
+
+
+def valid_consent(root, origin, now=None):
+    """The consent record allowing a read-only check of exactly this origin now. Raises Refused otherwise."""
+    now = now or now_utc()
+    origin = normalize_origin(origin)
+    records = read_consents(root)
+    mine = [r for r in records if isinstance(r, dict) and r.get('origin') == origin]
+    if not mine:
+        others = sorted({str(r.get('origin')) for r in records if isinstance(r, dict)})
+        raise Refused(f'no consent is recorded for {origin}' + (f' (consent is recorded for {", ".join(others)} only; '
+                      'consent covers one exact origin: scheme, host and port)' if others else '')
+                      + '. A person allowed to approve checks of this site records it with: clickthrough live consent '
+                      f'--origin {origin} --by NAME --scope read-only --expires YYYY-MM-DD. Nothing was requested')
+    problems = [consent_problem(r, origin, now) for r in mine]
+    for record, problem in zip(mine, problems):
+        if problem is None:
+            return record
+    raise Refused(f'the consent recorded for {origin} does not allow a check: {"; ".join(problems)}. Nothing was requested')
+
+
+class RateLimit:
+    """At most one request every `interval` seconds: each wait() returns no sooner than interval after the last."""
+
+    def __init__(self, interval, clock=time.monotonic, sleep=time.sleep):
+        self.interval, self.clock, self.sleep = interval, clock, sleep
+        self.last = None
+        self.count = 0
+
+    def wait(self):
+        if self.last is not None:
+            left = self.interval - (self.clock() - self.last)
+            while left > 0:
+                self.sleep(left)
+                left = self.interval - (self.clock() - self.last)
+        self.last = self.clock()
+        self.count += 1
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def http_request(url, method, limiter, timeout=15):
+    """(status, location, error) for one rate-limited request; redirects are not followed, at most 64 KiB read."""
+    limiter.wait()
+    request = urllib.request.Request(url, method=method, headers={'User-Agent': USER_AGENT_TAG})
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            body = response.read(65536) if method == 'GET' else b''
+            return response.status, None, None, body
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get('Location'), None, b''
+    except (urllib.error.URLError, OSError, ValueError, socket.timeout) as exc:
+        return None, None, ' '.join(str(getattr(exc, 'reason', exc)).split()), b''
+
+
+class Robots:
+    """robots.txt of the origin, read as RFC 9309 says: 4xx allows everything, except 401 and 403, which, like a
+    5xx or an unreachable file, disallow everything."""
+
+    def __init__(self, origin, limiter):
+        self.url = origin + '/robots.txt'
+        status, _, error, body = http_request(self.url, 'GET', limiter)
+        self.parser = urllib.robotparser.RobotFileParser(self.url)
+        self.status = status
+        if status is not None and 200 <= status < 300:
+            self.rule = 'read'
+            self.parser.parse(body.decode('utf-8', errors='replace').splitlines())
+        elif status is not None and 300 <= status < 400:
+            self.rule = 'disallow all (robots.txt redirects; redirects are not followed)'
+            self.parser.disallow_all = True
+        elif status in (401, 403):
+            self.rule = f'disallow all (robots.txt answered {status})'
+            self.parser.disallow_all = True
+        elif status is not None and 400 <= status < 500:
+            self.rule = f'allow all (no robots.txt: {status})'
+            self.parser.allow_all = True
+        else:
+            self.rule = 'disallow all (robots.txt could not be read: ' + (f'HTTP {status}' if status else str(error)) + ')'
+            self.parser.disallow_all = True
+        delay = self.parser.crawl_delay(ROBOTS_AGENT) if self.rule == 'read' else None
+        self.crawl_delay = float(delay) if delay is not None else None
+
+    def allows(self, url):
+        return self.parser.can_fetch(ROBOTS_AGENT, url)
+
+    def summary(self):
+        return {'url': self.url, 'status': self.status, 'rule': self.rule, 'user_agent': ROBOTS_AGENT,
+                'crawl_delay': self.crawl_delay}
+
+
+def same_origin_link(href, origin):
+    """The link without its fragment when it is an http(s) URL on this origin, else None."""
+    if not isinstance(href, str):
+        return None
+    url = urldefrag(href.strip())[0]
+    return url if url and url_origin(url) == origin else None
+
+
+def check_links(links, origin, robots, limiter, max_links):
+    """Status of each same-origin link: HEAD, then GET when HEAD is not allowed (405 or 501)."""
+    results = []
+    checked = 0
+    for url in links:
+        if url_origin(url) != origin:
+            results.append({'url': url, 'result': 'not checked: another origin'})
+            continue
+        if not robots.allows(url):
+            results.append({'url': url, 'result': 'not checked: robots.txt disallows it'})
+            continue
+        if checked >= max_links:
+            results.append({'url': url, 'result': f'not checked: over --max-links {max_links}'})
+            continue
+        checked += 1
+        status, location, error, _ = http_request(url, 'HEAD', limiter)
+        method = 'HEAD'
+        if status in (405, 501):
+            status, location, error, _ = http_request(url, 'GET', limiter)
+            method = 'GET'
+        entry = {'url': url, 'method': method}
+        if status is None:
+            entry.update(result='broken', error=error)
+        else:
+            entry['status'] = status
+            if status >= 400:
+                entry['result'] = 'broken'
+            elif 300 <= status < 400:
+                entry.update(result='redirect (not followed)', location=location)
+            else:
+                entry['result'] = 'ok'
+        results.append(entry)
+    return results
+
+
+def sensitive_selectors(root, extra=()):
+    selectors = list(DEFAULT_SENSITIVE)
+    config = real_file(root, '.clickthrough/config.yaml')
+    if config is not None:
+        try:
+            data = yaml.safe_load(config.read_text(encoding='utf-8')) or {}
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise Refused(f'.clickthrough/config.yaml cannot be read: {" ".join(str(exc).split())}') from None
+        own = data.get('sensitive_selectors', []) if isinstance(data, dict) else None
+        if not isinstance(own, list):
+            raise Refused('sensitive_selectors in .clickthrough/config.yaml must be a list of CSS selectors')
+        selectors += own
+    selectors += list(extra)
+    if len(selectors) - len(DEFAULT_SENSITIVE) > MAX_SELECTORS:
+        raise Refused(f'at most {MAX_SELECTORS} sensitive selectors')
+    for selector in selectors:
+        if not isinstance(selector, str) or not selector.strip() or BAD_SELECTOR.search(selector):
+            raise Refused(f'sensitive selector {selector!r} is refused: a CSS selector without {{, }}, ;, /* or <')
+    return selectors
+
+
+def mark_png(data):
+    """The PNG with a tEXt chunk (clickthrough: live check) after its header chunk."""
+    if not data.startswith(b'\x89PNG\r\n\x1a\n') or data[12:16] != b'IHDR':
+        raise ValueError('not a PNG')
+    end = 8 + 12 + struct.unpack('>I', data[8:12])[0]
+    payload = LIVE_PNG_MARK   # recognised wherever the file is copied (ct_core.capture_problem)
+    chunk = struct.pack('>I', len(payload)) + b'tEXt' + payload + struct.pack('>I', zlib.crc32(b'tEXt' + payload))
+    return data[:end] + chunk + data[end:]
+
+
+def write_new_binary(folder, name, data):
+    fd = os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
+
+
+class Browser:
+    """One Chromium context for the check, read-only at the browser: see FORM_GUARD and route()."""
+
+    def __init__(self, playwright, origin, limiter, max_requests, blocked, events):
+        self.origin, self.limiter, self.max_requests = origin, limiter, max_requests
+        self.blocked, self.events = blocked, events
+        self.requests = 0
+        self.over_cap = 0
+        self.allow_navigation = False
+        self.current = None
+        self.browser = playwright.chromium.launch()
+        probe = self.browser.new_page()
+        agent = probe.evaluate('navigator.userAgent')
+        probe.close()
+        self.context = self.browser.new_context(service_workers='block', accept_downloads=False,
+                                                user_agent=agent + ' ' + USER_AGENT_TAG,
+                                                viewport={'width': 1280, 'height': 800})
+        self.context.set_default_timeout(30000)
+        self.context.expose_binding('__ctLiveBlocked', self.page_reported)
+        self.context.add_init_script(FORM_GUARD)
+        self.context.route('**/*', self.route)
+        if hasattr(self.context, 'route_web_socket'):
+            self.context.route_web_socket('**/*', self.web_socket)
+        self.page = self.context.new_page()
+        self.page.on('console', self.console)
+        self.page.on('pageerror', lambda e: self.event('pageerror', str(e)))
+        self.page.on('requestfailed', self.request_failed)
+        self.page.on('response', self.response)
+        self.blocked_requests = set()
+
+    def console(self, message):
+        # The browser logs each request this check blocked as a console error: that is the block, already
+        # recorded in `blocked`, not an error of the site.
+        if message.type == 'error' and 'ERR_BLOCKED_BY_CLIENT' not in message.text:
+            self.event('console', message.text)
+
+    def event(self, kind, message, **extra):
+        self.events.append({'kind': kind, 'page': self.current, 'message': redact(message)[:500], **extra})
+
+    def block(self, kind, method, url, **extra):
+        self.blocked.append({'kind': kind, 'method': method, 'url': redact(url), 'page': self.current, **extra})
+
+    def page_reported(self, source, detail):
+        detail = detail if isinstance(detail, dict) else {}
+        self.block(str(detail.get('kind', 'form submission')), str(detail.get('method', '')), str(detail.get('url', '')),
+                   via=str(detail.get('via', '')))
+
+    def route(self, route):
+        request = route.request
+        method = request.method.upper()
+        if method not in READ_METHODS:
+            self.blocked_requests.add(id(request))
+            self.block('write request', method, request.url, resource_type=request.resource_type)
+            return route.abort('blockedbyclient')
+        if request.is_navigation_request():
+            try:
+                frame = request.frame
+            except Exception:     # a popup the page opened: its frame does not exist yet
+                frame = None
+            top = frame is None or frame.parent_frame is None
+        if request.is_navigation_request() and top:
+            # A top-level navigation (this page, or a popup the page opened) that the check did not start.
+            if frame != self.page.main_frame or not self.allow_navigation:
+                self.blocked_requests.add(id(request))
+                self.block('navigation started by the page', method, request.url)
+                return route.abort('blockedbyclient')
+            self.allow_navigation = False
+        self.requests += 1
+        if self.requests > self.max_requests:
+            self.over_cap += 1
+            self.blocked_requests.add(id(request))
+            return route.abort('blockedbyclient')
+        return route.continue_()
+
+    def web_socket(self, ws):
+        # Never connected to the server: the page's socket stays open to nothing, and nothing it sends leaves the
+        # browser. (Closing it from this handler would wait on the handler itself.)
+        self.block('websocket', 'GET', ws.url)
+
+    def request_failed(self, request):
+        if id(request) not in self.blocked_requests:
+            self.event('failed request', f'{request.method} {request.url}: {request.failure}', url=redact(request.url))
+
+    def response(self, response):
+        if response.status >= 400:
+            self.event('http error', f'{response.request.method} {response.url} answered {response.status}',
+                       url=redact(response.url), status=response.status)
+
+    def load(self, url, settle_ms):
+        self.limiter.wait()
+        self.current = url
+        self.allow_navigation = True
+        started = time.monotonic()
+        try:
+            response = self.page.goto(url, wait_until='load')
+        finally:
+            self.allow_navigation = False
+        loaded_ms = int((time.monotonic() - started) * 1000)
+        self.page.wait_for_timeout(settle_ms)
+        return response, loaded_ms
+
+    def close(self):
+        try:
+            self.context.close()
+        finally:
+            self.browser.close()
+
+
+def accessibility(page, impact, folder, index):
+    import ct_quick
+    raw = page.evaluate(ct_quick.axe_script(ct_quick.load_axe()), ct_quick.AXE_VERSION)
+    if raw.get('error') or raw.get('version') != ct_quick.AXE_VERSION:
+        return {'result': 'not checked', 'reason': str(raw.get('error') or 'axe-core reported another version')}
+    artifact = ct_quick.axe_artifact(raw, impact, page.url)
+    failing = ct_quick.failing_violations(artifact['violations'], impact)
+    name = f'page-{index}-axe.json'
+    write_new_binary(folder, name, (json.dumps(redact(artifact), indent=2) + '\n').encode())
+    return {'result': 'checked', 'artifact': name, 'impact_threshold': impact, 'violations': len(artifact['violations']),
+            'failing': [f'{v["id"]} ({v["impact"]})' for v in failing], 'needs_review': len(artifact['needs_review']),
+            'note': ct_quick.AXE_NOTE}
+
+
+def check_selectors(page, selectors):
+    for selector in selectors:
+        try:
+            page.evaluate('s => document.querySelectorAll(s).length', selector)
+        except Exception:
+            raise Refused(f'sensitive selector {selector!r} is not a CSS selector the browser can read') from None
+
+
+def run_check(root, args):
+    root = Path(root).resolve()
+    origin = normalize_origin(args.origin)
+    consent = valid_consent(root, origin)
+    if args.interval < MIN_INTERVAL:
+        raise Refused(f'--interval {args.interval}: at least {MIN_INTERVAL} seconds between requests')
+    if args.max_links < 0 or args.max_requests < 1 or args.settle_ms < 0:
+        raise Refused('--max-links, --max-requests and --settle-ms must not be negative (--max-requests at least 1)')
+    pages = []
+    for path in args.path or ['/']:
+        if not isinstance(path, str) or not path.startswith('/') or path.startswith('//'):
+            raise Refused(f'--path {path!r}: give a path on the origin, starting with one /')
+        pages.append(origin + path)
+    selectors = sensitive_selectors(root, args.sensitive_selector or ()) if args.screenshots else []
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise Refused('Playwright is not installed in this Python: install the package with the browser extra, or '
+                      'python3 -m pip install -r templates/browser-requirements.txt, then python3 -m playwright '
+                      'install chromium') from None
+    stamp = now_utc().strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
+    relative = f'{CHECKS_DIR}/{stamp}'
+    try:
+        project_write_text(root, LIVE_DIR + '/.gitignore',
+                           '# Live check results can show a live site and its data: kept out of Git.\nchecks/\n')
+        project_write_text(root, relative + '/report.json', '{}\n')
+    except UnsafeWrite as exc:
+        raise Refused(str(exc)) from None
+    folder = root / relative
+    limiter = RateLimit(args.interval)
+    report = {'label': LABEL, 'counts_as_journey_evidence': False, 'note': NOT_EVIDENCE, 'origin': origin,
+              'consent': {k: consent[k] for k in ('by', 'scope', 'created', 'expires', 'hash')},
+              'started_at': iso(now_utc()), 'folder': relative}
+    robots = Robots(origin, limiter)
+    if robots.crawl_delay and robots.crawl_delay > limiter.interval:
+        limiter.interval = robots.crawl_delay
+    report['robots'] = robots.summary()
+    report['settings'] = {'interval_seconds': limiter.interval, 'max_links': args.max_links,
+                          'max_browser_requests': args.max_requests, 'impact': args.impact,
+                          'screenshots': bool(args.screenshots), **({'sensitive_selectors': selectors} if selectors else {})}
+    blocked, events, results, found_links = [], [], [], []
+    with sync_playwright() as playwright:
+        try:
+            browser = Browser(playwright, origin, limiter, args.max_requests, blocked, events)
+        except Exception as exc:
+            raise Refused('Chromium could not start: ' + ' '.join(str(exc).split())[:400]
+                          + '; run python3 -m playwright install chromium') from None
+        try:
+            if selectors:
+                check_selectors(browser.page, selectors)
+            for index, url in enumerate(pages, 1):
+                entry = {'url': url}
+                results.append(entry)
+                if not robots.allows(url):
+                    entry['result'] = 'not loaded: robots.txt disallows it'
+                    continue
+                before = len(events)
+                try:
+                    response, loaded_ms = browser.load(url, args.settle_ms)
+                except Exception as exc:
+                    entry.update(result='failed to load', error=' '.join(str(exc).split())[:400])
+                    continue
+                entry.update(status=response.status if response else None, load_ms=loaded_ms,
+                             final_url=redact(browser.page.url), title=redact(browser.page.title())[:200])
+                entry['result'] = 'loaded' if response and response.status < 400 else 'failed to load'
+                if url_origin(browser.page.url) != origin:
+                    entry['note'] = 'the page ended on another origin; its links and accessibility were not checked'
+                    entry['events'] = len(events) - before
+                    continue
+                try:
+                    entry['accessibility'] = accessibility(browser.page, args.impact, folder, index)
+                    hrefs = browser.page.eval_on_selector_all('a[href]', 'els => els.map(e => e.href)')
+                    own = [same_origin_link(h, origin) for h in hrefs]
+                    entry['links'] = {'same_origin': len({u for u in own if u}),
+                                      'other_origin_not_checked': len({h for h, u in zip(hrefs, own) if not u})}
+                    for link in own:
+                        if link and link not in found_links:
+                            found_links.append(link)
+                    if args.screenshots:
+                        shot = browser.page.screenshot(mask=[browser.page.locator(s) for s in selectors])
+                        name = f'page-{index}.png'
+                        write_new_binary(folder, name, mark_png(shot))
+                        entry['screenshot'] = name
+                except Exception as exc:     # the page went away or refused a script: say what was not checked
+                    entry['not_checked'] = ('accessibility, links or screenshot: '
+                                            + ' '.join(str(exc).split())[:300])
+                entry['events'] = len(events) - before
+        finally:
+            browser.close()
+    links = check_links(found_links, origin, robots, limiter, args.max_links)
+    report.update(pages=results, links=links, events=events, blocked=blocked,
+                  requests={'browser_requests_allowed': min(browser.requests, args.max_requests),
+                            'browser_requests_over_cap': browser.over_cap,
+                            'paced_requests_by_the_check': limiter.count},
+                  finished_at=iso(now_utc()))
+    problems = []
+    for page in results:
+        if page['result'] == 'failed to load':
+            problems.append(f'{page["url"]}: failed to load' + (f' ({page.get("status") or page.get("error")})'))
+        failing = (page.get('accessibility') or {}).get('failing')
+        if failing:
+            problems.append(f'{page["url"]}: accessibility: {", ".join(failing)}')
+        if (page.get('accessibility') or {}).get('result') == 'not checked':
+            problems.append(f'{page["url"]}: accessibility not checked: {page["accessibility"]["reason"]}')
+        if page.get('not_checked'):
+            problems.append(f'{page["url"]}: not checked: {page["not_checked"]}')
+    problems += [f'broken link {item["url"]}: {item.get("status") or item.get("error")}' for item in links if item['result'] == 'broken']
+    problems += [f'{e["kind"]} on {e["page"]}: {e["message"]}' for e in events]
+    report['problems'] = problems
+    report['outcome'] = 'problems found' if problems else 'no problems found on the pages and links checked'
+    project_write_text(root, relative + '/report.json', json.dumps(redact(report), indent=2) + '\n')
+    return report
+
+
+def print_report(report, as_json):
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return
+    print(f'LIVE CHECK of {report["origin"]} (not journey evidence; never counts toward READY)')
+    print(f'consent: {report["consent"]["by"]}, {report["consent"]["scope"]}, expires {report["consent"]["expires"]}')
+    print(f'robots.txt: {report["robots"]["rule"]}')
+    for page in report['pages']:
+        print(f'page {page["url"]}: {page["result"]}' + (f' ({page["status"]}, {page["load_ms"]} ms)' if 'load_ms' in page else ''))
+    counts = {}
+    for item in report['links']:
+        counts[item['result']] = counts.get(item['result'], 0) + 1
+    print('links: ' + (', '.join(f'{n} {k}' for k, n in sorted(counts.items())) or 'none found'))
+    if report['blocked']:
+        print(f'blocked (read-only): {len(report["blocked"])} attempt(s)')
+        for item in report['blocked'][:20]:
+            print(f'  {item["kind"]}: {item["method"]} {item["url"]}')
+    for problem in report['problems'][:50]:
+        print('problem: ' + problem)
+    print(f'{report["outcome"]}; report: {report["folder"]}/report.json')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='clickthrough live', description=__doc__.split('\n\n')[0])
+    parser.add_argument('--project', default='.', help='project folder (default: the current folder)')
+    sub = parser.add_subparsers(dest='command', required=True)
+    give = sub.add_parser('consent', help='record consent for read-only checks of one origin')
+    give.add_argument('--origin', required=True, help='scheme://host[:port], for example https://example.com')
+    give.add_argument('--by', required=True, help='who records the consent, and answers for it')
+    give.add_argument('--scope', required=True, choices=SCOPES)
+    give.add_argument('--expires', required=True, help='YYYY-MM-DD (to the end of that day, UTC), at most a year ahead')
+    take = sub.add_parser('revoke', help='remove the consent recorded for one origin')
+    take.add_argument('--origin', required=True)
+    sub.add_parser('consents', help='list the recorded consents and whether each allows a check now')
+    check = sub.add_parser('check', help='read-only check of a live site that has recorded consent')
+    check.add_argument('--origin', required=True)
+    check.add_argument('--path', action='append', help='a page to load, starting with / (repeatable; default /)')
+    check.add_argument('--max-links', type=int, default=100, help='same-origin links to check at most (default 100)')
+    check.add_argument('--interval', type=float, default=1.0,
+                       help=f'seconds between requests the check makes (default 1.0, at least {MIN_INTERVAL}; '
+                            'a larger robots.txt Crawl-delay wins)')
+    check.add_argument('--max-requests', type=int, default=300, help='browser requests allowed in all (default 300)')
+    check.add_argument('--settle-ms', type=int, default=1000, help='wait after each page loads (default 1000)')
+    check.add_argument('--impact', choices=IMPACTS, default='serious', help='accessibility violations at or above this are problems')
+    check.add_argument('--screenshots', action='store_true', help='save a screenshot of each page, sensitive elements masked')
+    check.add_argument('--sensitive-selector', action='append', help='another CSS selector to mask (repeatable)')
+    check.add_argument('--json', action='store_true', help='print the report as JSON')
+    args = parser.parse_args(argv)
+    root = Path(args.project)
+    if not root.is_dir():
+        print(f'clickthrough live: {args.project} is not a folder', file=sys.stderr)
+        return 2
+    try:
+        if args.command == 'consent':
+            record = make_record(args.origin, args.by, args.scope, parse_expires(args.expires, now_utc()), now_utc())
+            records = [r for r in read_consents(root) if not (isinstance(r, dict) and r.get('origin') == record['origin'])]
+            write_consents(root, records + [record])
+            print(f'consent recorded in {CONSENT_FILE}: read-only checks of {record["origin"]} until {record["expires"]}, '
+                  f'by {record["by"]} ({record["hash"]})')
+            print('You state that the owner of this site allows these checks. Clickthrough cannot verify that '
+                  '(docs/live-checks.md, "Your responsibilities").')
+            return 0
+        if args.command == 'revoke':
+            origin = normalize_origin(args.origin)
+            records = read_consents(root)
+            kept = [r for r in records if not (isinstance(r, dict) and r.get('origin') == origin)]
+            if len(kept) == len(records):
+                raise Refused(f'no consent is recorded for {origin}')
+            write_consents(root, kept)
+            print(f'consent for {origin} removed from {CONSENT_FILE}')
+            return 0
+        if args.command == 'consents':
+            now = now_utc()
+            for record in read_consents(root):
+                origin = record.get('origin') if isinstance(record, dict) else None
+                problem = consent_problem(record, origin, now)
+                print(f'{origin}: ' + ('allows read-only checks until ' + record['expires'] if problem is None else 'does not allow checks: ' + problem))
+            return 0
+        report = run_check(root, args)
+    except Refused as exc:
+        print(f'clickthrough live: REFUSED: {exc}', file=sys.stderr)
+        return 2
+    print_report(report, args.json)
+    return 1 if report['problems'] else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

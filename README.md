@@ -202,6 +202,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+| Read-only checks of a live site after a person records consent: page loads, broken links, console errors, failed requests, basic accessibility; robots.txt and pacing respected, writes blocked in the browser; never counts toward READY | `ct-live.py` (`clickthrough live`) | [live checks](docs/live-checks.md) |
 | Record stated requirements as checked quotes and map each to a flow | `ct-requirements.py` | [requirements import](docs/requirements-import.md) |
 | Turn a user complaint into a reproduction (`ct-repro` skill) and check its outcome against the receipts | `ct-complaint.py` | [complaints](docs/complaints.md) |
 | Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (env-only is a hygiene filter, not a secret boundary; no sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |

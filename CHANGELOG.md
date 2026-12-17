@@ -39,6 +39,22 @@ Without Node.js the explore tools are absent and `doctor` says why. Without
 `mcp.yaml` the server is the read-only v2.0 server. Not live-tested in Codex or
 Cursor.
 
+Read-only live checks with recorded consent ([docs/live-checks.md](docs/live-checks.md)).
+`clickthrough live consent --origin URL --by NAME --scope read-only --expires DATE`
+writes a hashed record to `.clickthrough/live/consent.yaml`; `clickthrough live
+check --origin URL` runs only with an unexpired, unedited record for that exact
+origin, and otherwise refuses before any request. It loads the given pages in
+Chromium and reports page loads, console and page errors, failed requests,
+axe-core accessibility and same-origin broken links (HEAD, then GET), respecting
+robots.txt and spacing its own requests (`--interval`, a longer Crawl-delay
+wins). Read-only is enforced in the browser: every request that is not GET or
+HEAD, every form submission, navigations the page starts and WebSockets are
+blocked and recorded. Optional screenshots mask the same sensitive elements as
+the browser run. Results are labelled "live check" and never count toward READY:
+the gate now refuses a receipt or artifact under `.clickthrough/live/`, `ct.py
+run` and `ct.py record` refuse files there, and a live check screenshot copied
+into a run folder is refused as a capture. Tested against a local server only.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted
