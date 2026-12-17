@@ -879,13 +879,17 @@ API keys, session tokens, passwords and other credential fields (also
 `pass=VALUE`, a `Basic` credential with or without its `Authorization` label,
 and values written with a space, as in `--password VALUE`, `api_key VALUE` or
 `X-Api-Key VALUE` when the value holds a digit, `curl -u user:pass` and
-`-pVALUE`), a secret said in a sentence (after `password`, `passcode`, `pw`,
+`-pVALUE`), a secret said in a sentence (after `password`, `passcode`, `pw`, `pwd`,
 `pin`, `secret`, `token` or `key`, the next word that is not a common word of
-a message, quoted or not and whatever its letters, with the plain lowercase
+a message, quoted or not (straight, curly or angle quotes, so a whole
+`“correct horse”` goes) and whatever its letters, with the plain lowercase
 words straight after it as a passphrase: `Your password is now <redacted>`,
-`password changed to <redacted>`, `password is '<redacted>'`, unless a word
-describing it comes first, as in `password is required` or `the token
-expired`), every path segment after a sensitive step (`reset`, `verify`,
+`password changed to <redacted>`, `password is '<redacted>'`; an arrow, bar,
+dash or other mark between the word and its value is a link, never the value,
+with or without spaces: `password --> <redacted>`, `| password | <redacted> |`,
+`password-><redacted>`, `password|<redacted>`; unless a word describing it
+comes first, as in `password is required`, `the token expired`, `the password
+reset email` or `token usage`), every path segment after a sensitive step (`reset`, `verify`,
 `invite`, `token`, `auth`, `magic`, `confirm`, `unsubscribe`, `share`,
 `download`, also joined as in `verify-email` or `password_resets`, and `/s/`,
 `/t/`) in any path, not only in a URL, whatever its letters and however many
@@ -916,18 +920,25 @@ pair shape (`{"name": "Cookie", "value": ...}` as a HAR stores headers,
 `{"paramName": "token", "paramValue": ...}`, `{"attribute": "password",
 ...}`, `{"type": "password", "text": ...}`, `{"name": "Api Key", "data":
 ...}`, `{"selector": "#password", ...}`, and a name held in a small object of
-its own, `{"header": {"name": "Cookie"}, "value": ...}`). The everyday words on
-the list (`pass`, `pin`, `card`, `auth`, `session`, `sid`, `secret`, `cookie`,
-`bearer`) name a credential only under a key that names its object's other
-values (`name`, `key`, `field`, `type`, `id`, `label`, ...), so a result such
-as `{"status": "pass"}` stays. A member that only mentions one (`"Reset
-password link"`) masks the values its object holds under a value-like key
-(`value`, `data`, `text`, ...), and a two-item list whose first item names one
-loses its second (`["X-Session-Key", ...]`). A command stored as a list of
+its own, `{"header": {"name": "Cookie"}, "value": ...}`), under any key
+(`{"kind": "secret", "payload": ...}`). The everyday words on the list
+(`pass`, `pin`, `card`, `auth`, `session`, `sid`, `secret`, `cookie`,
+`bearer`) name nothing only under a status key (`status`, `result`,
+`outcome`, `state`, ...), so a result such as `{"status": "pass"}` stays. A
+member that only mentions one (`"Reset password link"`, `"Type the
+password"`, or a small object such as `{"label": "Password", "action":
+"fill"}`) masks every other plain value of its object under any key
+(`{"step": "Fill in password", "input": ...}`), except a name, id, title or
+other naming key beside it and a status word under a status key
+(`{"status": "passed"}`); a URL or path that holds such a word
+(`/reset-password`) mentions nothing. A two-item list whose first item names
+one loses its second (`["X-Session-Key", ...]`). A command stored as a list of
 its arguments (under `command`, `cmd`, `argv` or `args`, or any list that
 holds an option such as `--password`) is cleaned as one command line, so
 `["mysql", "--password", "..."]` loses its password as the same text would,
-then split back; if the cleaned line no longer splits into as many arguments
+then split back; a number in it is cleaned like the same word in text
+(`["app", "--password", 123456789]`), and an object or list after a
+credential's option goes whole; if the cleaned line no longer splits into as many arguments
 (a path took the rest of its clause), it is kept as one cleaned line. The same pair shapes written as
 text are masked too: JSON inside a line of text or inside a JSON string (a
 logged `{"key": "Cookie", "value": ...}`, a HAR's response text) is cleaned as
@@ -1053,13 +1064,22 @@ traces or session logs.
 
 Known limits of the shareable export. Its rules are default-deny for the
 classes above, so it can remove more than the secret (a value beside any
-credential name in the same object, ordinary words after `token` or `key` in a
+credential name in the same object, or beside a member that mentions one, ordinary words after `token` or `key` in a
 sentence, several words of a passphrase, the path of every URL on an
 environment URL's host). It can still miss rarer shapes outside those classes,
 among them: a secret after a word that is not on the list (`temporary code
-4821` is kept, `pin 4821` is not); a passphrase whose later words are
+4821` and `verification code: 482193` are kept, `pin 4821`
+is not), a secret before its word (`type "..." into password`), in the next
+sentence, after a user name (`password for bob: ...`) or joined by words
+(`password-is-now-...`); an unquoted passphrase whose later words are
 capitalised or hold digits (only plain lowercase words after the first are
-taken); a token path written with an encoded slash (`/reset%2F...`) or a step
+taken: quote it and it goes whole); a credential pair that is
+percent-encoded (`password%3D...` in a redirect parameter); the `-p` option of
+`docker login`, `sshpass` and similar tools; a token after a step whose name is
+joined or spelt otherwise (`/passwordreset/`, `/magiclink/`, `/shared/`,
+`/unsub/`) or kept in a list of segments (`["reset", "..."]`); an environment
+value that holds several URLs or a percent-encoded path (its full URL goes,
+its bare path may stay); a token path written with an encoded slash (`/reset%2F...`) or a step
 name that is not listed (`/otp/...`, `/login/...`); a card number written with
 dots, underscores or non-breaking spaces, or joined to a word; base64
 credentials without a `Basic` label; and personal details in page text,

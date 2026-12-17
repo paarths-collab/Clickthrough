@@ -463,10 +463,28 @@ CORPUS = {
     'env url password': 'database said dbsynthpw9 was wrong',
     'windows trailing backslash': 'copied to Wintrail Folder\\',
     'windows backslash space': 'saved winbs\\ Winspace Report.pdf',
+    # Final-round repair: a passphrase in curly or angle quotes, a password linked to its value by an arrow, a bar,
+    # a dash or an ellipsis (with or without spaces), and a quoted environment URL.
+    'curly passphrase': 'the password is \u201ccorrect curlyhorsesynth\u201d',
+    'curly passphrase colon': 'password: \u201ccorrect curlycolonsynth curlybatterysynth\u201d',
+    'single curly passphrase': 'password is \u2018correct curlysinglesynth\u2019',
+    'curly passcode': 'passcode = \u201copen curlysesamesynth\u201d',
+    'angle quoted passphrase': 'password is \u00abopen anglequotesynth\u00bb',
+    'spaced arrow': 'password --> Arrowsynth7zz',
+    'unicode arrow': 'password is \u2192 Uniarrowsynth7',
+    'table row': '| password | Tablesynth7zz |',
+    'ellipsis': 'password: ... Ellipsissynth7',
+    'double colon': 'token :: Dblcolonsynth7',
+    'joined arrow': 'password->Joinedsynth7zz',
+    'joined quoted arrow': 'password->"Joinquotesynth7"',
+    'joined dash': 'password\u2014Dashsynth7zz',
+    'joined bar': 'token|Barsynth7zz',
+    'quoted env url': 'GET https://quoted.example.test/v1/qenvpathsynthzz 200',
 }
 SECRET_ENV_EXTRA = {'CT_SYNTHETIC_WEBHOOK_URL': 'https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl',
                     'CT_SYNTHETIC_PGPASSWORD': 'shrt9x',
-                    'CT_SYNTHETIC_DB_URL': 'postgres://dbuser:dbsynthpw9@db.example.test:5432/app'}
+                    'CT_SYNTHETIC_DB_URL': 'postgres://dbuser:dbsynthpw9@db.example.test:5432/app',
+                    'CT_SYNTHETIC_QUOTED_URL': '"https://quoted.example.test/v1/qenvpathsynthzz"'}
 MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthetic', 'cookie-sid', 'cookie-theme',
            'cookie-csrf', 'setcookie-abc', 'apikeyhdr', 'apikeyfield', 'synthetic0123456789abcdef', 'SyntheticGithubToken',
            'SYNTHETIC0000KEY', 'synthetic-slack-token', 'eyJhbGciOiJIUzI1NiJ9', 'sesstok-', 'pw-synthetic', 'pwjson-synthetic',
@@ -477,7 +495,10 @@ MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthe
            'htmlpw-', 'htmltype-', 'textpair-', 'reprtuple-', 'rubyhash-', 'arrowkey-', 'phpprint-', 'colonequals-',
            'jsonline-', 'lettersonlytokqq', 'InviteLettersXyQ', 'multisegtokzz', 'pwnowsynth', 'pwquotedsynth',
            'pwchangedsynth', 'horsesynth', 'batterysynth', 'passcodesynth', 'pwsynthvalue', 'jsessionsynth', 'dbsynthpw9',
-           'Wintrail', 'Winspace', 'winbs')
+           'Wintrail', 'Winspace', 'winbs', 'curlyhorsesynth', 'curlycolonsynth', 'curlybatterysynth',
+           'curlysinglesynth', 'curlysesamesynth', 'anglequotesynth', 'Arrowsynth7zz', 'Uniarrowsynth7', 'Tablesynth7zz',
+           'Ellipsissynth7', 'Dblcolonsynth7', 'Joinedsynth7zz', 'Joinquotesynth7', 'Dashsynth7zz', 'Barsynth7zz',
+           'qenvpathsynthzz')
 
 # The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
 JSON_CORPUS = {
@@ -508,12 +529,24 @@ JSON_CORPUS = {
     'names': {'passcode': 'jsonpasscode-7', 'pw': 'jsonpw-8'},
     'command': ['mysql', '-u', 'root', '--password', 'jsonargv-9'],
     'tool': {'argv': ['curl', '-u', 'user:jsonargvu-10', 'https://api.example.test/x']},
+    # Final-round repair: an everyday name on the list under any key but a status, a member that only mentions a
+    # credential (also in a small object) beside a value under any key, and a command list holding a number or an
+    # object after a credential's option.
+    'everyday': [{'kind': 'secret', 'payload': 'jsonkindsecret-1'}, {'category': 'pin', 'payload': 'jsoncatpin-2'},
+                 {'role': 'cookie', 'payload': 'jsonrolecookie-3'}, {'slot': 'session', 'payload': 'jsonslotsess-4'}],
+    'mentions': [{'step': 'Fill in password', 'input': 'jsonmentioninput-5'},
+                 {'description': 'Type the password', 'typed': 'jsonmentiontyped-6', 'result': 'jsonmentionresult-7'},
+                 {'step': {'label': 'Password', 'action': 'fill'}, 'value': 'jsonnestedmention-8'}],
+    'runner': {'command': ['app', '--password', 987650123]},
+    'spawn': {'argv': ['app', '--password', {'v': 'jsonargvobj-9'}]},
 }
 JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
                 'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-', 'jsonpmcookie-', 'jsonpmsess-', 'jsonpmbasic-',
                 'jsonfieldpw-', '6011111111111117', 'jsonftype-', 'jsonfid-', 'jsonfsel-', 'jsonlabkey-', 'jsontuple-',
                 'jsonfparam-', 'jsonpairpass-', 'jsonparamval-', 'jsonattr-', 'jsontypetext-', 'jsonnamedata-',
-                'jsonnested-', 'jsonphpsess-', 'jsonpasscode-', 'jsonpw-', 'jsonargv-', 'jsonargvu-')
+                'jsonnested-', 'jsonphpsess-', 'jsonpasscode-', 'jsonpw-', 'jsonargv-', 'jsonargvu-', 'jsonkindsecret-',
+                'jsoncatpin-', 'jsonrolecookie-', 'jsonslotsess-', 'jsonmentioninput-', 'jsonmentiontyped-',
+                'jsonmentionresult-', 'jsonnestedmention-', '987650123', 'jsonargvobj-')
 
 
 def corpus_summary(root):
@@ -585,7 +618,7 @@ class ShareableExportPolicyTest(unittest.TestCase):
         # Under several homes: the file system root, one under no usual top folder, one with a space and one with
         # brackets, an accent and a quote.
         with tempfile.TemporaryDirectory() as users:
-            homes = ['/', '/nonexistroot/al', f'{users}/al b', f"{users}/jo[s]\u00e9 'x'"]
+            homes = ['/', '/nonexistroot/al', '/home/al', f'{users}/al b', f"{users}/jo[s]\u00e9 'x'"]
             for home in homes:
                 with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
                     self.check_corpus(tmp, home)
@@ -1002,9 +1035,11 @@ class ShareableExportLastRoundTest(unittest.TestCase):
                            {'name': 'Reset password link', 'value': 'resetlink-66', 'note': 'kept-note'}]}
         with tempfile.TemporaryDirectory() as tmp:
             made, _ = self.file_export(tmp, 'p.json', json.dumps(record))
-            for secret in ('b1c2d3', 's9k2l3m4n5', 'dXNlcjpodW50ZXIy', 'hunter2x', 'varkey-55', 'resetlink-66'):
+            # (Default-deny: beside a member that mentions a credential, a note goes too; see the final-round repair.)
+            for secret in ('b1c2d3', 's9k2l3m4n5', 'dXNlcjpodW50ZXIy', 'hunter2x', 'varkey-55', 'resetlink-66',
+                           'kept-note'):
                 self.assertNotIn(secret, made)
-            for kept in ('"Cookie"', '"X-Session-Key"', '"text/html"', '"enabled": true', 'kept-note'):
+            for kept in ('"Cookie"', '"X-Session-Key"', '"text/html"', '"enabled": true', '"Reset password link"'):
                 self.assertIn(kept, made)
 
     def test_an_environment_value_that_is_a_url_or_short_is_masked(self):
@@ -1179,6 +1214,8 @@ class ShareableExportFinalRoundTest(unittest.TestCase):
                  'password is: hunterxyz', 'password changed to hunterxyz', 'Your password was set to hunterxyz.',
                  'password -> hunterxyz', 'password is correct horse battery staple', 'Password: correct horse battery',
                  'PIN is 4821', 'passcode is qwertyui', 'the secret is qwertyui', 'token qwertyuiopasdf in body',
+                 'the password is \u201ccorrect horse\u201d', 'password: \u201ccorrect horse battery\u201d',
+                 'password is \u2018correct horse\u2019', 'passcode = \u201copen sesame\u201d',
                  'Password is required', 'the token expired, sign in again', 'press the Enter key to continue',
                  'Click Save to keep your changes.', 'F001: pass → fail', 'pass rate 99%', 'Basic plan selected']
         for home in self.HOMES:
@@ -1189,13 +1226,16 @@ class ShareableExportFinalRoundTest(unittest.TestCase):
                     'password is: <redacted>', 'password changed to <redacted>', 'Your password was set to <redacted>.',
                     'password -> <redacted>', 'password is <redacted> <redacted> <redacted> <redacted>',
                     'Password: <redacted> <redacted> <redacted>', 'PIN is <redacted>', 'passcode is <redacted>',
-                    'the secret is <redacted>', 'token <redacted> in body', 'Password is required',
+                    'the secret is <redacted>', 'token <redacted> in body',
+                    'the password is \u201c<redacted>\u201d', 'password: <redacted>', 'password is \u2018<redacted>\u2019',
+                    'passcode = <redacted>', 'Password is required',
                     'the token expired, sign in again', 'press the Enter key to continue',
                     'Click Save to keep your changes.', 'F001: pass → fail', 'pass rate 99%', 'Basic plan selected'])
-                made, _ = self.file_export(tmp, 's.json', json.dumps({'msg': lines[:13]}), home=home)
-                text = self.browser_export(tmp, '; '.join(lines[:13]), home=home)
+                made, _ = self.file_export(tmp, 's.json', json.dumps({'msg': lines[:17]}), home=home)
+                text = self.browser_export(tmp, '; '.join(lines[:17]), home=home)
                 for out in (made, text):
-                    for secret in ('hunterxyz', 'correcthorse', 'correct horse', 'horse', 'battery', '4821', 'qwertyui'):
+                    for secret in ('hunterxyz', 'correcthorse', 'correct horse', 'horse', 'battery', '4821', 'qwertyui',
+                                   'sesame'):
                         self.assertNotIn(secret, out)
 
     def test_a_credential_named_by_any_member_of_its_object_is_masked(self):
@@ -1216,7 +1256,7 @@ class ShareableExportFinalRoundTest(unittest.TestCase):
                         self.assertNotIn(secret, out)
                 self.assertEqual(json.loads(made)['kept'], [
                     {'id': 'F001', 'status': 'pass', 'title': 'Sign in'}, {'name': 'theme', 'value': 'dark'},
-                    {'name': 'Reset password link', 'value': '<redacted>', 'note': 'kept-note'}])
+                    {'name': 'Reset password link', 'value': '<redacted>', 'note': '<redacted>'}])
                 self.assertEqual(json.loads(made)['shapes'][4], {'header': {'name': 'Cookie'}, 'value': '<redacted>'})
 
     def test_an_environment_url_in_any_spelling_or_by_its_parts_is_masked(self):
@@ -1286,6 +1326,118 @@ class ShareableExportFinalRoundTest(unittest.TestCase):
                 for out in (logged, text):
                     for private in ('Acme', 'Merger', 'Final', 'Report', 'bob', 'Docs', 'out\\'):
                         self.assertNotIn(private, out)
+
+
+class ShareableExportFinalRepairTest(unittest.TestCase):
+    """The final round's review findings (sweep N102, export-privacy final round, repair 1): curly-quoted passphrases,
+    an arrow, bar or mark between a secret word and its value, pair shapes under any key, and command lists holding
+    numbers or objects."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+    HOMES = ('/', '/home/al', "/tmp/jo[s]\u00e9 'x'")
+
+    def test_a_passphrase_in_curly_or_angle_quotes_is_removed_whole(self):
+        lines = ['the password is \u201ccorrect horse\u201d', 'password: \u201ccorrect horse battery\u201d',
+                 'password is \u2018correct horse\u2019', 'passcode = \u201copen sesame\u201d',
+                 'Password: \u201cCorrect Horse\u201d', 'token \u00abopen sesame\u00bb in body',
+                 'the password is \u201chunterxyz\u201d']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'q.log', '\n'.join(lines) + '\n', home=home)
+                self.assertEqual(made.splitlines(), [
+                    'the password is \u201c<redacted>\u201d', 'password: <redacted>', 'password is \u2018<redacted>\u2019',
+                    'passcode = <redacted>', 'Password: <redacted>', 'token \u00ab<redacted>\u00bb in body',
+                    'the password is \u201c<redacted>\u201d'])
+                logged, _ = self.file_export(tmp, 'q.json', json.dumps({'msg': lines}), home=home)
+                text = self.browser_export(tmp, '; '.join(lines), home=home)
+                for out in (logged, text):
+                    for secret in ('correct', 'horse', 'Horse', 'battery', 'sesame', 'hunterxyz'):
+                        self.assertNotIn(secret, out)
+
+    def test_an_arrow_bar_or_mark_between_a_secret_word_and_its_value_is_no_value(self):
+        lines = ['password --> Hqx7zzv', 'password \u2192 Hqx7zzv', 'password \u21d2 Hqx7zzv', 'password \u279c Hqx7zzv',
+                 'password \u00bb Hqx7zzv', 'password ~> Hqx7zzv', 'password == Hqx7zzv', 'password :: Hqx7zzv',
+                 '| password | Hqx7zzv |', 'password: ... Hqx7zzv', 'password is \u2192 Hqx7zzv', 'token --> Hqx7zzv',
+                 'password->Hqx7zzv', 'password->"Hqx7zzv"', 'password\u2192Hqx7zzv', 'password\u2014Hqx7zzv',
+                 'password|Hqx7zzv', 'pin => 4821', 'pwd is now Hqx7zzv', 'F001: pass \u2192 fail']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'a.log', '\n'.join(lines) + '\n', home=home)
+                shown = made.splitlines()
+                for line, out in zip(lines[:-1], shown):
+                    self.assertNotIn('Hqx7zzv', out, line)
+                    self.assertNotIn('4821', out, line)
+                    self.assertIn('<redacted>', out, line)
+                self.assertEqual(shown[0], 'password --> <redacted>')
+                self.assertEqual(shown[8], '| password | <redacted> |')
+                self.assertEqual(shown[12], 'password-><redacted>')
+                self.assertEqual(shown[-1], 'F001: pass \u2192 fail')
+                logged, _ = self.file_export(tmp, 'a.json', json.dumps({'msg': lines}), home=home)
+                text = self.browser_export(tmp, '; '.join(lines[:-1]), home=home)
+                for out in (logged, text):
+                    self.assertNotIn('Hqx7zzv', out)
+                    self.assertNotIn('4821', out)
+
+    def test_a_credential_named_or_mentioned_under_any_key_masks_its_object(self):
+        record = {'everyday': [{'kind': 'secret', 'payload': 'hunter2a'}, {'category': 'pin', 'payload': '4821'},
+                               {'role': 'cookie', 'payload': 'hunter2b'}, {'slot': 'session', 'payload': 'hunter2c'}],
+                  'mentions': [{'step': 'Fill in password', 'input': 'hunter2d'},
+                               {'description': 'Type the password', 'typed': 'hunter2e', 'entered': 'hunter2f',
+                                'payload': 'hunter2g', 'answer': 'hunter2h', 'fill': 'hunter2i', 'keys': 'hunter2j',
+                                'response': 'hunter2k', 'string': 'hunter2l', 'result': 'hunter2m'},
+                               {'step': {'label': 'Password', 'action': 'fill'}, 'value': 'hunter2n'}],
+                  'kept': [{'id': 'F001', 'status': 'pass', 'title': 'Sign in'}, {'status': 'pass', 'duration': 3},
+                           {'outcome': 'pass', 'note': 'ok'}, {'name': 'theme', 'value': 'dark'},
+                           {'description': 'Enter the password', 'id': 'F002', 'status': 'passed'},
+                           {'url': 'https://app.example.test/reset-password', 'method': 'GET'}]}
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, _ = self.file_export(tmp, 'p.json', json.dumps(record), home=home)
+                logged, _ = self.file_export(tmp, 'p.log', 'got ' + json.dumps(record) + '\n', home=home)
+                for out in (made, logged):
+                    self.assertNotIn('hunter2', out)
+                    self.assertNotIn('4821', out)
+                self.assertEqual(json.loads(made)['kept'], record['kept'])
+                self.assertEqual(json.loads(made)['mentions'][2], {'step': {'label': 'Password', 'action': '<redacted>'},
+                                                                   'value': '<redacted>'})
+
+    def test_a_command_list_holding_a_number_or_an_object_loses_its_secret(self):
+        record = {'command': ['app', '--password', 123456789, '--retries', 3],
+                  'argv': ['app', '--password', {'v': 'hunter2x'}], 'args': ['app', '--token', ['hunter2y']],
+                  'build': {'command': ['node', 'build.js', '--workers', 4]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'c.json', json.dumps(record), home='/home/al')
+            logged, _ = self.file_export(tmp, 'c.log', 'ran ' + json.dumps(record) + '\n', home='/home/al')
+            for out in (made, logged):
+                for secret in ('123456789', 'hunter2'):
+                    self.assertNotIn(secret, out)
+            shown = json.loads(made)
+            self.assertEqual(shown['command'], ['app', '--password', '<redacted>', '--retries', 3])
+            self.assertEqual(shown['argv'], ['app', '--password', '<redacted>'])
+            self.assertEqual(shown['build']['command'], ['node', 'build.js', '--workers', 4])
+
+    def test_ordinary_prose_after_a_secret_word_stays_readable(self):
+        lines = ['The key point is speed.', 'The password reset email arrived.', 'Token usage dropped by half.',
+                 'Primary key violation on users table', 'Missing key prop in list', 'Pin the tab to the left',
+                 'Pass the token to the API handler.', 'open /dashboard', 'GET /api/users/42',
+                 'Click Save to keep your changes.', 'ran pwd in the shell']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'o.log', '\n'.join(lines) + '\n', home='/home/al')
+            self.assertEqual(made.splitlines(), lines)
+
+    def test_a_quoted_environment_url_is_masked_with_its_path(self):
+        env = {'B_URL': '"https://api.zed.test/v1/zzqqyyxxwwvv"', 'C_URL': "'https://c.zed.test/hook/abcdefghijkl'"}
+        lines = ['GET https://api.zed.test/v1/zzqqyyxxwwvv 200', 'GET /v1/zzqqyyxxwwvv 200',
+                 'POST https://c.zed.test/hook/abcdefghijkl ok']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'u.log', '\n'.join(lines) + '\n', home='/home/al', extra_env=env)
+            for secret in ('zzqqyyxxwwvv', 'abcdefghijkl'):
+                self.assertNotIn(secret, made)
+            self.assertIn('https://api.zed.test/<redacted>', made)
+
 
 if __name__ == '__main__':
     unittest.main()

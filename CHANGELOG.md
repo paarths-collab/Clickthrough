@@ -64,6 +64,16 @@ the next value goes, quoted or not (`Your password is now <redacted>`); and a
 backslash anywhere in a word, also at its end or before a space, makes it a
 path. The export docs list the known limits; a shareable export must still be
 reviewed before it is posted.
+A passphrase in curly or angle quotes (`password is “correct horse”`) now goes
+whole, an arrow, bar, dash or ellipsis between a secret word and its value
+(`password --> X`, `password→X`, `| password | X |`) is a link and never taken
+for the value, an everyday name on the list names a credential under any key
+but a status key (`{"kind": "secret", "payload": ...}`), a member that only
+mentions a credential masks every other plain value of its object (but names,
+ids, titles and statuses), a command list holding a number or an object loses
+the value after a credential's option, and a quoted environment URL is matched
+like an unquoted one. Ordinary prose such as `the password reset email` or
+`token usage` stays readable.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 

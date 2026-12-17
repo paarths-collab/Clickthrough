@@ -885,12 +885,17 @@ _SECRET_WORDS = (r'password|passwd|passwort|pwd|pw|passphrase|passcode|pass|secr
                  r'cc[-_]?number|otp|pin|ssn')
 _SECRET_NAME = rf'(?:[\w-]*[-_.])?(?:{_SECRET_WORDS})(?:[-_][\w-]*)?'
 _SECRET_NAME_ONLY = re.compile(rf'(?i){_SECRET_NAME}')
-# Names on the list that are also everyday words in data (a status "pass", a "card" component, a "session" scope):
-# as a JSON value they name a credential only under a key that names its object's other values (name, key, type...).
+# Names on the list that are also everyday words in data (a status "pass"): as a JSON value they name a credential
+# under any key but a status key ({"status": "pass"} is a result; {"kind": "secret", "payload": ...} is a secret).
 _SECRET_AMBIGUOUS = {'pass', 'pin', 'card', 'auth', 'session', 'sid', 'secret', 'cookie', 'bearer'}
+_STATUS_KEY = re.compile(r'(?i)[\w-]*?(?:status|result|outcome|state|verdict|conclusion)')
+# The values a status key holds that are kept beside a member that mentions a credential.
+_STATUS_WORDS = set('''pass passed passing fail failed failing ok error errored skip skipped pending running done success
+succeeded failure blocked flaky timeout timedout cancelled canceled unknown warning warn info true false yes no none null
+open closed queued started finished complete completed stale removed added changed new'''.split()) | {'not run', 'timed out'}
 # Words that, said in a sentence, are followed by their value (Your password is now X, the token X, PIN 1234):
 # the next word that is not a common word of a message is masked (Shareable._said_value).
-_SAID_WORDS = re.compile(r'(?i)(?:[\w-]*[-_])?(?:password|passwd|passphrase|passcode|pw|pin|secret|token|key)s?'
+_SAID_WORDS = re.compile(r'(?i)(?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pw|pin|secret|token|key)s?'
                          r'(?:[-_][\w-]*)?')
 # Between a said secret word and its value: Your password is now X, password changed to X, password -> X.
 _SAID_LINKS = set('''is was are were be been being has had have now set to changed change changes became become
@@ -901,38 +906,51 @@ _SAID_PLAIN = set('''continue proceed unlock sign log login logout signin in out
 next press click tap copy paste reveal hide create rotate regenerate verify use access account accounts user users
 admin page form app site screen dialog modal again please then and or but so if you we they it i me us them who what
 where how why which with without below above icon body header headers query string env environment variable file
-manager vault store stored storage keychain bar tab window menu setting settings option options code close
+manager vault store stored storage keychain bar window menu setting settings option options code close api
 closed keep stay remain remains work works worked sync synced expire'''.split())
-# Words after a said secret word that describe it, not give it (Password is required, the token expired): nothing in
-# that sentence is masked.
+# Words after a said secret word that describe it, not give it (Password is required, the token expired, the password
+# reset email, token usage, the key point, a missing key prop): nothing in that sentence is masked.
 _SAID_DESCRIBED = set('''required incorrect invalid wrong missing empty blank expired expires expiring needed mandatory
 optional hidden visible shown valid weak strong too not no never must should cannot can will would may might did does do
 doesn't don't didn't isn't wasn't mismatch mismatched rejected refused accepted denied revoked stale unknown null none
 undefined ok sent saved field fields input box length policy rules rule requirements requirement strength manager
 matches match matched protected entry hint icon button link label placeholder prompt validation check checks error
 errors failed failure fails reuse reused rotation rotated refresh refreshed renewal renewed request requested requests
-format type types limit limits count must-have'''.split())
+format type types limit limits count must-have usage budget budgets point points prop props violation
+violations email emails tab tabs handler handlers shell terminal console'''.split())
+# A value is quoted (straight, curly or angle quotes: password: "correct horse", “open sesame”) or a word that holds a
+# letter or digit: punctuation after the name (password :: X, password: ... X) links it to its value and is no value.
+_QUOTED = r'''"[^"]*"|'[^']*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019|\u00ab[^\u00bb\n]*\u00bb'''
+_WORD_VALUE = r'''(?=[^\s,;&'"`)\]}]*[^\W_])[^\s,;&'"`)\]}\u201c\u2018\u00ab]+'''
 _SECRET_FIELD = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})'''
-                           r'''(["'`\]]?\s*(?:=>|:=|[:=])\s*)(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
+                           rf'''(["'`\]]?\s*(?:=>|:=|::|==|[:=])\s*)(?:{_QUOTED}|{_WORD_VALUE})''')
+# A credential linked to its name by an arrow, a bar or a dash, with or without spaces (password->X, token --> X,
+# password→X, password—X, password|X). The everyday "pass" (F001: pass → fail) and "key" (key → value) alone are
+# no names here; said in a sentence, a "key" is still followed by its value (_said_value).
+_SECRET_LINKED = re.compile(rf'''(?i)(?<![\w-])(?!(?:pass|key)(?![\w-]))({_SECRET_NAME})'''
+                            r'''(["'`\]]?\s*(?:-+>|=+>|~+>|[\u2192\u21d2\u279c\u2794\u00bb\u2014\u2013|])\s*)'''
+                            rf'''(?:{_QUOTED}|{_WORD_VALUE})''')
 # A JSON key (or the name of a name/value pair, as a HAR or network log stores headers and form fields) whose value is
 # a credential or a submitted secret: masked whole in a shareable export.
 _SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|.*api[-_]?key.*')
 # A credential written with a space instead of ':' or '=': an option (--password hunter2, --token abc, -u user:pass),
 # a name followed by a value that holds a digit (api_key abc123, X-Api-Key abc123, password is hunter2x) and a
 # password joined to -p (mysql -phunter2x).
+# A command option that names a credential, or gives a user and password (-u user:pass): its value is a secret.
+_SECRET_OPTION_NAME = re.compile(rf'''(?i)--?(?:{_SECRET_NAME})|-u|--user|-p''')
 _SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME})|-u|--user)(\s+|=)(?!-)[^\s\x00-\x02]+''')
 _SECRET_SPACED = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:(?:is|was|of|for)\s+)?)'''
-                            r'''(?=[^\s,;\x00-\x02]*\d)[^\s,;'"`)\]}\x00-\x02]{4,}''')
+                            r'''(?![\u201c\u2018\u00ab])(?=[^\s,;\x00-\x02]*\d)[^\s,;'"`)\]}\x00-\x02]{4,}''')
 # "pass=VALUE" and a quoted "pass": VALUE (pass alone is too common a word to take "pass: 3" for a password).
 _PASS_FIELD = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?pass)(\s*(?:=>|=)\s*|["'`\]]\s*(?:=>|:)\s*)'''
-                         r'''(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
+                         rf'''(?:{_QUOTED}|[^\s,;&'"`)\]}}]+)''')
 # A password said in words with "is" or "was" (password is correcthorsebattery), whatever its letters, unless the
 # word after it describes the field (password is required, invalid, too short).
 _SECRET_SAID = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pass|secret|'''
                           r'''pin|otp))(\s+(?:is|was)\s+)(?!(?:required|incorrect|invalid|wrong|missing|empty|blank|'''
                           r'''expired|correct|needed|mandatory|optional|hidden|visible|shown|valid|weak|strong|being|'''
                           r'''too|not|now|still|already|changed|reset|updated|saved|set|the|a|an|no)(?![\w-]))'''
-                          r'''[^\s,;'"`)\]}\x00-\x02]{4,}''')
+                          r'''(?![\u201c\u2018\u00ab])[^\s,;'"`)\]}\x00-\x02]{4,}''')
 # A Basic credential with or without an Authorization label: the base64 of user:password.
 _BASIC = re.compile(r'(?i)(?<![\w-])(basic\s+)([A-Za-z0-9+/]{4,}={0,2})(?![\w+/=-])')
 _JOINED_PASSWORD = re.compile(r'(?<![\w-])-p(?=[^\s]*[A-Za-z])(?=[^\s]*\d)[^\s\x00-\x02]{4,}')
@@ -1081,10 +1099,13 @@ class Shareable:
         for k, v in os.environ.items():
             if k in _ENV_KEPT or k.startswith('LC_') or v.lower() in _COMMON_ACCOUNTS:
                 continue
-            url = _ENV_URL.fullmatch(v.strip())
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':  # as an --env-file keeps it: "https://..."
+                v = v[1:-1].strip()
+            url = _ENV_URL.fullmatch(v)
             if url:
                 if url.group(2) is not None or url.group(4).strip('/'):
-                    env_urls[v.strip()] = f'{url.group(1)}{url.group(3)}/<redacted>'
+                    env_urls[v] = f'{url.group(1)}{url.group(3)}/<redacted>'
                     self.env_hosts.add(self._env_host(url.group(1), url.group(3)))
                     userinfo = url.group(2) or ''
                     if ':' in userinfo and len(userinfo.split(':', 1)[1]) >= 4:
@@ -1165,7 +1186,7 @@ class Shareable:
         and _said_value still sees it, so a passphrase going on after it goes too."""
         def one(m):
             self._count('credential')
-            if re.fullmatch(r'[a-z]+', m.group(0)[m.end(2) - m.start():].strip('\'"')):
+            if re.fullmatch(r'[a-z]+', m.group(0)[m.end(2) - m.start():].strip('\'"\u201c\u201d\u2018\u2019\u00ab\u00bb')):
                 self.words_held.add(len(held))  # a lowercase word: maybe the first of a passphrase
             return self._hold(held, m.group(1) + m.group(2) + '<redacted>')
         return pattern.sub(one, text)
@@ -1417,6 +1438,7 @@ class Shareable:
         text = _FORM_BODY.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = _SPACED_FORM.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = self._named(_SECRET_FIELD, held, text)
+        text = self._named(_SECRET_LINKED, held, text)
         text = self._named(_PASS_FIELD, held, text)
         text = _BASIC.sub(lambda m: self._basic(m, held), text)
         text = self._sub(SECRET_TEXT, held, 'credential', '<redacted>', text)
@@ -1453,8 +1475,8 @@ class Shareable:
         plain lowercase words straight after it (a passphrase: correct horse battery). After a link such as "is" or
         "to", the next value is masked again. A sentence where a describing word (_SAID_DESCRIBED: required, expired)
         comes first keeps its words."""
-        words = list(re.finditer(r'''(?<!\S)(?:"[^"\n]*"|'[^'\n]*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019)(?=[^\w]|$)|\S+''',
-                                 text))
+        words = list(re.finditer(r'''(?<!\S)(?:"[^"\n]*"|'[^'\n]*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019|'''
+                                 r'''\u00ab[^\u00bb\n]*\u00bb)(?=[^\w]|$)|\S+''', text))
         masked, n = {}, 0
         while n < len(words):
             core = words[n].group(0).strip('''"'`\u201c\u201d\u2018\u2019()[]{}<>.,;:!?*''')
@@ -1479,9 +1501,12 @@ class Shareable:
                     if re.search(r'''[.!?;|]["'\u201d\u2019)]*$''', word):
                         break
                     continue
-                bare = word.strip('''"'`\u201c\u201d\u2018\u2019()[]{}<>.,;!?*''')
+                bare = word.strip('''"'`\u201c\u201d\u2018\u2019\u00ab\u00bb()[]{}<>.,;!?*''')
                 low = bare.lower().rstrip(':')
-                quoted = word[:1] in '''"'\u201c\u2018''' and len(word) > 1
+                quoted = word[:1] in '''"'\u201c\u2018\u00ab''' and len(word) > 1
+                if not quoted and state == 'seek' and not re.search(r'[^\W_]', word):
+                    n += 1  # an arrow, bar, ellipsis or other mark (password -> X, | password | X |): a link
+                    continue
                 if _SAID_WORDS.fullmatch(low):
                     state = 'seek'  # another secret word: its own value follows
                 elif '\x01' in word:
@@ -1589,8 +1614,11 @@ class Shareable:
             # Default-deny: a member whose value names a credential, under any key ({"paramName": "token"},
             # {"attribute": "password"}, {"name": "Api Key"}, {"header": {"name": "Cookie"}}), makes every other
             # value of its object masked whole, whatever the pair shape. One that only mentions a credential
-            # ("Reset password link") masks the values its object holds under a value-like key (value, data, text).
-            strong, mention = self._pair_names(value)
+            # ("Type the password", or a small object naming one, {"label": "Password", "action": "fill"}) masks
+            # every other plain value of its object, under any key ({"step": "Fill in password", "input": ...}),
+            # except a name, id or title beside it and a status ({"status": "passed"}).
+            strong, mentions = self._pair_names(value)
+            mention = bool(mentions)
             # A URL parameter given as a name/value pair: its value goes unless it pages or sorts.
             query_pair = pair if query and pair is not None and not (
                 name.lower() in _PLAIN_PARAMS and re.fullmatch(r'[\w.,:+-]*', str(value.get(pair)))) else None
@@ -1600,6 +1628,7 @@ class Shareable:
                 leaf = not isinstance(v, (dict, list, bool, type(None)))
                 if ((strong and k not in strong and not isinstance(v, (bool, type(None))))
                         or (mention and _PAIR_VALUE_KEY.fullmatch(key) and not isinstance(v, (bool, type(None))))
+                        or (mention and leaf and k not in mentions and not self._beside_mention(key, v))
                         or self._secret_key(key)):
                     self._count('credential')
                     shown = '<redacted>'
@@ -1628,11 +1657,23 @@ class Shareable:
                     and self._names_secret(value[0])):
                 self._count('credential')
                 return [self.text(value[0], collapse=False), '<redacted>']
-            # A command stored as a list of its arguments (["mysql", "--password", "x"]): cleaned as one command
-            # line, so an option and its value are seen together, then split back.
-            if (len(value) >= 2 and all(isinstance(v, str) and '\n' not in v for v in value) and not env and not form
-                    and (argv or (not re.search(r'\s', value[0]) and any(re.match(r'-{1,2}[A-Za-z]', v) for v in value)))):
-                return self._argv(value)
+            # A command stored as a list of its arguments (["mysql", "--password", "x"], also with a number or
+            # another value among them): cleaned as one command line, so an option and its value are seen together,
+            # then split back. An item that is no plain value (an object, a list) after a credential's option goes
+            # whole.
+            if (len(value) >= 2 and not env and not form and isinstance(value[0], str) and (argv or (
+                    not re.search(r'\s', value[0]) and any(isinstance(v, str) and re.match(r'-{1,2}[A-Za-z]', v)
+                                                           for v in value)))):
+                if all(not isinstance(v, (dict, list)) and '\n' not in str(v) for v in value):
+                    return self._argv(value)
+                out = []
+                for n, v in enumerate(value):
+                    if n and isinstance(v, (dict, list)) and _SECRET_OPTION_NAME.fullmatch(str(value[n - 1])):
+                        self._count('credential')
+                        out.append('<redacted>')
+                    else:
+                        out.append(self.value(v, env, form, query, isinstance(v, list)))
+                return out
             return [self.value(v, env, form, query) for v in value]
         if env and scalar:
             self._count('env')
@@ -1651,22 +1692,29 @@ class Shareable:
 
     def _pair_names(self, value):
         """The keys of an object whose value names a credential (strong: Cookie, X-Session-Key, Api Key, PHPSESSID,
-        or a small object that only names one, {"name": "Cookie"}), and whether one only mentions a credential (Reset password
-        link). An everyday word on the list (pass, card, session) names a credential only under a key that names
-        its object's other values (name, key, type, ...): {"status": "pass"} is a result."""
-        strong, mention = set(), False
+        secret, or a small object that only names one, {"name": "Cookie"}), and the keys whose value only mentions
+        one (Reset password link, Type the password, or a small object that names one among other members). An
+        everyday word on the list (pass, card, session) is no name under a status key: {"status": "pass"} is a
+        result. A URL or path that holds a name (/reset-password) names no credential."""
+        strong, mentions = set(), set()
         for k, v in value.items():
             namer = bool(_PAIR_NAMER_KEY.fullmatch(str(k)))
             if isinstance(v, dict) and 0 < len(v) <= 3 and all(isinstance(x, str) for x in v.values()):
-                # A small object that only names the pair ({"header": {"name": "Cookie"}, "value": ...}).
-                if len(self._pair_names(v)[0]) == len(v):
+                # A small object that only names the pair ({"header": {"name": "Cookie"}, "value": ...}), or names
+                # it among other members ({"step": {"label": "Password", "action": "fill"}, "value": ...}).
+                inner, inner_mentions = self._pair_names(v)
+                if len(inner) == len(v):
                     strong.add(k)
+                elif inner or inner_mentions:
+                    mentions.add(k)
                 continue
             if not isinstance(v, str) or not v.strip() or self._secret_key(str(k)) or not self._names_secret(v):
                 continue  # (the value of a credential's key is the secret itself, masked by its key)
             words = v.split()
             plain = re.sub(r'[^A-Za-z0-9]+', '_', v).strip('_')
-            if not namer and (plain.lower() in _SECRET_AMBIGUOUS or len(v) > 64 or len(words) > 6):
+            if plain.lower() in _SECRET_AMBIGUOUS and _STATUS_KEY.fullmatch(str(k)):
+                continue
+            if not namer and (len(v) > 64 or len(words) > 6 or re.fullmatch(r'\S*/\S*', v.strip())):
                 continue
             # A name is the list's own spelling, without digits, and never what a value-like key holds: a value
             # that happens to hold a credential's name (session_8f7a, jsonpmcookie-1) is the secret, not its name.
@@ -1674,19 +1722,32 @@ class Shareable:
                     _SECRET_KEY_NAME.fullmatch(plain) or plain.lower() in self.keys) and not _PAIR_VALUE_KEY.fullmatch(str(k)):
                 strong.add(k)
             else:
-                mention = True
-        return strong, mention
+                mentions.add(k)
+        return strong, mentions
+
+    @staticmethod
+    def _beside_mention(key, value):
+        """Whether a plain value beside a member that mentions a credential stays: a name, id, title or other key
+        that names the object (not an input), and a status word under a status key ({"status": "passed"})."""
+        if _STATUS_KEY.fullmatch(key):
+            return isinstance(value, str) and value.strip().lower() in _STATUS_WORDS
+        return bool(_PAIR_NAMER_KEY.fullmatch(key)) and not re.fullmatch(r'(?i)[\w-]*input', key)
 
     def _argv(self, items):
         """A command's arguments cleaned as one command line, then split back; when the cleaned line no longer splits
         into as many arguments (a path took the rest of its clause), it is kept as one cleaned line."""
-        line = self.text(shlex.join(items), collapse=False)
+        words = [v if isinstance(v, str) else json.dumps(v) for v in items]  # 123456789, true, null as written
+        line = self.text(shlex.join(words), collapse=False)
         protected = re.sub(r'<[a-z]+(?: [a-z]+)+>', lambda m: m.group(0).replace(' ', '\x03'), line)
         try:
             parts = [p.replace('\x03', ' ') for p in shlex.split(protected)]
         except ValueError:
             parts = []
-        return parts if len(parts) == len(items) else [line]
+        if len(parts) != len(items):
+            return [line]
+        # A number or other value left as it was is shown as it was stored.
+        return [item if not isinstance(item, str) and part == word else part
+                for item, word, part in zip(items, words, parts)]
 
     def summary(self):
         """What a shareable export removed, by class, for its report."""
