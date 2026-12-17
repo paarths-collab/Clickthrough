@@ -596,6 +596,87 @@ class TranscriptSecretsTest(unittest.TestCase):
         self.assertNotIn(token, err + out)
 
 
+# Credentials a test commonly prints in shapes the structured-data cleaner and a 48-character encoded run miss
+# (repair 2). Every value is synthetic.
+AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+BASIC_AUTH = 'YWRtaW46czNjcmV0UGFzcw=='
+SESSION = 'sess_9f8e7d6c5b4a3f2e1d0c'
+JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36P'
+CLI_PASSWORD = 'Tr0ub4dor&3xyz'
+PRIVATE_KEY = 'k3y-m4terial-abc'
+PROXY_AUTH = 'Zm9vOmJhcg=='
+SHORT_P = 'pa55w0rdX'
+WINDOWS_USER = 'alice-on-windows'
+
+
+class CommonCredentialShapesTest(unittest.TestCase):
+    """Header values in any scheme, cookies, NAME=value secrets, unprefixed JWTs and command-line passwords reach
+    neither the draft nor the POST, whether printed in the transcript or written in an assertion's observed text."""
+
+    LEAKED = (AWS_SECRET, BASIC_AUTH, SESSION, JWT, JWT.split('.')[2], CLI_PASSWORD, PRIVATE_KEY, PROXY_AUTH, SHORT_P,
+              WINDOWS_USER)
+
+    def setUp(self):
+        self.run = RecordedRun(self, [{'id': 'F1', 'title': 'Owner signs in', 'steps': DO_SEE}])
+        transcript = '\n'.join([
+            'AWS_ACCESS_KEY_ID=AKIA' + 'Q' * 16,
+            'AWS_SECRET_ACCESS_KEY=%s' % AWS_SECRET,
+            'GET /api/me Authorization: Basic %s' % BASIC_AUTH,
+            '{"Proxy-Authorization": "Digest %s", "x": 1}' % PROXY_AUTH,
+            'Cookie: sid=%s' % SESSION,
+            'Set-Cookie: sid=%s; HttpOnly' % SESSION,
+            'session token %s' % JWT,
+            'mysql --password %s -h db' % CLI_PASSWORD,
+            'mysql -u root -p %s' % SHORT_P,
+            'private_key: "%s"' % PRIVATE_KEY,
+            'config read from C:\\Users\\%s\\src\\acme' % WINDOWS_USER,
+            'AssertionError: Saved not shown'])
+        observed = 'still signed out; sent Authorization: Basic %s with AWS_SECRET_ACCESS_KEY=%s' % (BASIC_AUTH,
+                                                                                                    AWS_SECRET)
+        self.run.attempt('F1', 'fail', '2026-01-01T10:00:00Z', transcript=transcript + '\n',
+                         assertions=[{'expected': 'signed in', 'observed': observed, 'passed': False}])
+
+    def leaks(self, text):
+        return [value for value in self.LEAKED if value in text]
+
+    def test_the_draft_masks_them(self):
+        issue = self.run.draft()
+        text = issue['title'] + issue['body']
+        self.assertEqual(self.leaks(text), [])
+        for kept in ('AWS_SECRET_ACCESS_KEY=<redacted>', 'Authorization: <redacted>', 'Cookie: <redacted>',
+                     '--password <redacted>', '-p <redacted>', 'private_key: <redacted>', '<redacted token>',
+                     'AssertionError: Saved not shown', 'still signed out'):
+            self.assertIn(kept, text)
+
+    def test_the_post_sends_none_of_them(self):
+        api = FakeAPI()
+        self.addCleanup(api.close)
+        environ = {k: v for k, v in os.environ.items() if k not in TOKEN_VARS}
+        environ['GH_TOKEN'] = USER_TOKEN
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = ISSUE.main([self.run.run_id, '--project', str(self.run.root), '--post', '--repo', 'acme/app'],
+                              _api_base=api.base)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(len(api.requests), 1)
+        sent = json.dumps(api.requests[0]['body'])
+        self.assertEqual(self.leaks(sent), [])
+        self.assertEqual(self.leaks(out.getvalue() + err.getvalue()), [])
+
+    def test_masked_text_is_not_masked_again_or_refused(self):
+        for text in ('Authorization: <redacted>', 'Cookie: <redacted>', 'AWS_SECRET_ACCESS_KEY=<redacted>',
+                     '"password": <redacted>', '--password <redacted>', '-p <redacted>', 'tokens: 5, secretary: Bob'):
+            self.assertEqual(ISSUE.mask_extra(text), text)
+            self.assertFalse([p.pattern for p, _ in ISSUE.EXTRA_SECRETS if p.search(text)], text)
+
+    def test_post_is_an_exact_flag(self):
+        for flag in ('--pos', '--po'):
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ISSUE.parse(['run-1', flag])
+            self.assertIn('unrecognized arguments', err.getvalue())
+
+
 class PackagedCommandTest(unittest.TestCase):
     def test_clickthrough_issue_runs_the_draft(self):
         run = RecordedRun(self, [{'id': 'F1', 'title': 'Owner signs in', 'steps': DO_SEE}])

@@ -182,7 +182,7 @@ capped in size (see [Notes](#notes-on-results)).
 | `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Run these first; the gate still requires every flow rerun on the changed product. `exit_code` 0 or 3. |
 | `ct_history` | `flow_id` (string, optional) | `ct-history.py flows --json`: receipts and a stability label per flow (passing, flaky, regressed and so on). |
 | `ct_reviews` | `run_id` (string, optional) | `ct-review.py status --json`: review records and findings with their state (open, resolved, accepted) for a run; the current run by default. |
-| `ct_issue_draft` | `run_id` (string, required), `flow_id` (string, optional), `step` (integer, optional) | `ct-issue.py --json`: the title and sections of a draft GitHub issue for a failing receipt of the run, with local paths and credentials removed. Draft only: it never posts or saves. Posting is a person's `clickthrough issue RUN --post` ([github-issue.md](github-issue.md)). |
+| `ct_issue_draft` | `run_id` (string, required), `flow_id` (string, optional), `step` (integer, optional) | `ct-issue.py --json`: the title and sections of a draft GitHub issue for a failing receipt of the run, with this machine's folders and known credential shapes masked. Draft only: it never posts or saves. Posting is a person's `clickthrough issue RUN --post` ([github-issue.md](github-issue.md)). |
 
 The tools wrap the existing scripts; none adds logic of its own beyond
 `blocking_reasons`, which only restates what the checker reported. Together they

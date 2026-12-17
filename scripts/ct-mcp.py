@@ -366,9 +366,9 @@ TOOLS = {
                                       'description': 'A run id from .clickthrough/runs. Omit for the current run.'}})),
     'ct_issue_draft': (tool_issue_draft, 'Draft a GitHub issue from a failed step',
                        'A draft issue (title and sections: steps to reproduce from the flow, expected and observed, timeline '
-                       'excerpt, evidence kept locally, environment) for a failing receipt of a run, with local paths and '
-                       'credentials removed. Draft only: this tool never posts, saves or attaches anything; posting is '
-                       'the person\'s own `clickthrough issue RUN --post`. Runs ct-issue.py --json.',
+                       'excerpt, evidence kept locally, environment) for a failing receipt of a run, with this machine\'s '
+                       'folders and known credential shapes masked. Draft only: this tool never posts, saves or attaches '
+                       'anything; posting is the person\'s own `clickthrough issue RUN --post`. Runs ct-issue.py --json.',
                        schema({'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 128, 'pattern': ID_PATTERN,
                                           'description': 'A run id from .clickthrough/runs.'},
                                'flow_id': dict(FLOW_ID, pattern=ID_PATTERN,

@@ -65,7 +65,8 @@ MAX_RECEIPT_BYTES = 5 * 1024 * 1024
 SECTIONS = ('Summary', 'Steps to reproduce', 'Expected and observed', 'Timeline excerpt', 'Evidence kept locally',
             'Environment')
 FOOTER = ('Drafted by `clickthrough issue`. Screenshots, recordings and traces stay on the reporter\'s machine and are '
-          'not attached; local paths and credentials were removed. Review before posting.')
+          'not attached; this machine\'s project and home folders and credentials of known shapes were masked. Review '
+          'before posting.')
 
 
 MAX_TRANSCRIPT_LINE = 300
@@ -80,7 +81,24 @@ EXTRA_SECRETS = (
     (re.compile(r'\bxox[abposr]-[\w-]{10,}'), '<redacted>'),
     (re.compile(r'\b(?:glpat-[\w-]{20,}|AIza[\w-]{35}|(?:sk|rk|pk)_(?:live|test)_\w{16,}|npm_\w{36})'), '<redacted>'),
     (re.compile(r'(?i)\bdata:[\w.+-]+/[\w.+-]+(?:;[\w.=-]+)*,[^\s"\'<>)\]]*'), '<data URL>'),
+    # The value of an Authorization or Proxy-Authorization header in any scheme (Basic, Bearer, Digest, token, ...)
+    # and of a Cookie or Set-Cookie header, up to the end of the line or the closing quote. A value already
+    # masked (starting with <) is left alone, so the guard below does not match what this replaced.
+    (re.compile(r'(?i)\b((?:proxy-)?authorization|(?:set-)?cookie)(\\?["\']?\s*[:=]\s*\\?["\']?)(?!<)[^\s"\'\\][^"\'\\\r\n]*'),
+     r'\1\2<redacted>'),
+    # NAME=value and NAME: value where NAME has a secret segment (AWS_SECRET_ACCESS_KEY, db.password, apiToken,
+    # "private_key": "...", ?token=...). A quoted value is masked to its closing quote.
+    (re.compile(r'(?i)\b([\w.-]*?(?:secret|password|passwd|pwd|token|credentials?|private[_-]?key|access[_-]?key'
+                r'|api[_-]?key)(?:[_.-][A-Za-z0-9]+)*\\?["\']?\s*[:=]\s*)'
+                r'(?!\\?["\']?<)(?:\\?"[^"\r\n]*"|\\?\'[^\'\r\n]*\'|[^\s"\',;&}<]+)'), r'\1<redacted>'),
+    # A three-segment JSON Web Token of any length (header.payload.signature), without a Bearer prefix.
+    (re.compile(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*'), '<redacted token>'),
+    # --password X, --token X, -p X on a command line.
+    (re.compile(r'(?<![\w-])(--?(?:password|passwd|pwd|pass|token|secret|api-key|access-token)|-p)(\s+)'
+                r'(?!["\']?<)(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\s"\']+)'), r'\1\2<redacted>'),
 )
+# A Windows user folder (C:\Users\NAME, also JSON-escaped), from this machine or another; never a web route.
+WINDOWS_USER = re.compile(r'(?i)\b[A-Z]:(?:\\+|/)(?:Users|Documents and Settings)(?:\\+|/)[^\\/\s"\'<>]+')
 # A long run of base64 / hex in a transcript line (a key body, an encoded image, a token of unknown shape).
 ENCODED_RUN = re.compile(r'[A-Za-z0-9+/_-]{48,}={0,2}')
 
@@ -95,7 +113,7 @@ def mask_extra(text):
     text = PEM_BLOCK.sub('<redacted private key>', text)
     for pattern, replacement in EXTRA_SECRETS:
         text = pattern.sub(replacement, text)
-    return text
+    return WINDOWS_USER.sub('<local path>', text)
 
 
 def encoded_places(place):
@@ -437,7 +455,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def parse(argv):
-    parser = Parser(prog='clickthrough issue', description='Draft a GitHub issue from a failed step of a run; '
+    parser = Parser(prog='clickthrough issue', allow_abbrev=False, description='Draft a GitHub issue from a failed step of a run; '
                     'post it only with --post.')
     parser.add_argument('run', help='run id under .clickthrough/runs/')
     parser.add_argument('--project', default='.', help='project root (default: current directory)')

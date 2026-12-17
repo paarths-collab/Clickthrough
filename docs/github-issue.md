@@ -64,6 +64,17 @@ The draft adds masks for what a raw test transcript holds:
 - whole private key blocks, from `-----BEGIN ... PRIVATE KEY-----` to the
   `END` line;
 - `data:` URLs (an image printed as text);
+- the value of an `Authorization` or `Proxy-Authorization` header in any
+  scheme (`Basic`, `Bearer`, `Digest`, ...) and of a `Cookie` or `Set-Cookie`
+  header, up to the end of the line or the closing quote;
+- `NAME=value` and `NAME: value` where NAME has a `secret`, `password`,
+  `passwd`, `pwd`, `token`, `credential`, `private_key`, `access_key` or
+  `api_key` part (for example `AWS_SECRET_ACCESS_KEY=...` or
+  `"private_key": "..."`); a quoted value is masked to its closing quote;
+- three-part JSON Web Tokens (`eyJ...` `.` ... `.` ...) of any length;
+- the argument after `--password`, `--passwd`, `--pwd`, `--pass`, `--token`,
+  `--secret`, `--api-key`, `--access-token` (or one dash) and `-p`;
+- Windows user folders (`C:\Users\NAME`), from this machine or another;
 - the project and home folders written URL-encoded (`%2F...`) or
   JSON-escaped (`\/...`).
 
@@ -77,12 +88,17 @@ as with `export`. If a secret signature (including the shapes above), the
 project folder or the home folder (also URL-encoded or JSON-escaped) is still
 in the result, nothing is drafted. The redaction is pattern-based, so read the
 draft before you post it. A secret written as prose (for example `log in as
-alice / hunter2` in a flow step) is not recognised. Selectors, page text and
+alice / hunter2` in a flow step) is not recognised. Only this machine's
+project and home folders are masked in flow text (step `do`/`see`, the flow
+title, the expected result and the environment description), so that a route
+such as `/home/settings` stays. A Unix path from another machine written
+there, such as a CI runner's `/home/runner/work/...`, is kept. Selectors, page text and
 error messages are copied as recorded.
 
 ## Posting
 
-`--post` sends exactly one request: `POST /repos/OWNER/NAME/issues` with the
+`--post` must be typed in full; an abbreviation such as `--pos` is refused.
+It sends exactly one request: `POST /repos/OWNER/NAME/issues` with the
 draft's `title` and `body`, byte for byte as printed. The repository is the one
 given with `--repo owner/name`. Without `--repo`, it is the `origin` remote when
 that remote is on GitHub (or on `--host`). If no repository can be found, the
@@ -127,6 +143,12 @@ and home folders. The tests check that:
 - URL credentials, `github_pat_` and Slack tokens, private key blocks, `data:`
   URLs and encoded project folders printed by a test reach neither the draft
   nor the post, and a draft holding the posting token is not posted;
+- `Basic` and `Digest` authorization headers, cookies,
+  `AWS_SECRET_ACCESS_KEY=...`, `private_key: "..."`, unprefixed JWTs,
+  `--password X`, `-p X` and Windows user folders, printed in the transcript
+  or written in an assertion's observed text, reach neither the draft nor the
+  post;
+- `--post` must be typed in full (`--pos` is refused);
 - the packaged `clickthrough issue` command prints the same draft;
 - `--post` to a local stand-in for the GitHub API sends one request whose
   title and body equal the draft;
