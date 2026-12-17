@@ -58,7 +58,7 @@ try:
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
                          runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION,
-                         trace_file_sha256, trace_read_line)
+                         trace_read_line)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -713,11 +713,12 @@ def main():
     if trace_spec is not None:
         checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
         assertions = assertions + checked
-        # The trace file the rules were checked against, as it is now (None: no regular file to read), recorded
-        # last in the hashed output.txt and in trace_checks: a trace written, removed or changed after the run no
-        # longer matches it (ct_core.runner_assertions_problem).
-        trace_checks['trace_sha256'] = trace_file_sha256(attempt / trace_spec['file'])
-        trace_line = trace_read_line(trace_spec['file'], trace_checks['trace_sha256']).encode('utf-8')
+        # The hash of the very bytes the rules were checked against (None: no regular file to read), and whether
+        # the rules were checked at all, recorded last in the hashed output.txt as in trace_checks: a trace written,
+        # removed or changed after the run no longer matches it, and a check the runner could not run cannot be
+        # replaced by recomputed results (ct_core.runner_assertions_problem).
+        trace_line = trace_read_line(trace_spec['file'], trace_checks['trace_sha256'],
+                                     trace_checks['checked']).encode('utf-8')
         with output.open('ab') as stream:
             stream.write(trace_line)
     else:

@@ -616,13 +616,18 @@ wrote them`), which `result.json` must keep: dropping it, or adding it to a run
 whose `output.txt` does not say so, makes the receipt invalid evidence. A file
 the runner sees changed again while it hashes it is not accepted as a result.
 When the flow declares `trace_rules`, the last line `ct.py run` writes to
-`output.txt`, after the trace-rule check, records the sha256 of the trace file
-it checked the rules against, or `null` when there was no regular file to read
-(none written, a folder, a link): `Clickthrough: the runner checked the trace
-file {"file": ..., "sha256": ...}`. `trace_checks.trace_sha256` must name the
-same hash, and the trace file in the receipt folder must still have it (or
-still be no regular file, with the one failed "no trace rule was checked"
-result the only trace-rule result). A trace written after a run whose test
+`output.txt`, after the trace-rule check, records the sha256 of the trace
+bytes it checked the rules against (the trace is read once, so the bytes
+checked are the bytes hashed), or `null` when there was no regular file to
+read (none written, a folder, a link), and whether it checked the rules at
+all: `Clickthrough: the runner checked the trace file {"checked": ...,
+"file": ..., "sha256": ...}`. `trace_checks.trace_sha256` and
+`trace_checks.checked` must say the same, and the trace file in the receipt
+folder must still have that hash (or still be no regular file). Where the
+rules were not checked (no trace, a rules file that changed, went missing or
+was refused during the run), the one failed "no trace rule was checked" result
+is the only trace-rule result the receipt may hold, even if the rules file is
+put back afterwards. A trace written after a run whose test
 wrote none, or one removed, changed or swapped for another file, a folder or a
 link after the run, makes the receipt invalid evidence, whatever its extension;
 so does a receipt with trace rules whose `output.txt` lacks that last line
@@ -699,8 +704,9 @@ checks the rules against that trace itself and adds one assertion per rule with
 them. A missing or invalid trace, a trace written as a link (only a regular
 file is read), a rules file that changed while the test ran, or a rule not
 exercised is a failed assertion. The receipt records `trace_checks` with the
-hash of the rules file and of the trace file checked (`trace_sha256`, also the
-last line of `output.txt`; see above), the rules checked are kept as
+hash of the rules file and of the trace file checked (`trace_sha256`) and
+whether the rules were checked (`checked`), both also on the last line of
+`output.txt` (see above), the rules checked are kept as
 `runner-trace-rules.txt` in the receipt folder (so the trace file may not have
 that name), and `trace_rules` is part of the
 flow digest (only when declared). (`trace` is a different field: the note on a

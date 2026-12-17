@@ -267,9 +267,14 @@ or probe results for a flow that declares no `trace_rules`, or no probes or
 claims, even with `output.txt` rewritten and rehashed. Receipts recorded before
 `output.txt` carried those lines and that hold runner results are therefore
 invalid evidence: rerun those flows. After checking trace rules, `ct.py run` ends
-`output.txt` with the sha256 of the trace file it checked them against (or
-`null` when there was no regular file to read) and keeps it as
-`trace_checks.trace_sha256`. A trace file written after a run that wrote none,
+`output.txt` with the sha256 of the trace bytes it checked them against (read
+once, so a trace swapped during the check cannot be hashed in place of the one
+checked; `null` when there was no regular file to read) and whether it checked
+the rules at all, and keeps both as `trace_checks.trace_sha256` and
+`trace_checks.checked`. Where the rules were not checked (the rules file
+changed, went missing or was refused during the run), the runner's one "no
+trace rule was checked" failure is the only trace result a receipt may hold,
+even with the rules file put back. A trace file written after a run that wrote none,
 removed, changed or swapped for another file, a folder or a link makes the
 receipt invalid, so a run whose test wrote no trace can no longer be edited
 into a recomputed pass; this also binds a trace whose extension is not hashed

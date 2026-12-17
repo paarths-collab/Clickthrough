@@ -136,7 +136,8 @@ class TraceFileAfterRunTest(unittest.TestCase):
                 sha = hashlib.sha256(trace.read_bytes()).hexdigest() if trace.exists() else None
                 self.assertEqual(receipt['trace_checks']['trace_sha256'], sha)
                 self.assertEqual(runner_trace_read((folder / 'output.txt').read_text()),
-                                 {'file': 'agent.jsonl', 'sha256': sha})
+                                 {'checked': calls != '-', 'file': 'agent.jsonl', 'sha256': sha})
+                self.assertEqual(receipt['trace_checks']['checked'], calls != '-')
                 self.assertEqual(self.errors(), [])
                 self.assertEqual(history_flow(self.root), (1, 1 if calls == 'search' else 0))
 
@@ -249,7 +250,7 @@ class TraceFileAfterRunTest(unittest.TestCase):
         from ct_core import TRACE_READ
         test = self.root / 'clickthrough-tests/F1.py'
         test.write_text(test.read_text() + 'print(' + repr(TRACE_READ + json.dumps(
-            {'file': 'agent.jsonl', 'sha256': '0' * 64}, sort_keys=True)) + ')\n')
+            {'checked': True, 'file': 'agent.jsonl', 'sha256': '0' * 64}, sort_keys=True)) + ')\n')
         out, receipt = self.run_flow('-')
         self.assertEqual(out.returncode, 1, out.stderr)
         self.assertIsNone(receipt['trace_checks']['trace_sha256'])
@@ -257,6 +258,87 @@ class TraceFileAfterRunTest(unittest.TestCase):
         result = self.flow()['last_run']['result']
         receipt = forge(self.root, result, 'write', 'disk')
         self.assert_refused(receipt, result)
+
+    def forge_unchecked(self, result, checked):
+        """The rules-not-checked forgery: result.json gets the results the (restored) rules give for the trace the
+        runner hashed, trace_sha256 as the runner wrote it, and `checked` as given."""
+        receipt = forge(self.root, result, 'write', 'kept',
+                        (self.root / os.path.dirname(result) / 'agent.jsonl').read_bytes())
+        receipt['trace_checks']['checked'] = checked
+        (self.root / result).write_text(json.dumps(receipt))
+        return receipt
+
+    def test_rules_the_runner_could_not_check_are_not_a_pass_once_restored(self):
+        # The test writes a passing trace and changes (or removes) the rules file while it runs: the runner records
+        # "no trace rule was checked" with the hash of a real trace. Putting the rules file back and the recomputed
+        # passing results in is not a pass: output.txt records that the rules were not checked.
+        for how in ('change', 'remove'):
+            for checked in (True, False):
+                with self.subTest(how=how, checked=checked):
+                    self.setUp()
+                    # Under .clickthrough/, so changing it does not change the product the run is bound to.
+                    rules = self.root / '.clickthrough/trace-rules/F1.yaml'
+                    rules.parent.mkdir()
+                    os.replace(self.root / 'trace-rules/F1.yaml', rules)
+                    registry_edit(self.root, lambda d: d['flows'][0]['trace_rules'].update(
+                        rules='.clickthrough/trace-rules/F1.yaml'))
+                    (self.root / '.clickthrough/runs/R1/run.json').write_text(
+                        json.dumps({'run_id': 'R1', **identity(self.root)}))
+                    test = self.root / 'clickthrough-tests/F1.py'
+                    original = rules.read_bytes()
+                    step = (f"Path({str(rules)!r}).write_text(Path({str(rules)!r}).read_text() + '# x\\n')"
+                            if how == 'change' else f"Path({str(rules)!r}).unlink()")
+                    test.write_text(test.read_text() + '\n' + step + '\n')
+                    out, receipt = self.run_flow('search')
+                    self.assertEqual(out.returncode, 1, out.stderr)
+                    self.assertIsNotNone(receipt['trace_checks']['trace_sha256'])
+                    self.assertIsNot(receipt['trace_checks'].get('checked'), True)
+                    self.assertTrue(any(str(a.get('observed')).endswith('no trace rule was checked')
+                                        for a in receipt['assertions']), receipt)
+                    rules.write_bytes(original)
+                    result = self.flow()['last_run']['result']
+                    self.assertEqual(self.errors(), [])  # the honest failure stays valid
+                    forged = self.forge_unchecked(result, checked)
+                    self.assertEqual(forged['status'], 'pass')
+                    self.assert_refused(forged, result)
+
+    def test_the_trace_hashed_is_the_trace_checked(self):
+        # A process outside the test's group swaps the trace right after the runner checked it: the hash recorded
+        # is of the bytes the rules were checked against (a failing trace), so the swapped-in passing trace cannot
+        # back a recomputed pass. Deterministic: ct.py run is started with run_trace_rules wrapped to swap the trace
+        # as soon as the check returns, before ct.py run records anything.
+        bad = GOOD + (json.dumps({'type': 'tool_call', 'name': 'delete_all'}) + '\n').encode()
+        wrapper = outside_file(b'').with_name('swap_after_check.py')
+        wrapper.write_text(
+            'import os, runpy, sys\nfrom pathlib import Path\n'
+            f'sys.path.insert(0, {str(ROOT / "scripts")!r})\n'
+            'import ct_core\n'
+            'original = ct_core.run_trace_rules\n'
+            'def swapped(root, spec, evidence_dir, *args, **kwargs):\n'
+            '    result = original(root, spec, evidence_dir, *args, **kwargs)\n'
+            "    path = Path(evidence_dir) / spec['file']\n"
+            "    temp = path.with_name('.swap')\n"
+            f'    temp.write_bytes({GOOD!r})\n'
+            '    os.replace(temp, path)\n'
+            '    return result\n'
+            'ct_core.run_trace_rules = swapped\n'
+            f'sys.argv = [{str(ROOT / "scripts/ct.py")!r}] + sys.argv[1:]\n'
+            f'runpy.run_path({str(ROOT / "scripts/ct.py")!r}, run_name="__main__")\n')
+        out = subprocess.run([sys.executable, str(wrapper), '--project', str(self.root), 'run', '--flow', 'F1',
+                              '--run-id', 'R1', '--target', 'local', '--environment', 'fixture', '--update', '--',
+                              sys.executable, 'clickthrough-tests/F1.py'],
+                             cwd=self.root, text=True, capture_output=True, timeout=120,
+                             env={**os.environ, 'FIXTURE_CALLS': 'search,delete_all'})
+        self.assertEqual(out.returncode, 1, out.stderr)
+        result = self.flow()['last_run']['result']
+        receipt = json.loads((self.root / result).read_text())
+        self.assertEqual(receipt['status'], 'fail')
+        self.assertIs(receipt['trace_checks']['passed'], False)
+        self.assertEqual(receipt['trace_checks']['trace_sha256'], hashlib.sha256(bad).hexdigest())
+        self.assertEqual((self.root / os.path.dirname(result) / 'agent.jsonl').read_bytes(), GOOD)
+        forged = forge(self.root, result, 'write', 'kept', GOOD)
+        self.assertEqual(forged['status'], 'pass')
+        self.assert_refused(forged, result)
 
 
 class TraceFileAfterRunGateTest(unittest.TestCase):
@@ -273,6 +355,10 @@ class TraceFileAfterRunGateTest(unittest.TestCase):
             "if calls != ['-']:\n"
             "    (evidence / 'agent.jsonl').write_text(''.join(json.dumps({'type': 'tool_call', 'name': c}) + '\\n'"
             " for c in calls if c))\n"
+            "if os.environ.get('RULES_STEP') == 'change':\n"
+            "    rules = Path('.clickthrough/trace-rules/F1.yaml'); rules.write_text(rules.read_text() + '# x\\n')\n"
+            "if os.environ.get('RULES_STEP') == 'remove':\n"
+            "    Path('.clickthrough/trace-rules/F1.yaml').unlink()\n"
             "value = Path('value.txt').read_text()\n"
             "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
             "'observed': value, 'passed': value == 'correct', 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
@@ -286,8 +372,32 @@ class TraceFileAfterRunGateTest(unittest.TestCase):
             self.edit_registry(lambda d: d['flows'][0].update(
                 trace_rules={'rules': '.clickthrough/trace-rules/F1.yaml', 'file': 'agent.jsonl'}))
 
-    def run_calls(self, calls):
-        return self.run_flow(env={**os.environ, 'FIXTURE_CALLS': calls})
+    def run_calls(self, calls, **extra):
+        return self.run_flow(env={**os.environ, 'FIXTURE_CALLS': calls, **extra})
+
+    def test_rules_not_checked_then_restored_are_never_ready(self):
+        # The runner could not check the rules (changed or removed during the run) though a passing trace exists;
+        # the rules file put back and result.json edited to the recomputed pass: never READY.
+        for how in ('change', 'remove'):
+            for checked in (True, False):
+                with self.subTest(how=how, checked=checked):
+                    self.setUp()
+                    self.prep()
+                    rules = self.ct / 'trace-rules/F1.yaml'
+                    original = rules.read_bytes()
+                    self.run_calls('search', RULES_STEP=how)
+                    rules.write_bytes(original)
+                    code, data = self.gate()
+                    self.assertNotEqual((code, data['verdict']), (0, 'READY'), data)  # the control
+                    result = self.flow()['last_run']['result']
+                    receipt = forge(self.root, result, 'write', 'kept',
+                                    (self.root / os.path.dirname(result) / 'agent.jsonl').read_bytes())
+                    receipt['trace_checks']['checked'] = checked
+                    (self.root / result).write_text(json.dumps(receipt))
+                    self.assertEqual(receipt['status'], 'pass')
+                    code, data = self.gate()
+                    self.assertNotEqual(code, 0, data)
+                    self.assertNotEqual(data['verdict'], 'READY', data)
 
     def test_an_honest_trace_pass_is_ready(self):
         self.prep()

@@ -492,7 +492,7 @@ class FailClosedReceiptTest(unittest.TestCase):
         rest = rest.split('\n', 1)[1]  # past the runner's own end line
         checks['trace_sha256'] = hashlib.sha256((folder / 't.jsonl').read_bytes()).hexdigest()
         output.write_text(command + '\n' + runner_checks_header(spec, sha, None) + rest
-                          + trace_read_line('t.jsonl', checks['trace_sha256']))
+                          + trace_read_line('t.jsonl', checks['trace_sha256'], checks['checked']))
 
         def change(r):
             r['assertions'] += added
