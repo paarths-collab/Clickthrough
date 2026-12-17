@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -131,13 +132,22 @@ LEAVE_PAGES = {
                      b"  send('/w/leave-frame-keepalive', {method: 'DELETE', keepalive: true}).catch(() => {}); });"
                      b"setTimeout(() => { location.href = '/ok'; }, 200);</script></main></body></html>"),
 }
+# Ordinary analytics: a page that only sends a beacon, and stays.
+BEACON_ONLY_PAGE = (b'<!doctype html><html lang="en"><head><title>Beacon</title></head><body><main>beacon<script>'
+                    b"navigator.sendBeacon('/w/beacon', 'x');</script></main></body></html>")
+# A cross-origin read with headers that make Chromium send a CORS preflight (OPTIONS) first. %s: the other origin.
+PREFLIGHT_PAGE = (b'<!doctype html><html lang="en"><head><title>Api</title></head><body><main>api<script>'
+                  b"fetch('%s/api', {headers: {'Content-Type': 'application/json', 'X-Custom': '1'}})"
+                  b".then(r => r.text()).then(t => { document.title = 'got ' + t; });"
+                  b"fetch('%s/api?other', {headers: {'X-A': '1'}});</script></main></body></html>")
 
 
 class Site:
     """A local site that records every request it receives."""
 
-    def __init__(self, robots=b'User-agent: *\nDisallow: /private\n', robots_status=200):
+    def __init__(self, robots=b'User-agent: *\nDisallow: /private\n', robots_status=200, tls=None):
         self.robots, self.robots_status = robots, robots_status
+        self.api_for = None     # another site whose pages /preflight reads from this one
         self.down = False       # True: every request answers 500
         self.away = None        # where /away redirects (another origin)
         self.requests = []
@@ -170,6 +180,12 @@ class Site:
                     return self.answer(500, b'down')
                 if self.command not in ('GET', 'HEAD'):
                     return self.answer(200, b'written')
+                if path == '/api':
+                    return self.answer(200, b'data', 'text/plain', headers=[('Access-Control-Allow-Origin', '*')])
+                if path == '/beacon-only':
+                    return self.answer(200, BEACON_ONLY_PAGE)
+                if path == '/preflight':
+                    return self.answer(200, PREFLIGHT_PAGE % (site.api_for.encode(), site.api_for.encode()))
                 if path == '/robots.txt':
                     return self.answer(site.robots_status, site.robots, 'text/plain')
                 if path == '/':
@@ -239,7 +255,11 @@ class Site:
             do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = handle_any
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.origin = f'http://127.0.0.1:{self.server.server_port}'
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.origin = f'{"https" if tls else "http"}://127.0.0.1:{self.server.server_port}'
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
@@ -274,6 +294,25 @@ sys.exit(live.main(sys.argv[4:]))
 def run_live_patched(root, patch, *args, python=sys.executable):
     return subprocess.run([python, '-c', PATCHED_RUN, str(SCRIPT), str(SCRIPTS), patch, '--project', str(root), *args],
                           capture_output=True, text=True, env=env(), timeout=240)
+
+
+# Lets the check reach a local HTTPS site with a self-signed certificate; nothing else changes.
+TRUST_LOCAL_TLS = ('import ssl; ssl._create_default_https_context = ssl._create_unverified_context\n'
+                   'from playwright.sync_api._generated import Browser as B\n'
+                   '_new = B.new_context\n'
+                   'B.new_context = lambda self, **kw: _new(self, **{**kw, "ignore_https_errors": True})\n')
+
+
+def self_signed(folder):
+    """(certificate, key) for 127.0.0.1, made with openssl, or None when openssl cannot make them."""
+    cert, key = Path(folder) / 'cert.pem', Path(folder) / 'key.pem'
+    try:
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(key), '-out', str(cert),
+                        '-days', '2', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+                       capture_output=True, check=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return str(cert), str(key)
 
 
 def png_pixels(data):
@@ -936,6 +975,79 @@ class BrowserCheckTest(Project):
         self.assertIn('page load off the origin', [b['kind'] for b in report['blocked']], report)
         self.assertEqual(report['pages'][0]['result'], 'failed to load')
         self.assertEqual(out.returncode, 1)
+
+    def https_check(self, *paths):
+        """A check of a local HTTPS site (self-signed certificate) that serves the same pages."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tls = self_signed(folder.name)
+        if tls is None:
+            self.skipTest('openssl cannot make a certificate here')
+        site = Site(tls=tls)
+        self.addCleanup(site.close)
+        self.consent(site.origin)
+        args = [a for p in paths for a in ('--path', p)]
+        out = run_live_patched(self.root, TRUST_LOCAL_TLS, 'check', '--origin', site.origin, '--interval', '0.25',
+                               '--settle-ms', '700', '--json', *args, python=BROWSER_PYTHON)
+        self.assertIn(out.returncode, (0, 1), out.stdout + out.stderr)
+        return site, out.returncode, json.loads(out.stdout)
+
+    def test_a_beacon_on_an_https_page_is_not_a_problem(self):
+        # Real sites are served over https. The page's record of a refused beacon must not be blocked as mixed
+        # content, which logged a console error and a failed request: ordinary analytics made the check fail.
+        site, code, report = self.https_check('/beacon-only')
+        self.assertEqual(report['pages'][0]['result'], 'loaded', report)
+        self.assertEqual(report['events'], [])
+        self.assertEqual(report['problems'], [])
+        self.assertEqual([(b['kind'], b['method'], b['url']) for b in report['blocked']],
+                         [('write request', 'POST', site.origin + '/w/beacon')])
+        self.assertEqual(code, 0)
+
+    def test_writes_sent_while_an_https_page_is_left_are_recorded(self):
+        # On https the record beacon of a write refused while the page is left was blocked as mixed content, and the
+        # binding call is lost with the document: the write was stopped but not recorded.
+        site, code, report = self.https_check('/leave-keepalive', '/leave-beacon', '/leave-request', '/ok')
+        self.assertEqual([(m, p) for m, p, _, _ in site.requests if m not in ('GET', 'HEAD')], [])
+        writes = {(b['method'], b['url'].replace(site.origin, '')) for b in report['blocked'] if b['kind'] == 'write request'}
+        for item in (('DELETE', '/w/leave-keepalive'), ('POST', '/w/leave-beacon'), ('PUT', '/w/leave-request')):
+            self.assertIn(item, writes, report['blocked'])
+        self.assertFalse([e for e in report['events'] if 'clickthrough-live-check' in e['message']
+                          or 'Mixed Content' in e['message']], report['events'])
+        self.assertEqual(report['writes_past_routing'], [])
+        self.assertEqual(report['pages'][-1]['result'], 'loaded')
+
+    def test_a_cors_preflight_is_not_a_write(self):
+        # A cross-origin GET with a non-simple header makes Chromium send an OPTIONS preflight. It is part of a read:
+        # it is answered in the browser (it never reaches the other site) and is not a write past request routing.
+        other = Site()
+        self.addCleanup(other.close)
+        self.site.api_for = other.origin
+        self.consent()
+        # Chromium's local network access checks are turned off, so the other local port stands in for a public host.
+        patch = ('from playwright.sync_api._generated import BrowserType as T\n_launch = T.launch\n'
+                 'T.launch = lambda self, args=(), **kw: _launch(self, args=[*args, '
+                 '"--disable-features=LocalNetworkAccessChecks"], **kw)\n')
+        out = run_live_patched(self.root, patch, 'check', '--origin', self.site.origin, '--interval', '0.25',
+                               '--settle-ms', '700', '--json', '--path', '/preflight', python=BROWSER_PYTHON)
+        self.assertIn(out.returncode, (0, 1), out.stdout + out.stderr)
+        code, report = out.returncode, json.loads(out.stdout)
+        self.assertEqual(report['writes_past_routing'], [], report)
+        self.assertFalse([p for p in report['problems'] if 'went past request routing' in p], report['problems'])
+        self.assertNotIn('OPTIONS', [m for m, _, _, _ in other.requests])
+        self.assertIn(('GET', '/api'), [(m, p) for m, p, _, _ in other.requests])
+        self.assertEqual(report['pages'][0]['result'], 'loaded')
+        self.assertEqual(report['problems'], [])
+        self.assertEqual(code, 0)
+        # The browser-wide layer on its own (request routing taken out) answers the preflight the same way.
+        other.requests.clear()
+        patch += 'from playwright.sync_api._generated import BrowserContext as C\nC.route = lambda self, *a, **k: None\n'
+        out = run_live_patched(self.root, patch, 'check', '--origin', self.site.origin, '--interval', '0.25',
+                               '--settle-ms', '700', '--json', '--path', '/preflight', python=BROWSER_PYTHON)
+        report = json.loads(out.stdout)
+        self.assertEqual((report['writes_past_routing'], report['blocked']), ([], []), report)
+        self.assertNotIn('OPTIONS', [m for m, _, _, _ in other.requests])
+        self.assertIn(('GET', '/api'), [(m, p) for m, p, _, _ in other.requests])
+        self.assertEqual(out.returncode, 0, report['problems'])
 
 
 if __name__ == '__main__':

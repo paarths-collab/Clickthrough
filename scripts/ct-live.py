@@ -19,7 +19,8 @@ respects robots.txt, spaces its own requests at least --interval seconds apart, 
 browser: every request that is not GET or HEAD, every form submission, every navigation the page starts on
 its own, every WebSocket (from the page, a frame or a worker), every SharedWorker, every fetchLater(), beacon and
 keepalive fetch() write is blocked, and each blocked attempt is recorded. A browser-wide layer stops at the network
-level any write that gets past request routing, and the check then exits 1. A page counts as checked only when it
+level any HTTP write that gets past request routing, and the check then exits 1 (WebTransport is not stopped:
+see docs/live-checks.md). A page counts as checked only when it
 ends on the origin.
 Results are labelled "live check" and are never journey evidence: they cannot make READY.
 
@@ -148,12 +149,14 @@ FORM_GUARD = r'''(() => {
 BLINK_OFF = '--disable-blink-features=SharedWorker,FetchLaterAPI'
 # Chromium passes neither a dedicated worker's WebSocket through Playwright's WebSocket routing nor init scripts into
 # workers. Every document and script the browser receives gets this policy added (Browser.with_policy): connections
-# may use http and https only, so no WebSocket (or WebTransport) can open from a page, a frame or a worker of any
+# may use http and https only, so no WebSocket can open from a page, a frame or a worker of any
 # depth (blob: and data: workers and frames inherit their creator's policy, a worker loaded from a URL gets it with
 # its script). The browser reports each refused connection to CSP_REPORT_URL, which the routing answers itself:
-# the .invalid name cannot reach any site.
-CSP_REPORT_URL = 'http://clickthrough-live-check.invalid/csp-report'
-RECORD_URL = 'http://clickthrough-live-check.invalid/blocked'
+# the .invalid name cannot reach any site. Both addresses use https: from an https page the browser blocks an http
+# report or beacon as mixed content before routing can answer it (from an http page an https one is fine).
+CSP_REPORT_URL = 'https://clickthrough-live-check.invalid/csp-report'
+RECORD_URL = 'https://clickthrough-live-check.invalid/blocked'
+CHECK_URLS = (CSP_REPORT_URL, RECORD_URL)
 FORM_GUARD = FORM_GUARD.replace('RECORD_URL', RECORD_URL)
 CONNECT_POLICY = f'connect-src http: https: blob: data:; report-uri {CSP_REPORT_URL}'
 POLICY_TYPES = ('document', 'script')
@@ -229,6 +232,27 @@ def unsafe_location(location, base):
     if '@' in urlsplit(urljoin(base, location)).netloc:
         return 'its Location has a user name or password'
     return None
+
+
+def is_preflight(method, headers, resource_type):
+    """A CORS preflight the browser makes before a request: OPTIONS with Access-Control-Request-Method (a header a
+    page cannot set), or of the resource type DevTools gives preflights."""
+    if method != 'OPTIONS':
+        return False
+    names = {str(k).lower() for k in (headers or {})} if isinstance(headers, dict) else set()
+    return resource_type == 'Preflight' or 'access-control-request-method' in names
+
+
+def preflight_answer(headers):
+    """The answer Playwright's request routing gives a preflight it intercepts (the same headers)."""
+    lower = {str(k).lower(): str(v) for k, v in (headers or {}).items()} if isinstance(headers, dict) else {}
+    answer = [{'name': 'Access-Control-Allow-Origin', 'value': lower.get('origin') or '*'},
+              {'name': 'Access-Control-Allow-Methods',
+               'value': lower.get('access-control-request-method') or 'GET, POST, OPTIONS, DELETE'},
+              {'name': 'Access-Control-Allow-Credentials', 'value': 'true'}]
+    if lower.get('access-control-request-headers'):
+        answer.append({'name': 'Access-Control-Allow-Headers', 'value': lower['access-control-request-headers']})
+    return answer
 
 
 def parse_expires(text, now):
@@ -561,7 +585,8 @@ class Browser:
     def console(self, message):
         # The browser logs each request this check blocked as a console error: that is the block, already
         # recorded in `blocked`, not an error of the site.
-        if message.type == 'error' and 'ERR_BLOCKED_BY_CLIENT' not in message.text and CSP_REPORT_URL not in message.text:
+        if (message.type == 'error' and 'ERR_BLOCKED_BY_CLIENT' not in message.text
+                and not any(url in message.text for url in CHECK_URLS)):
             self.event('console', message.text)
 
     def event(self, kind, message, **extra):
@@ -670,6 +695,13 @@ class Browser:
             if method in READ_METHODS:
                 self.guard.send('Fetch.continueRequest', {'requestId': event['requestId']})
                 return
+            if is_preflight(method, request.get('headers'), event.get('resourceType')):
+                # The browser's CORS preflight of a request: part of that request, answered here as Playwright's
+                # routing answers it, never sent to the site. The request itself is then routed (or stopped here).
+                self.guard.send('Fetch.fulfillRequest', {'requestId': event['requestId'], 'responseCode': 204,
+                                                         'responseHeaders': preflight_answer(request.get('headers')),
+                                                         'body': ''})
+                return
             url = str(request.get('url') or '')
             if url == RECORD_URL:
                 # FORM_GUARD's record of an attempt it stopped while the page was being left: not a write to a site.
@@ -694,8 +726,13 @@ class Browser:
         request = event.get('request') or {}
         method = str(request.get('method') or '').upper()
         url = str(request.get('url') or '').split('#')[0]
-        if method not in READ_METHODS and url.split('?')[0] not in (CSP_REPORT_URL, RECORD_URL):
-            self.seen_writes.append((method, url))
+        if method in READ_METHODS or url.split('?')[0] in CHECK_URLS:
+            return
+        initiator = event.get('initiator') or {}
+        if is_preflight(method, request.get('headers'), event.get('type')) or (
+                method == 'OPTIONS' and isinstance(initiator, dict) and initiator.get('type') == 'preflight'):
+            return      # a CORS preflight the browser made for a request: not a write (see network_guard)
+        self.seen_writes.append((method, url))
 
     def writes_past_routing(self):
         """Each write seen by any means that request routing did not stop: the check fails closed on these."""
@@ -714,7 +751,8 @@ class Browser:
         self.block('websocket', 'GET', ws.url)
 
     def request_failed(self, request):
-        if id(request) not in self.blocked_requests:
+        # The check's own records (CHECK_URLS) are answered or stopped by the check, never sent to a site.
+        if id(request) not in self.blocked_requests and request.url.split('?')[0] not in CHECK_URLS:
             self.event('failed request', f'{request.method} {request.url}: {request.failure}', url=redact(request.url))
 
     def response(self, response):

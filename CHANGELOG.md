@@ -53,7 +53,8 @@ workers too, through an added connection policy), SharedWorkers and
 `fetchLater()` (whose requests Chromium does not route) are blocked and recorded;
 so are beacons and keepalive `fetch()` writes, which Chromium can send past routing
 while a page is being left. A second, browser-wide layer stops any write that still
-gets past routing at the network level, and the check then exits 1. A redirect of a
+gets past routing at the network level, and the check then exits 1 (a CORS preflight
+is answered in the browser and is not a write). A redirect of a
 checked page is followed only on the origin, and never when its Location has a
 backslash, a user name or a control character; the URL the browser resolved is
 checked against the origin before it is requested.

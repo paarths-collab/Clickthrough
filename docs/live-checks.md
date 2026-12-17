@@ -130,7 +130,8 @@ never a request body):
 |---|---|---|
 | any request whose method is not GET or HEAD: `fetch`, XMLHttpRequest, a form posted by the browser, an `<a ping>`, to any origin, from the page, a frame or a dedicated worker | aborted by Playwright request routing before it leaves the browser | `write request` |
 | `navigator.sendBeacon()`, and a `fetch()` with `keepalive` whose method is not GET or HEAD | refused in the page (`sendBeacon` answers false, the `fetch()` is rejected), because Chromium can send these past request routing while a page is being left (from `pagehide` or `unload`, after a navigation the page started was blocked). A GET or HEAD with `keepalive` is sent without it, as an ordinary routed request | `write request` (`via` says which) |
-| any write that still gets past request routing (for example through a frame's own functions taken before the page is left) | stopped at the network level by a second, browser-wide layer (DevTools `Fetch` interception for the whole browser), recorded, and the check **fails**: it exits 1 with `a write request went past request routing`, listed under `writes_past_routing`. A write seen in the page's network events that routing did not stop counts the same way | `write request` (`via`: `stopped by the browser-wide block`) |
+| any HTTP write that still gets past request routing (for example through a frame's own functions taken before the page is left) | stopped at the network level by a second, browser-wide layer (DevTools `Fetch` interception for the whole browser), recorded, and the check **fails**: it exits 1 with `a write request went past request routing`, listed under `writes_past_routing`. A write seen in the page's network events that routing did not stop counts the same way | `write request` (`via`: `stopped by the browser-wide block`) |
+| a CORS preflight (`OPTIONS` the browser sends before a cross-origin request with a non-simple header, such as `Content-Type: application/json`) | not a write and not recorded: it is part of the request it precedes. It is answered in the browser, by request routing or the browser-wide layer, with the headers Playwright's routing gives it, and never reaches the site; the request itself is then routed like any other | none |
 | `fetchLater()` (a request the browser sends later, even after the page is left) | refused in the page; the browser runs with `fetchLater` turned off, because Chromium sends these requests past request routing | `deferred request` |
 | a form submission, by a submit event (a click, Enter, `requestSubmit()`) or by `form.submit()` | stopped in the page before the browser builds the request, whatever its method | `form submission` |
 | a top-level navigation the check did not start (a script setting `location`, a meta refresh, a popup from `window.open`) | aborted | `navigation started by the page` |
@@ -260,6 +261,11 @@ the expiry you give. In particular:
   harmless for every site. Agree on a time and an interval with the site's
   operator for anything beyond a few pages.
 
+The page records an attempt it refused through Playwright and, so that the record survives a page being left,
+as a beacon to `https://clickthrough-live-check.invalid/blocked`, which the check answers itself (https, so that
+an https page does not block it as mixed content). That address and the connection policy's report address are
+never shown as console errors or failed requests.
+
 ## Limits of the read-only guard
 
 - A beacon or keepalive write is recorded through the page as it is refused.
@@ -271,6 +277,12 @@ the expiry you give. In particular:
 - A dedicated worker's `fetch()` with `keepalive` is not refused in the worker
   (init scripts do not run in workers); its writes are aborted by request
   routing, or by the browser-wide layer, which fails the check.
+- WebTransport (`new WebTransport('https://...')`, HTTP/3 over QUIC) is not
+  stopped: the connection policy allows `https:`, Chromium cannot turn the
+  feature off from the command line, and neither request routing nor the
+  browser-wide layer sees a QUIC session, so data a page sends on one reaches
+  the server unrecorded. Do not run a check against a site whose pages use
+  WebTransport to change data.
 
 ## What it does not do
 
