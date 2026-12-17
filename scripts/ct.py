@@ -877,13 +877,24 @@ _HEADER = re.compile(r'(?i)(?<![\w-])((?:proxy-)?authorization)(["\'`]?\s*[:=]\s
                      r'(?<![\w-])((?:set-)?cookie)(["\'`]?\s*[:=]\s*|\s+(?=[^\s=;|]+=))[^;\s|]+'
                      r'(?:;\s*(?:[^;\s=|]+=[^;\s|]*|(?i:httponly|secure|partitioned)(?![^;\s])))*')
 # The one list of credential names every shareable rule uses: text fields (password=x), JSON keys, the names in a
-# pair shape ({"name": "Cookie", "value": ...}, ['X-Session-Key', ...]), command options (--password x) and
-# environment variable names. A name may be joined to other words (X-Session-Key, reset_password, db_pass).
-_SECRET_WORDS = (r'password|passwd|passwort|pwd|pw|passphrase|passcode|pass|secret|token|api[-_]?key|apikey|'
+# pair shape ({"name": "Cookie", "value": ...}, ['X-Session-Key', ...]), command options (--password x), a secret
+# said in a sentence (the otp is now X) and environment variable names. A name may be joined to other words with a
+# separator (X-Session-Key, reset_password, db_pass), and the names of _SECRET_JOINED also without one (adminpwd,
+# dbpass, userpw, authtoken, PGPASSWORD); bypass, compass and the like are no "pass".
+_SECRET_WORDS = (r'password|passwd|passwort|pwd|pw|passphrase|passcode|(?<!by)(?<!com)(?<!sur)(?<!over)(?<!under)'
+                 r'(?<!tres)pass|secret|token|api[-_]?key|apikey|'
                  r'access[-_]?key|private[-_]?key|auth|authorization|bearer|(?:set-)?cookie|session(?:[-_]?id)?|sessid|'
                  r'phpsessid|jsessionid|aspsessionid|sid|csrf|xsrf|jwt|credentials?|cvv|cvc|card(?:[-_]?number)?|'
                  r'cc[-_]?number|otp|pin|ssn')
-_SECRET_NAME = rf'(?:[\w-]*[-_.])?(?:{_SECRET_WORDS})(?:[-_][\w-]*)?'
+_SECRET_JOINED = r'password|passwd|passwort|pwd|pw|passphrase|passcode|pass|secret|token|api[-_]?key|apikey|auth|credential|jwt'
+
+
+def _secret_name(plural=''):
+    """A name of _SECRET_WORDS as a pattern, joined to other words; plural 's?' also takes passwords, tokens."""
+    return rf'(?:[\w-]*[-_.])?(?:[A-Za-z0-9]+(?=(?:{_SECRET_JOINED})))?(?:{_SECRET_WORDS}){plural}(?:[-_][\w-]*)?'
+
+
+_SECRET_NAME = _secret_name()
 _SECRET_NAME_ONLY = re.compile(rf'(?i){_SECRET_NAME}')
 # Names on the list that are also everyday words in data (a status "pass"): as a JSON value they name a credential
 # under any key but a status key ({"status": "pass"} is a result; {"kind": "secret", "payload": ...} is a secret).
@@ -893,14 +904,23 @@ _STATUS_KEY = re.compile(r'(?i)[\w-]*?(?:status|result|outcome|state|verdict|con
 _STATUS_WORDS = set('''pass passed passing fail failed failing ok error errored skip skipped pending running done success
 succeeded failure blocked flaky timeout timedout cancelled canceled unknown warning warn info true false yes no none null
 open closed queued started finished complete completed stale removed added changed new'''.split()) | {'not run', 'timed out'}
-# Words that, said in a sentence, are followed by their value (Your password is now X, the token X, PIN 1234):
-# the next word that is not a common word of a message is masked (Shareable._said_value).
-_SAID_WORDS = re.compile(r'(?i)(?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pw|pin|secret|token|key)s?'
-                         r'(?:[-_][\w-]*)?')
+# Words that, said in a sentence, are followed by their value (Your password is now X, the otp is now X, the token
+# X, PIN 1234): every name of the one list (_SECRET_WORDS), and "key" (the key is X). The next word that is not a
+# common word of a message is masked (Shareable._said_value). The names of _SAID_AT_ONCE give it straight after them
+# (the token X); every other name only after a link that says what it is (the session id is now X, the card number
+# will be X), since most of them are everyday words too (the session ended, pass the value).
+_SAID_WORDS = re.compile(rf'(?i){_secret_name("s?")}|(?:[\w-]*[-_])?keys?(?:[-_][\w-]*)?')
+_SAID_AT_ONCE = re.compile(r'(?i)(?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pw|pin|secret|token|key)s?'
+                           r'(?:[-_][\w-]*)?')
+# The links that say what a secret word's value is (is, was, now, will be, set, :).
+_SAID_IS = set('''is was are were be been being now set equals became become becomes changed updated reset will would
+should must can could may might shall -> => = := : - \u2014 \u2013'''.split())
 # Between a said secret word and its value: Your password is now X, password changed to X, password -> X.
 _SAID_LINKS = set('''is was are were be been being has had have now set to changed change changes became become
 becomes updated reset new your my our their his her its the a an this that temporary temp current old initial default
-generated still as follows here of for one-time given entered typed provided -> => = := : - — – equals reads read'''.split())
+generated still as follows here of for one-time given entered typed provided -> => = := : - — – equals reads read
+will would should must can could may might shall going gonna one ones already literally just simply actually really
+also probably basically definitely currently temporarily exactly'''.split())
 # Words of a message about a secret that are no value of it (press the Enter key to continue, the key icon).
 _SAID_PLAIN = set('''continue proceed unlock sign log login logout signin in out up on off submit cancel retry back
 next press click tap copy paste reveal hide create rotate regenerate verify use access account accounts user users
@@ -911,13 +931,15 @@ closed keep stay remain remains work works worked sync synced expire'''.split())
 # Words after a said secret word that describe it, not give it (Password is required, the token expired, the password
 # reset email, token usage, the key point, a missing key prop): nothing in that sentence is masked.
 _SAID_DESCRIBED = set('''required incorrect invalid wrong missing empty blank expired expires expiring needed mandatory
-optional hidden visible shown valid weak strong too not no never must should cannot can will would may might did does do
+optional hidden visible shown valid weak strong too not no never cannot can't won't shouldn't mustn't did does do
 doesn't don't didn't isn't wasn't mismatch mismatched rejected refused accepted denied revoked stale unknown null none
 undefined ok sent saved field fields input box length policy rules rule requirements requirement strength manager
 matches match matched protected entry hint icon button link label placeholder prompt validation check checks error
 errors failed failure fails reuse reused rotation rotated refresh refreshed renewal renewed request requested requests
 format type types limit limits count must-have usage budget budgets point points prop props violation
-violations email emails tab tabs handler handlers shell terminal console'''.split())
+violations email emails tab tabs handler handlers shell terminal console least most contain contains
+include includes characters chars long longer shorter different unique active inactive ended started enabled
+disabled successful succeeded declined approved locked unlocked cleared deleted created expire about'''.split())
 # A value is quoted (straight, curly or angle quotes: password: "correct horse", “open sesame”) or a word that holds a
 # letter or digit: punctuation after the name (password :: X, password: ... X) links it to its value and is no value.
 _QUOTED = r'''"[^"]*"|'[^']*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019|\u00ab[^\u00bb\n]*\u00bb'''
@@ -938,19 +960,19 @@ _SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|.*a
 # password joined to -p (mysql -phunter2x).
 # A command option that names a credential, or gives a user and password (-u user:pass): its value is a secret.
 _SECRET_OPTION_NAME = re.compile(rf'''(?i)--?(?:{_SECRET_NAME})|-u|--user|-p''')
-_SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME})|-u|--user)(\s+|=)(?!-)[^\s\x00-\x02]+''')
+_SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME})|-u|--user)(\s+|=)(?!-)(?:{_QUOTED}|[^\s\x00-\x02]+)''')
 _SECRET_SPACED = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:(?:is|was|of|for)\s+)?)'''
                             r'''(?![\u201c\u2018\u00ab])(?=[^\s,;\x00-\x02]*\d)[^\s,;'"`)\]}\x00-\x02]{4,}''')
 # "pass=VALUE" and a quoted "pass": VALUE (pass alone is too common a word to take "pass: 3" for a password).
 _PASS_FIELD = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?pass)(\s*(?:=>|=)\s*|["'`\]]\s*(?:=>|:)\s*)'''
                          rf'''(?:{_QUOTED}|[^\s,;&'"`)\]}}]+)''')
-# A password said in words with "is" or "was" (password is correcthorsebattery), whatever its letters, unless the
-# word after it describes the field (password is required, invalid, too short).
-_SECRET_SAID = re.compile(r'''(?i)(?<![\w-])((?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|passcode|pass|secret|'''
-                          r'''pin|otp))(\s+(?:is|was)\s+)(?!(?:required|incorrect|invalid|wrong|missing|empty|blank|'''
-                          r'''expired|correct|needed|mandatory|optional|hidden|visible|shown|valid|weak|strong|being|'''
-                          r'''too|not|now|still|already|changed|reset|updated|saved|set|the|a|an|no)(?![\w-]))'''
-                          r'''(?![\u201c\u2018\u00ab])[^\s,;'"`)\]}\x00-\x02]{4,}''')
+# A secret said in words with "is" or "was" (password is correcthorsebattery, the otp is 482193), whatever its
+# letters, after any name of the one list, unless the word after it describes the field or links to the value (password
+# is required, invalid, too short; password is now X, which Shareable._said_value takes).
+_SECRET_SAID = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:is|was)\s+)(?!(?:%s)(?![\w-]))'''
+                          r'''(?![\u201c\u2018\u00ab])[^\s,;'"`)\]}\x00-\x02]{4,}''' % '|'.join(
+                              re.escape(w) for w in sorted(_SAID_DESCRIBED | _SAID_LINKS | {'being', 'correct'}, key=len,
+                                                           reverse=True) if w[:1].isalpha()))
 # A Basic credential with or without an Authorization label: the base64 of user:password.
 _BASIC = re.compile(r'(?i)(?<![\w-])(basic\s+)([A-Za-z0-9+/]{4,}={0,2})(?![\w+/=-])')
 _JOINED_PASSWORD = re.compile(r'(?<![\w-])-p(?=[^\s]*[A-Za-z])(?=[^\s]*\d)[^\s\x00-\x02]{4,}')
@@ -1019,7 +1041,8 @@ _COMMON_ACCOUNTS = {'root', 'user', 'users', 'runner', 'admin', 'ubuntu', 'node'
                     'build', 'builder', 'docker', 'vagrant', 'localhost', 'local'}
 _ENV_KEPT = {'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'SHELL', 'SHLVL', 'TZ', '_', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION'}
 # An environment variable named like a credential (PGPASSWORD, DB_PASS, STRIPE_SECRET_KEY, PIN): its value is
-# removed however short it is.
+# removed however short it is. Every name of the one list counts (_SECRET_NAME_ONLY, also USERPW); this pattern only
+# adds wider matches for a variable's name (any PASS, PWD, SECRET, TOKEN, AUTH, CREDENTIAL or PRIVATE, a KEY part).
 _ENV_SECRET_NAME = re.compile(r'(?i)pass|pwd|secret|token|api_?key|auth|credential|private|(?:^|_)(?:key|pin|otp|cvv|sid)(?:_|$)')
 # An environment variable whose value is a URL (a webhook, a database URL): scheme, user, host, path and parameters.
 # A loopback host serves several local apps: an environment URL on it masks only URLs on its own port.
@@ -1474,7 +1497,10 @@ class Shareable:
         (_SAID_LINKS) or a common word of a message is masked, quoted or not, whatever its letters, and so are the
         plain lowercase words straight after it (a passphrase: correct horse battery). After a link such as "is" or
         "to", the next value is masked again. A sentence where a describing word (_SAID_DESCRIBED: required, expired)
-        comes first keeps its words."""
+        comes first keeps its words. A name not in _SAID_AT_ONCE (session id, card number, otp) is
+        followed by its value only after a link of _SAID_IS (the session id is now X). After a plural name (passwords
+        are A and B), every value of a list (, and, or) goes. The sentence ends at . ! ? or a bar, not at "; ", since
+        "password was reset; new one is X" goes on about the same secret."""
         words = list(re.finditer(r'''(?<!\S)(?:"[^"\n]*"|'[^'\n]*'|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019|'''
                                  r'''\u00ab[^\u00bb\n]*\u00bb)(?=[^\w]|$)|\S+''', text))
         masked, n = {}, 0
@@ -1482,20 +1508,26 @@ class Shareable:
             core = words[n].group(0).strip('''"'`\u201c\u201d\u2018\u2019()[]{}<>.,;:!?*''')
             n += 1
             # A name and value already removed together (password: <redacted>): what follows may be more of it.
-            given = re.fullmatch(r'\x00(\d+)\x00', core)
-            given = given and re.match(r'''["'`]?([\w.-]+)''', held[int(given.group(1))])
-            if given and _SAID_WORDS.fullmatch(given.group(1)):
+            given = self._given(core, held)
+            if given:
                 state = 'after' if int(re.search(r'\d+', core).group(0)) in self.words_held else 'idle'
+                trigger = given.group(1)
             elif _SAID_WORDS.fullmatch(core) and not (core.lower() == 'key' and words[n - 1].group(0).endswith(':')
                                                       and re.search(r'(?i)(?<![\w-])value\s*[:=]', text)):
-                state = 'seek'  # (a "key:" beside a "value:" names a pair, key: theme, value: dark; _text_pair)
+                # (a "key:" beside a "value:" names a pair, key: theme, value: dark; _text_pair)
+                state = self._said_state(core, words[n - 1].group(0))
+                trigger = core
             else:
                 continue
+            listing = bool(re.search(r'(?i)[^s]s$', trigger))
+            found = False
             seen = 0
             while n < len(words) and seen < 16:
                 word = words[n].group(0)
                 seen += 1
-                if re.search(r'[\x00\x02]', word):  # a value already removed
+                if re.search(r'[\x00\x02]|<(?:redacted|entered text|local path)>', word):  # a value already removed
+                    if self._given(word.strip('''"'`\u201c\u201d\u2018\u2019()[]{}<>.,;:!?*'''), held):
+                        break  # a name and value removed together: the sentence about it starts here
                     state = 'idle'
                     n += 1
                     if re.search(r'''[.!?;|]["'\u201d\u2019)]*$''', word):
@@ -1504,15 +1536,26 @@ class Shareable:
                 bare = word.strip('''"'`\u201c\u201d\u2018\u2019\u00ab\u00bb()[]{}<>.,;!?*''')
                 low = bare.lower().rstrip(':')
                 quoted = word[:1] in '''"'\u201c\u2018\u00ab''' and len(word) > 1
-                if not quoted and state == 'seek' and not re.search(r'[^\W_]', word):
+                if not quoted and state in ('seek', 'link') and not re.search(r'[^\W_]', word):
                     n += 1  # an arrow, bar, ellipsis or other mark (password -> X, | password | X |): a link
                     continue
                 if _SAID_WORDS.fullmatch(low):
-                    state = 'seek'  # another secret word: its own value follows
+                    state = self._said_state(low, word)  # another secret word: its own value follows
+                    listing = listing or bool(re.search(r'[^s]s$', low))
+                    seen = 0
                 elif '\x01' in word:
                     pass
                 elif not quoted and low in _SAID_DESCRIBED:
                     break  # the rest of the sentence describes the secret
+                elif state == 'link':
+                    # An everyday name (session, card, pass) gives its value only after a link that says what it is.
+                    if not quoted and (low in _SAID_IS or word.endswith((':', '='))):
+                        state = 'seek'
+                    elif quoted or not (low in _SAID_LINKS or low in _CLAUSE_WORDS or low in _SAID_PLAIN
+                                        or low in ('id', 'ids', 'number', 'numbers', 'no', 'value', 'values')):
+                        break
+                elif listing and found and not quoted and low in ('and', 'or', '&', 'plus'):
+                    state = 'seek'  # passwords are A and B
                 elif not quoted and (low in _SAID_LINKS or not low):
                     state = 'seek'
                 elif not quoted and (low in _CLAUSE_WORDS or low in _SAID_PLAIN):
@@ -1520,11 +1563,14 @@ class Shareable:
                 elif state == 'seek' or (state == 'after' and re.fullmatch(r'[a-z]+', bare)):
                     # After a lowercase word, the plain lowercase words straight after it may be more of a passphrase.
                     masked[n] = bare
+                    found = True
                     state = 'after' if re.fullmatch(r'[a-z]+', bare) else 'idle'
+                    if listing and word.endswith(','):
+                        state = 'seek'  # passwords are A, B and C
                 else:
                     state = 'idle'
                 n += 1
-                if re.search(r'''[.!?;|]["'\u201d\u2019)]*$''', word) and not quoted or word == '|':
+                if re.search(r'''[.!?|]["'\u201d\u2019)]*$''', word) and not quoted or word == '|':
                     break  # the end of the sentence
         if not masked:
             return text
@@ -1536,6 +1582,19 @@ class Shareable:
             out += [text[last:start], self._hold(held, '<redacted>')]
             last = start + len(bare)
         return ''.join(out) + text[last:]
+
+    @staticmethod
+    def _given(core, held):
+        """The name of a secret word held with its value (password: <redacted>), for _said_value."""
+        given = re.fullmatch(r'\x00(\d+)\x00', core)
+        given = given and re.match(r'''["'`]?([\w.-]+)''', held[int(given.group(1))])
+        return given if given and _SAID_WORDS.fullmatch(given.group(1)) else None
+
+    @staticmethod
+    def _said_state(name, word):
+        """Where a sentence stands after a secret word: a name of _SAID_AT_ONCE, or one written with a colon or an
+        equals sign (Session: X), is followed by its value at once; any other name first needs a link (_SAID_IS)."""
+        return 'seek' if _SAID_AT_ONCE.fullmatch(name.rstrip(':=')) or word.endswith((':', '=')) else 'link'
 
     def _json_in_text(self, text, held):
         """Each JSON object or array written inside text (a log line, a string in a .json file such as a HAR's
@@ -1674,7 +1733,7 @@ class Shareable:
                     else:
                         out.append(self.value(v, env, form, query, isinstance(v, list)))
                 return out
-            return [self.value(v, env, form, query) for v in value]
+            return [self.value(v, env, form, query, argv and isinstance(v, list)) for v in value]
         if env and scalar:
             self._count('env')
             return '<redacted>'
@@ -1734,8 +1793,17 @@ class Shareable:
         return bool(_PAIR_NAMER_KEY.fullmatch(key)) and not re.fullmatch(r'(?i)[\w-]*input', key)
 
     def _argv(self, items):
-        """A command's arguments cleaned as one command line, then split back; when the cleaned line no longer splits
-        into as many arguments (a path took the rest of its clause), it is kept as one cleaned line."""
+        """A command's arguments cleaned as one command line, then split back. The argument after a credential's
+        option (--password, -u) or a bare credential name (password, /password) is one argument, and goes whole
+        whatever it holds (spaces, commas, quotes). When the cleaned line no longer splits into as many arguments (a
+        header or a path took the rest of its clause), each argument is cleaned on its own instead."""
+        items = list(items)
+        for n in range(1, len(items)):
+            before, item = items[n - 1], items[n]
+            if (isinstance(before, str) and isinstance(item, str) and not re.match(r'-{1,2}[A-Za-z]', item)
+                    and (_SECRET_OPTION.match(before + ' x') or _SECRET_NAME_ONLY.fullmatch(before.lstrip('/')))):
+                self._count('credential')
+                items[n] = '<redacted>'
         words = [v if isinstance(v, str) else json.dumps(v) for v in items]  # 123456789, true, null as written
         line = self.text(shlex.join(words), collapse=False)
         protected = re.sub(r'<[a-z]+(?: [a-z]+)+>', lambda m: m.group(0).replace(' ', '\x03'), line)
@@ -1744,7 +1812,7 @@ class Shareable:
         except ValueError:
             parts = []
         if len(parts) != len(items):
-            return [line]
+            return [self.text(item, collapse=False) if isinstance(item, str) else item for item in items]
         # A number or other value left as it was is shown as it was stored.
         return [item if not isinstance(item, str) and part == word else part
                 for item, word, part in zip(items, words, parts)]

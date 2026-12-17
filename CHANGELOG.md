@@ -74,6 +74,14 @@ ids, titles and statuses), a command list holding a number or an object loses
 the value after a credential's option, and a quoted environment URL is matched
 like an unquoted one. Ordinary prose such as `the password reset email` or
 `token usage` stays readable.
+Every name of the one list is now followed by its value in a sentence too
+(`the otp is now <redacted>`, `the session id is now <redacted>`), and the
+names `password`, `pwd`, `pw`, `pass`, `secret`, `token`, `auth` and their kin
+count without a separator (`adminpwd:`, `dbpass=`, `--dbpassword`, a
+`userpw` key or a `USERPW` variable); a modal or filler word (`will be`,
+`literally`), a list (`passwords are A and B`) or a `; ` no longer lets a said
+value through; and in a command stored as a list the argument after a
+credential's option goes whole, even with spaces, commas or quotes.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 

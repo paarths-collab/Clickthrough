@@ -879,12 +879,19 @@ API keys, session tokens, passwords and other credential fields (also
 `pass=VALUE`, a `Basic` credential with or without its `Authorization` label,
 and values written with a space, as in `--password VALUE`, `api_key VALUE` or
 `X-Api-Key VALUE` when the value holds a digit, `curl -u user:pass` and
-`-pVALUE`), a secret said in a sentence (after `password`, `passcode`, `pw`, `pwd`,
-`pin`, `secret`, `token` or `key`, the next word that is not a common word of
+`-pVALUE`), a secret said in a sentence (after any name of the one list below,
+or `key`: straight after `password`, `passcode`, `pw`, `pwd`, `pin`, `secret`,
+`token` or `key`, and after any other name once a link says what it is, as in
+`the otp is now <redacted>`, `the session id is now <redacted>` or `the card
+number will be <redacted>`; the next word that is not a common word of
 a message, quoted or not (straight, curly or angle quotes, so a whole
 `“correct horse”` goes) and whatever its letters, with the plain lowercase
 words straight after it as a passphrase: `Your password is now <redacted>`,
-`password changed to <redacted>`, `password is '<redacted>'`; an arrow, bar,
+`password changed to <redacted>`, `password is '<redacted>'`; a modal or filler
+word is a link too (`password will be <redacted>`, `password is literally
+<redacted>`); after a plural name every value of a list goes (`passwords are
+<redacted> and <redacted>`); and the sentence goes on past `; ` (`password was
+reset; new one is <redacted>`); an arrow, bar,
 dash or other mark between the word and its value is a link, never the value,
 with or without spaces: `password --> <redacted>`, `| password | <redacted> |`,
 `password-><redacted>`, `password|<redacted>`; unless a word describing it
@@ -904,13 +911,20 @@ parameter value except paging and sorting (`page`, `limit`, `sort`, ...), email
 addresses, and inline `data:` images. It prints what it removed, by class, with
 `review_required`: a person must review the copy before sharing it.
 One list of credential names is used by every rule, in text fields
-(`password=...`), JSON keys, pair shapes and command options: `password`,
+(`password=...`), JSON keys, pair shapes, command options, sentences and
+environment variable names: `password`,
 `passwd`, `pwd`, `pw`, `passphrase`, `passcode`, `pass`, `secret`, `token`,
 `api_key`, `access_key`, `private_key`, `auth`, `authorization`, `bearer`,
 `cookie`, `session`, `sessionid`, `PHPSESSID`, `JSESSIONID`, `sid`, `csrf`,
 `xsrf`, `jwt`, `credentials`, `card`, `card_number`, `cc_number`, `cvv`, `cvc`,
 `otp`, `pin` and `ssn`, also joined to other words (`X-Session-Key`,
-`db_pass`). In a JSON or JSONL file the value of every key that is such a name,
+`db_pass`), and `password`, `passwd`, `pwd`, `pw`, `passphrase`, `passcode`,
+`pass`, `secret`, `token`, `api_key`, `auth`, `credential` and `jwt` also
+without a separator (`adminpwd`, `dbpass`, `userpw`, `authtoken`,
+`--dbpassword`, `PGPASSWORD`; `bypass`, `compass` and the like are no `pass`).
+An environment variable name also counts as a credential's when it holds
+`PASS`, `PWD`, `SECRET`, `TOKEN`, `AUTH`, `CREDENTIAL` or `PRIVATE` anywhere,
+or a `KEY` part. In a JSON or JSONL file the value of every key that is such a name,
 or an environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env`
 or `environment`), is masked whole. Shareable JSON is default-deny for pair
 shapes: in any object where a member's value, under any key, names a
@@ -936,10 +950,14 @@ one loses its second (`["X-Session-Key", ...]`). A command stored as a list of
 its arguments (under `command`, `cmd`, `argv` or `args`, or any list that
 holds an option such as `--password`) is cleaned as one command line, so
 `["mysql", "--password", "..."]` loses its password as the same text would,
-then split back; a number in it is cleaned like the same word in text
-(`["app", "--password", 123456789]`), and an object or list after a
-credential's option goes whole; if the cleaned line no longer splits into as many arguments
-(a path took the rest of its clause), it is kept as one cleaned line. The same pair shapes written as
+then split back; the argument after a credential's option (`--password`,
+`-u`) or a bare credential name (`password`, `/password`) is one argument and
+goes whole, whatever it holds (spaces, commas, quotes); a number in it is
+cleaned like the same word in text (`["app", "--password", 123456789]`), and
+an object or list after a credential's option goes whole; a list of such lists
+(`{"argv": [[...]]}`) is cleaned list by list; if the cleaned line no longer
+splits into as many arguments (a header or a path took the rest of its
+clause), each argument is cleaned on its own. The same pair shapes written as
 text are masked too: JSON inside a line of text or inside a JSON string (a
 logged `{"key": "Cookie", "value": ...}`, a HAR's response text) is cleaned as
 JSON; a `value=...` beside a `name`, `key`, `field` or `type` that names a
@@ -1067,19 +1085,28 @@ classes above, so it can remove more than the secret (a value beside any
 credential name in the same object, or beside a member that mentions one, ordinary words after `token` or `key` in a
 sentence, several words of a passphrase, the path of every URL on an
 environment URL's host). It can still miss rarer shapes outside those classes,
-among them: a secret after a word that is not on the list (`temporary code
-4821` and `verification code: 482193` are kept, `pin 4821`
-is not), a secret before its word (`type "..." into password`), in the next
+among them: a secret after a word that is not on the list of credential names
+above (`temporary code 4821`, `verification code: 482193`, `mfa`, `2fa code`,
+`security answer`, `refresh` are kept; `pin 4821` is not); after a name of
+that list other than `password`, `passcode`, `pw`, `pwd`, `pin`, `secret`,
+`token` or `key` with no link word between them (`the otp 482193`); after a
+bracketed word between the name and its value (`password (temporary): ...`,
+`password [temp]: ...`); a later value of a list after a singular name
+(`password is A and B`); a secret before its word (`type "..." into password`), in the next
 sentence, after a user name (`password for bob: ...`) or joined by words
 (`password-is-now-...`); an unquoted passphrase whose later words are
 capitalised or hold digits (only plain lowercase words after the first are
 taken: quote it and it goes whole); a credential pair that is
 percent-encoded (`password%3D...` in a redirect parameter); the `-p` option of
-`docker login`, `sshpass` and similar tools; a token after a step whose name is
-joined or spelt otherwise (`/passwordreset/`, `/magiclink/`, `/shared/`,
-`/unsub/`) or kept in a list of segments (`["reset", "..."]`); an environment
+`docker login`, `sshpass` and similar tools; a list of arguments outside a
+command key that holds a bare credential name rather than an option
+(`["set", "password", "..."]`); a token after a step whose name is
+joined, in camelCase or spelt otherwise (`/passwordreset/`, `/verifyEmail/`,
+`/magiclink/`, `/shared/`, `/unsub/`) or kept in a list of segments (`["reset", "..."]`); an environment
 value that holds several URLs or a percent-encoded path (its full URL goes,
-its bare path may stay); a token path written with an encoded slash (`/reset%2F...`) or a step
+its bare path may stay); an environment URL with no path or user
+(`APP_URL=https://app.example.com`) masks nothing on its host, since it holds
+no secret; a token path written with an encoded slash (`/reset%2F...`) or a step
 name that is not listed (`/otp/...`, `/login/...`); a card number written with
 dots, underscores or non-breaking spaces, or joined to a word; base64
 credentials without a `Basic` label; and personal details in page text,

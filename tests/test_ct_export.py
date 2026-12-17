@@ -480,6 +480,22 @@ CORPUS = {
     'joined dash': 'password\u2014Dashsynth7zz',
     'joined bar': 'token|Barsynth7zz',
     'quoted env url': 'GET https://quoted.example.test/v1/qenvpathsynthzz 200',
+    # Final-round repair 2: every name of the one list said in a sentence, a name joined to another word without a
+    # separator, a modal or filler word before the value, a list of values, and a credential option's value with a
+    # space or a comma.
+    'otp said': 'your otp is now 482193',
+    'session id said': 'the session id is now Sessidsynth8f3a',
+    'cookie said': 'the cookie is now Cookiesaidsynth',
+    'card number said': 'the card number will be Cardsaidsynth',
+    'jwt said': 'the jwt is now Jwtsaidsynth',
+    'joined pwd': 'adminpwd: Joinpwdsynth2',
+    'joined pass': 'dbpass=Joinpasssynth3',
+    'joined option': '--dbpassword Joinoptsynth5',
+    'will be': 'The new password will be Willbesynth',
+    'filler': 'password is literally Fillersynth',
+    'listed': 'passwords are Listonesynth and Listtwosynth',
+    'reset then new': 'password was reset; new one is Resetnewsynth',
+    'spaced option value': 'x --password "Spacedopt, synthzebra"',
 }
 SECRET_ENV_EXTRA = {'CT_SYNTHETIC_WEBHOOK_URL': 'https://hooks.example.test/services/T0SYNTH1/B0SYNTH2/whsecretpathabcdefghijkl',
                     'CT_SYNTHETIC_PGPASSWORD': 'shrt9x',
@@ -498,7 +514,9 @@ MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthe
            'Wintrail', 'Winspace', 'winbs', 'curlyhorsesynth', 'curlycolonsynth', 'curlybatterysynth',
            'curlysinglesynth', 'curlysesamesynth', 'anglequotesynth', 'Arrowsynth7zz', 'Uniarrowsynth7', 'Tablesynth7zz',
            'Ellipsissynth7', 'Dblcolonsynth7', 'Joinedsynth7zz', 'Joinquotesynth7', 'Dashsynth7zz', 'Barsynth7zz',
-           'qenvpathsynthzz')
+           'qenvpathsynthzz', '482193', 'Sessidsynth8f3a', 'Cookiesaidsynth', 'Cardsaidsynth', 'Jwtsaidsynth',
+           'Joinpwdsynth2', 'Joinpasssynth3', 'Joinoptsynth5', 'Willbesynth', 'Fillersynth', 'Listonesynth',
+           'Listtwosynth', 'Resetnewsynth', 'Spacedopt', 'synthzebra')
 
 # The same classes as JSON keys and name/value pairs (a HAR's headers and form), which a JSON export masks by key.
 JSON_CORPUS = {
@@ -539,6 +557,13 @@ JSON_CORPUS = {
                  {'step': {'label': 'Password', 'action': 'fill'}, 'value': 'jsonnestedmention-8'}],
     'runner': {'command': ['app', '--password', 987650123]},
     'spawn': {'argv': ['app', '--password', {'v': 'jsonargvobj-9'}]},
+    # Final-round repair 2: a key joined to a credential name without a separator, a credential option's value with
+    # a comma, spaces, a quote or a leading space, and a nested command list.
+    'joined': {'userpw': 'jsonuserpw-1', 'adminPwd': 'jsonadminpwd-2'},
+    'spaced': {'cmd': ['x', '--password', 'jsoncomma-3, zebra']},
+    'quote': {'cmd': ['x', '--password', "jsonquote-4's mine"]},
+    'leading': {'cmd': ['x', '--password', ' jsonlead-5']},
+    'nested': {'argv': [['x', 'password', 'jsonnestargv-6']]},
 }
 JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'jsonbasic-', 'jsoncookie-', 'jsonapikey-',
                 'jsonform', 'jsoncard-', 'jsoncvv-', 'jsonenv-', 'jsonpmcookie-', 'jsonpmsess-', 'jsonpmbasic-',
@@ -546,7 +571,8 @@ JSON_MARKERS = ('jsonsess-', 'jsonsid-', 'jsonpk-', 'jsonauth-', 'jsonpass-', 'j
                 'jsonfparam-', 'jsonpairpass-', 'jsonparamval-', 'jsonattr-', 'jsontypetext-', 'jsonnamedata-',
                 'jsonnested-', 'jsonphpsess-', 'jsonpasscode-', 'jsonpw-', 'jsonargv-', 'jsonargvu-', 'jsonkindsecret-',
                 'jsoncatpin-', 'jsonrolecookie-', 'jsonslotsess-', 'jsonmentioninput-', 'jsonmentiontyped-',
-                'jsonmentionresult-', 'jsonnestedmention-', '987650123', 'jsonargvobj-')
+                'jsonmentionresult-', 'jsonnestedmention-', '987650123', 'jsonargvobj-', 'jsonuserpw-', 'jsonadminpwd-',
+                'jsoncomma-', 'jsonquote-', "'s mine", 'jsonlead-', 'jsonnestargv-')
 
 
 def corpus_summary(root):
@@ -1437,6 +1463,111 @@ class ShareableExportFinalRepairTest(unittest.TestCase):
             for secret in ('zzqqyyxxwwvv', 'abcdefghijkl'):
                 self.assertNotIn(secret, made)
             self.assertIn('https://api.zed.test/<redacted>', made)
+
+
+
+class ShareableExportFinalRepair2Test(unittest.TestCase):
+    """The final round's second review (sweep N102, export-privacy final round, repair 2): every rule uses the one
+    list of credential names, also joined to another word without a separator; a modal, filler or list does not hide
+    a said value; the argument after a credential option goes whole."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+    HOMES = ('/', '/home/al', "/tmp/jo[s]\u00e9 'x'")
+
+    def outputs(self, tmp, lines, home):
+        """The lines as a .log, as JSON strings and as a browser run's error."""
+        made, _ = self.file_export(tmp, 'x.log', '\n'.join(lines) + '\n', home=home)
+        logged, _ = self.file_export(tmp, 'x.json', json.dumps({'msg': lines}), home=home)
+        text = self.browser_export(tmp, '. '.join(lines), home=home)
+        return made, (made, logged, text)
+
+    def test_every_name_on_the_one_list_is_followed_by_its_value_in_a_sentence(self):
+        names = ('otp', 'session id', 'cookie', 'cvv', 'apikey', 'api key', 'credential', 'passwort', 'jwt', 'auth', 'ssn',
+                 'card number', 'sid', 'pass', 'passcode', 'pw', 'pwd', 'token', 'csrf', 'credentials')
+        lines = [f'the {name} is now Leakzebra{n}x' for n, name in enumerate(names)]
+        lines += ['your otp is now 482193', 'the session id is now 8f3a9c2d', 'the cookie is now 8f3a9c2dxx',
+                  'Your credential is now zebra9colt', 'ssn is now 123-45-6789', 'the cvv is 123',
+                  'Session: Leakzebra98']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, outs = self.outputs(tmp, lines, home)
+                for out in outs:
+                    for secret in ('Leakzebra', '482193', '8f3a9c2d', 'zebra9colt', '123-45-6789', 'cvv is 123'):
+                        self.assertNotIn(secret, out)
+                self.assertEqual(made.splitlines()[1], 'the session id is now <redacted>')
+                self.assertEqual(made.splitlines()[11], 'the card number is now <redacted>')
+
+    def test_a_name_joined_to_another_word_without_a_separator_is_a_credential_name(self):
+        lines = ['adminpwd: Leakzebra2', 'dbpass=Leakzebra3', 'userpw=Leakzebra4', 'authtoken Leakzebra13',
+                 '--dbpassword Leakzebra5', 'mypassword=Leakzebra6', 'compass: north', 'bypass=skipcache']
+        record = {'userpw': 'Leak8', 'adminPwd': 'Leak9', 'dbpassword': 'Leak10', 'authtoken': 'Leak11',
+                  'bypass': 'yes', 'compass': 'north'}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'j.log', '\n'.join(lines) + '\n', home='/home/al')
+            self.assertEqual(made.splitlines(), [
+                'adminpwd: <redacted>', 'dbpass=<redacted>', 'userpw=<redacted>', 'authtoken <redacted>',
+                '--dbpassword <redacted>', 'mypassword=<redacted>', 'compass: north', 'bypass=skipcache'])
+            made, _ = self.file_export(tmp, 'j.json', json.dumps(record), home='/home/al')
+            shown = json.loads(made)
+            self.assertNotIn('Leak', made)
+            self.assertEqual((shown['bypass'], shown['compass']), ('yes', 'north'))
+            # An environment variable named like a credential without a separator: its short value goes too.
+            made, _ = self.file_export(tmp, 'e.log', 'login refused for Lk9z\n', home='/home/al',
+                                       extra_env={'CT_SYNTHETIC_USERPW': 'Lk9z'})
+            self.assertNotIn('Lk9z', made)
+
+    def test_a_modal_filler_or_list_does_not_hide_a_said_value(self):
+        lines = ['The new password will be Hunterzebra', 'The new password will be Hunter2zebra', 'Your PIN will be 4821',
+                 'password should be Hunterzebra', 'password is literally Hunterzebra', 'password is just Hunterzebra',
+                 'password is simply Hunterzebra', 'password is actually Hunterzebra', 'password must be Hunterzebra',
+                 'the token can be Hunterzebra', 'passwords are Aqqqzebra and Kettlefox',
+                 'passwords are Aqqqzebra, Bqqqzebra and Kettlefox', 'password was reset; new one is Kettlefox']
+        for home in self.HOMES:
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                made, outs = self.outputs(tmp, lines, home)
+                for out in outs:
+                    for secret in ('Hunter', 'zebra', '4821', 'Kettlefox'):
+                        self.assertNotIn(secret, out)
+                self.assertEqual(made.splitlines()[0], 'The new password will be <redacted>')
+                self.assertEqual(made.splitlines()[-1], 'password was reset; new one is <redacted>')
+
+    def test_the_argument_after_a_credential_option_goes_whole(self):
+        record = {'cmd': ['x', '--password', 'Leak, zebra'], 'list': ['x', '--password', 'meet me at the castle'],
+                  'quote': ['x', '--password', "it's mine"], 'lead': {'cmd': ['x', '--password', ' Leakzebra18']},
+                  'nested': {'argv': [['x', 'password', 'zebracoltf']]}, 'win': {'cmd': ['x', '/password', 'zebracoltg']},
+                  'curl': {'cmd': ['curl', '-H', 'Authorization: Bearer abcdefgh', 'https://api.example.test/x']}}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'a.json', json.dumps(record), home='/home/al')
+            logged, _ = self.file_export(tmp, 'a.log', 'ran ' + json.dumps(record) + '\n'
+                                         + 'x --password "Leak, zebra"\n', home='/home/al')
+            for out in (made, logged):
+                for secret in ('Leak', 'zebra', 'castle', 'mine', 'abcdefgh'):
+                    self.assertNotIn(secret, out)
+            shown = json.loads(made)
+            self.assertEqual(shown['cmd'], ['x', '--password', '<redacted>'])
+            self.assertEqual(shown['list'], ['x', '--password', '<redacted>'])
+            self.assertEqual(shown['quote'], ['x', '--password', '<redacted>'])
+            self.assertEqual(shown['nested']['argv'], [['x', 'password', '<redacted>']])
+            self.assertEqual(shown['curl']['cmd'], ['curl', '-H', 'Authorization: <redacted>',
+                                                    'https://api.example.test/x'])
+            self.assertIn('x --password <redacted>', logged)
+
+    def test_ordinary_prose_and_commands_around_the_one_list_stay_readable(self):
+        lines = ['The session ended at noon.', 'Click the Session tab.', 'The auth service is down',
+                 'Pass the value to the function.', 'tests pass in CI', 'The cookie banner was dismissed.',
+                 'The OTP field is empty', 'Enter the card number', 'Your password must be at least 8 characters long.',
+                 'The PIN can be changed in settings.', 'The password will expire in 3 days.',
+                 'Your session is about to expire.', 'open /dashboard', 'compass: north']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'r.log', '\n'.join(lines) + '\n', home='/home/al')
+            self.assertEqual(made.splitlines(), lines)
+            record = {'cmd': ['npm', 'run', 'build'], 'ssh': {'argv': ['ssh', '-p', '2222', 'host']},
+                      'fields': ['password', 'email', 'name']}
+            made, _ = self.file_export(tmp, 'r.json', json.dumps(record), home='/home/al')
+            self.assertEqual(json.loads(made), record)
 
 
 if __name__ == '__main__':
