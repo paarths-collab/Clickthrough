@@ -20,11 +20,33 @@ save it, and reuse it. Commit only when the user authorized it.
   stand-in at the network edge, built from what this product actually
   calls. List every stand-in: results through a stand-in are not proof the
   real service works.
-- **`ct-env.py` only touches the local target.** It refuses staging,
-  production, anything without `confirmed_by` and `data: writable-test`, and any
-  non-loopback `base_url`. It never adopts or stops a process it did not start.
-  A staging or sandbox service is used as a dependency of the local stack
-  (step 2), not started or reset by this tool.
+- **`ct-env.py` only touches the local target.** It refuses any target whose
+  name reads as production or staging (`prod`, `PRODUCTION`, `liveDb`,
+  `my_staging`, `proddb`, ...), anything without `confirmed_by` and
+  `data: writable-test`, any non-loopback `base_url`, data steps on a
+  `read_only: true` target, and a data step (seed, reset, prove, job, clock
+  move, snapshot restore) whose commands, `run.reset_check` included, or
+  `run.env` values name a host off this machine (or a connection it cannot
+  read), or that selects a production environment (`RAILS_ENV=production`,
+  `--context prod-cluster`); neither `confirmed_by` nor
+  `remote_dependencies` overrides that. The check fails closed: a data
+  command that expands a variable ct-env cannot resolve, `$1`, `$(...)` or
+  `$((...))` is refused with the expansion named, and so is one that sets a
+  `run.env` or host variable other than by `NAME=value` (`read PGHOST`,
+  `printf -v`, `for`) or sources a file (`source FILE`, `. FILE`). Write the
+  value into the command, or list the variable under `run.env` so its value is
+  checked. A data command that feeds text to a shell or interpreter (a
+  here-document or here-string, `<(...)`, a pipe into `bash`/`python3`/`ssh`/
+  `xargs`, `echo` or `printf` piped anywhere, `eval`, `sudo -s`/`-i`, `ssh`
+  with a remote command) is refused: put the script in a file and run it
+  (`bash seed.sh`, `psql -h localhost -f seed.sql`). This check is a safety net
+  against mistakes, not a security boundary; keep production unreachable from
+  the machine that runs the stack. It never adopts or stops a process it did
+  not start.
+  A sandbox service (step 2) can be a dependency of the local stack for `up`
+  through `remote_dependencies`, never one whose host reads as staging or
+  production, and no data step runs while it is in use; ct-env never starts or
+  resets it.
 - **Respect the project's rules.** If containers are not allowed, use
   native packages (system package manager, nix, language toolchains).
 - **The test gets the whole shell by default.** `run.env` is for the stack, not
@@ -48,7 +70,7 @@ in a README or in your head: put it in the registry, then prove it with the tool
 | `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or the git-ignored `clickthrough-tests/stack/env.test`, never in the registry. |
 | `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. Run `ct-env.py accounts init` before writing the seed (it writes generated values into the git-ignored `env.test`, never on screen), declare `run.accounts` (persona id: a sign-in check), then `ct-env.py accounts check`. That check is stack-level; flow tests and configured `sessions` stay the user-flow evidence. |
 | `run.snapshot`, `run.clock`, `run.jobs` | Optional. `snapshot`: save and restore commands that copy the data store through `$CT_SNAPSHOT_DIR` (SQLite file copy, `pg_dump`/`pg_restore`, a folder copy). `clock`: a test-only time seam in the product, read only when a flag passed through `run.env` is set, with `now` (read it back) and `set`. A seam or time endpoint that answers without that flag is a security finding. `jobs`: scheduled jobs to run on demand. |
-| `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
+| `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else, any non-loopback `base_url`, and data commands that name a remote host. |
 
 Commands are argument arrays (preferred) or strings; a string runs through
 `bash -c`, except `run.stop`, which runs only as an array: a string there is

@@ -178,6 +178,53 @@ on Python 3.11 and 3.12; flow, step and run ids have at most 100 characters and
 `--ignore` numbers at most 9 digits; and any unexpected error exits 1 with a
 JSON error (and, for `compare`, a failing assertion), never a traceback.
 
+`ct-env.py`'s check of data commands (seed, reset, prove, job, clock moves,
+snapshot restore) now fails closed. A command runs only when every host it could
+reach is proven local, within the limits listed in `docs/environments.md`
+(a script in another language, a file the command reads or runs, `xargs` fed
+from a pipe). A string command that expands a variable ct-env cannot
+resolve (one not listed in `run.env`, or one the command sets itself), `$1`,
+`$@`, `$(...)`, `` `...` `` or `$((...))` is refused, and the error names the
+expansion. To allow it, write the value into the command, or list the variable
+under `run.env` so ct-env passes it and checks its value. Variables listed in
+`run.env` are read with their values, so `mysql -h $H db.example.com` with an
+empty `H` is read as bash runs it. Quoted values in libpq and ADO.NET connection
+strings (`host='db.example.com'`), a URL with a missing scheme
+(`curl ://api.example.com/x`) and an empty user (`curl @api.example.com/x`) are
+read. A `run.env` host variable (`PGHOST`, `REDIS_HOST`, `*_SERVER`) is read like
+the same inline assignment, so an integer or short dotted address
+(`PGHOST=167772165`, `PGHOST=10.1`) is refused in both. A seed or reset written
+as a shell one-liner with its own variables may now be refused. `$0`, `$PWD`
+and `$OLDPWD` are never resolved, `CT_SNAPSHOT_DIR` and `CT_CLOCK_TO` only in
+the command ct-env gives them to, and a name the command sets is found after
+quote removal and brace expansion (`printf -v H''X`, `read -r D\B`). A command
+that sets a `run.env` or host variable other than by `NAME=value` (`read PGHOST
+< file`, `printf -v PGHOST`, `for PGHOST in`) or runs a file in its own shell
+(`source FILE`, `. FILE`) is refused, naming the variable or the form. A command
+that changes `IFS` has its unquoted variables refused as unresolved (quote them),
+and a data command that feeds text to a shell or interpreter at run time is
+refused in every form, honest or not, with the form named: a here-document or
+here-string to any command (`psql <<SQL` included), a process substitution
+(`<(...)`, `>(...)`), a pipe into a shell or interpreter (`| bash`, `| tcsh`,
+`| pwsh`, `| python3`, `| node`, `| ssh`, `| xargs`), `echo` or `printf` piped
+into any command (also from inside a piped `{ ...; }`, subshell, `if`, `case`,
+loop or function, or through a wrapper such as `sudo -u app echo`), `eval`,
+`source`, `sudo -s`/`-i`, and `ssh` (also `slogin`, `autossh`) with a remote
+command or redirected stdin. Shells named with `.exe` or a version suffix
+(`powershell.exe`, `bash5.2`) count as shells. Put the script or input in a file and run it as a
+command of its own (`bash seed.sh`, `psql -h localhost -f seed.sql`). A
+backslash escape in a libpq host value (`psql "host='db\.example.com'"`, `-h`,
+`--host`, `*HOST`) is refused too, as libpq removes it; SQL Server's
+`Server=host\instance` is unchanged.
+
+This guard is a safety net against mistakes, not a security boundary. It reads
+command text and catches a copied production URL or a wrong `-h`; a command
+written to get past it (a script in another language, a file it runs, an
+obfuscated form) can still reach any host the machine can reach. Real
+protection is network isolation: run data steps in a container, VM or sandbox
+with no route or credentials to production (`docs/environments.md`, "Where data
+commands point", lists the limits).
+
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
 and new audit folders exist.

@@ -247,7 +247,7 @@ class EnvTest(unittest.TestCase):
         self.assertNotIn('refusing', self.ct('status', env=remote).stderr)
         self.assertEqual(self.ct('personas', env=remote).returncode, 0)
 
-    def test_local_destinations_and_declared_remote_dependencies_are_allowed(self):
+    def test_local_destinations_are_allowed_and_declared_remote_dependencies_never_cover_a_data_step(self):
         self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']})
         for value in ('postgres://u:p@127.0.0.1/app', 'postgres://u:p@db:5432/app', 'redis://localhost:6379',
                       'postgres://u:p@[::1]:5432/app', 'postgres:///app?host=%2Fvar%2Frun%2Fpostgresql',
@@ -259,10 +259,14 @@ class EnvTest(unittest.TestCase):
                 self.assertEqual(seed.returncode, 0, seed.stderr)
                 self.assertNotIn('remote dependency', seed.stdout)
         self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']}, target={'remote_dependencies': ['DATABASE_URL']})
+        # remote_dependencies lets up use a remote sandbox; a data step never runs against one (items 22, 133).
+        (self.root / 'data.json').unlink()
         seed = self.ct('seed', env={'DATABASE_URL': 'postgres://u:s3cretpw@db.example.com/app'})
-        self.assertEqual(seed.returncode, 0, seed.stderr)
-        self.assertIn('remote dependency (declared): DATABASE_URL', seed.stdout)
+        self.assertNotEqual(seed.returncode, 0, seed.stdout)
+        self.assertIn('DATABASE_URL (from run.env)', seed.stderr)
+        self.assertIn('never lets a data step run against one', seed.stderr)
         self.assertNotIn('s3cretpw', seed.stdout + seed.stderr)
+        self.assertFalse((self.root / 'data.json').exists())
 
     def data_record(self):
         return json.loads((self.root / '.clickthrough/runs/env/local-data.json').read_text())
