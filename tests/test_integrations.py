@@ -24,6 +24,9 @@ from unittest import mock
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import remove_tree  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 INTEGRATIONS = ROOT / 'integrations'
 CURSOR_HOOKS = INTEGRATIONS / 'cursor/hooks.example.json'
@@ -466,7 +469,7 @@ class ExampleCommandTest(Fixture):
     def monorepo(self):
         """Move the product to mono/app: the Git root is above the folder Clickthrough is installed in."""
         mono = self.root.parent / 'mono'
-        shutil.rmtree(self.root / '.git')
+        remove_tree(self.root / '.git')
         mono.mkdir()
         subprocess.run(['git', 'init', '-q', str(mono)], check=True)
         self.root = self.root.rename(mono / 'app')
