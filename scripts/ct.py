@@ -885,42 +885,15 @@ PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
 
 
-def export_browser_run(root, args):
-    """A Markdown summary of a quick-check result that can be shared: statuses, steps and
-    counts, with captures withheld and entered text, local paths and credentials removed."""
-    folder = (root / args.from_browser_run).resolve()
-    if folder.name in ('summary.json', 'report.html'):
-        folder = folder.parent
-    if not folder.is_relative_to(root) or not (folder / 'summary.json').is_file():
-        raise ValueError(f'no summary.json in {args.from_browser_run}: give the result folder of ct.py check, inside the project '
-                         '(check prints the path of its report.html; the folder is the one that holds it)')
-    destination = safe_output(root, args.out)
-    if destination.suffix.lower() != '.md':
-        raise ValueError('--out must be a .md file: the shareable report is Markdown')
-    if destination.exists():
-        raise ValueError('export destination must be a new file')
-    report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
-    flows = report.get('flows') if isinstance(report, dict) else None
-    if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
-        raise ValueError('summary.json is not a quick-check summary (no flows list)')
-    from ct_quick import describe_step
-    keys = tuple(k.lower() for k in args.redact_key)
-    captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+def shareable_cleaner(root, captures=(), keys=(), patterns=()):
+    """The shareable-text cleaner of `ct.py export --from-browser-run`, also used by `clickthrough issue`
+    (ct-issue.py): returns clean(value, paths=True, keep=()), which replaces the named capture files, the
+    project and home folders, file URLs and other machine paths, then masks credentials with ct_core.redact
+    (keys and patterns are its extra keys and patterns)."""
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
 
     root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
-
-    def routes(steps):
-        """The /routes a journey's configured steps open or expect: pages of the product, not files."""
-        found = set()
-        for step in steps if isinstance(steps, list) else []:
-            if isinstance(step, dict):
-                for key in ('path', 'redirect_to'):
-                    if isinstance(step.get(key), str) and step[key].startswith('/') and not step[key].startswith('//'):
-                        found.add(step[key])
-                found |= routes(step.get('steps'))
-        return found
 
     def clean(value, paths=True, keep=()):
         """Shareable text. paths=False is for a configured step, whose /route is a page of the product
@@ -960,7 +933,45 @@ def export_browser_run(root, args):
             text = PATH_TAIL.sub('<local path>', text)
         for token, route in kept.items():
             text = text.replace(token, route)
-        return redact(text, keys, args.redact_pattern)
+        return redact(text, keys, patterns)
+
+    return clean
+
+
+def export_browser_run(root, args):
+    """A Markdown summary of a quick-check result that can be shared: statuses, steps and
+    counts, with captures withheld and entered text, local paths and credentials removed."""
+    folder = (root / args.from_browser_run).resolve()
+    if folder.name in ('summary.json', 'report.html'):
+        folder = folder.parent
+    if not folder.is_relative_to(root) or not (folder / 'summary.json').is_file():
+        raise ValueError(f'no summary.json in {args.from_browser_run}: give the result folder of ct.py check, inside the project '
+                         '(check prints the path of its report.html; the folder is the one that holds it)')
+    destination = safe_output(root, args.out)
+    if destination.suffix.lower() != '.md':
+        raise ValueError('--out must be a .md file: the shareable report is Markdown')
+    if destination.exists():
+        raise ValueError('export destination must be a new file')
+    report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
+    flows = report.get('flows') if isinstance(report, dict) else None
+    if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
+        raise ValueError('summary.json is not a quick-check summary (no flows list)')
+    from ct_quick import describe_step
+    keys = tuple(k.lower() for k in args.redact_key)
+    captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+
+    def routes(steps):
+        """The /routes a journey's configured steps open or expect: pages of the product, not files."""
+        found = set()
+        for step in steps if isinstance(steps, list) else []:
+            if isinstance(step, dict):
+                for key in ('path', 'redirect_to'):
+                    if isinstance(step.get(key), str) and step[key].startswith('/') and not step[key].startswith('//'):
+                        found.add(step[key])
+                found |= routes(step.get('steps'))
+        return found
+
+    clean = shareable_cleaner(root, captures, keys, args.redact_pattern)
 
     def masked(step):
         """The step as configured, without the text that was typed into the page."""

@@ -114,6 +114,7 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
 | `scripts/ct.py` (`doctor`, `status`, `resume`, `recheck`) | First-run check, and audit state, optionally saving a summary or comparing with an earlier one. |
 | `scripts/ct-summary.py` | Presents the gate's JSON on a pull request: job summary, annotations, JUnit XML. Posts nothing. |
 | `scripts/ct-github.py` | Publishes the verdict as a commit status, check run or comment, with a token the caller supplies. |
+| `scripts/ct-issue.py` | Drafts a GitHub issue from a failing receipt with the shareable-export redaction; posts it only with `--post`, through `ct-github.py`'s request and token code. |
 | `scripts/ct-github-app.py` | Runs `ct-github.py status` or `check` with a short-lived token from the user's own GitHub App, then revokes it. Ships no App. |
 | `templates/ci-github.yml` | GitHub Actions template: runs `ct-run-all.py`, then `ct-summary.py --run`, which runs the gate and presents it; a separate job runs the protected-path guard. |
 | `scripts/collect-run.sh` | Copies a harness session log into a run folder. Copies only. |
@@ -265,8 +266,8 @@ data validated, not that the product is ready.
   writes a file, and no network transport.
 - **No hosted service.** Nothing is posted anywhere unless asked: `ct-summary.py`
   writes files and standard output, the dashboard is one static page with no
-  JavaScript, and only `ct-github.py` and `ct-github-app.py` call an API, with a
-  key or token the caller gives.
+  JavaScript, and only `ct-github.py`, `ct-github-app.py` and `ct-issue.py --post`
+  call an API, with a key or token the caller gives.
 - **No isolation of the product.** The app `ct-env` boots and the outcome
   probes run on the host with the user's permissions and network; only the
   test command can be isolated (`docs/isolation.md`).

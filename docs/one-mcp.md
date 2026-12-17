@@ -62,7 +62,7 @@ one entry, `clickthrough mcp`, to each client's project file:
 ## What the server offers
 
 Without `.clickthrough/mcp.yaml` it is exactly the read-only server of
-[MCP server](mcp.md): eight tools, nothing written. The file is the person's
+[MCP server](mcp.md): nine tools, nothing written. The file is the person's
 opt-in to two more groups. It is read once when the server starts, so every
 client that starts the server on the project gets the same tools; a change
 needs a restart of the server.
@@ -189,7 +189,8 @@ first use, from the npm registry the machine is set up for.
   one project with receipts and history valid; and cancelling a running
   `run_journey` (by `run_cancel`, by cancelling the request, by closing the
   server's input and by SIGTERM) leaving no process behind. The eight
-  read-only tools and their tests are unchanged.
+  read-only tools and their tests were unchanged by this work (a ninth,
+  `ct_issue_draft`, came later: [github-issue.md](github-issue.md)).
 - The explore tests use a stand-in for the Playwright MCP, put on `PATH` as
   `npx`, because the test machine has no browser for it. The real
   `@playwright/mcp@0.0.87` was started once by hand on the build machine with

@@ -72,6 +72,7 @@ slow test_ct_history
 slow test_ct_hook
 slow test_ct_imported_helpers
 slow test_ct_install
+slow test_ct_issue
 slow test_ct_lifecycle
 slow test_ct_mcp
 slow test_ct_mcp_one

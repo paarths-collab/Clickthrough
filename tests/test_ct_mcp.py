@@ -17,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 from ct_core import CATEGORIES, identity
 
 META = {'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}}
-TOOL_NAMES = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status']
+TOOL_NAMES = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_issue_draft', 'ct_resume', 'ct_reviews', 'ct_status']
 
 
 def build_project(root, value='correct'):

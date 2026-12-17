@@ -18,6 +18,16 @@ ownership") stops the build instead of shipping every file.
 `install.sh` is unchanged.
 See [docs/package.md](docs/package.md).
 
+`clickthrough issue RUN [--step N]` drafts a GitHub issue from a failing receipt
+([docs/github-issue.md](docs/github-issue.md)). The draft has a title, steps to
+reproduce from the flow, expected against observed, a timeline excerpt, the
+evidence kept locally and the environment. It is redacted with the cleaner of
+`ct.py export --from-browser-run`, now shared as `shareable_cleaner`. By default
+it is printed (and saved with `--out`). Only `--post` sends it: one
+`POST /repos/OWNER/NAME/issues` through `ct-github.py`'s request and token code,
+to `--repo` or the `origin` remote, with nothing attached. The MCP server gains
+`ct_issue_draft`, which only drafts. No hook runs the command.
+
 One MCP server for Claude Code, Codex and Cursor ([docs/one-mcp.md](docs/one-mcp.md)).
 `clickthrough init MODE . --agents claude,codex,cursor` (or `install.sh ...
 --agents=...`) registers the same `clickthrough mcp` entry in `.mcp.json`,
