@@ -276,6 +276,38 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn('binding_problem', self.receipt())
 
+    def test_a_suite_command_does_not_cover_an_inherited_variable(self):
+        # Sweep N22: --suite-command covers a command that names no test file, never an environment that loads
+        # other code before the test. The receipt records what was inherited, and the gate checks it first.
+        (self.root / 'clickthrough-tests/suite.py').write_text(
+            "import runpy\nrunpy.run_path('clickthrough-tests/F1.py', run_name='__main__')\n")
+        for command in ('clickthrough-tests/suite.py', 'clickthrough-tests/F1.py'):
+            with self.subTest(command):
+                out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                                '--target', 'local', '--environment', 'local fixture v1', '--suite-command', '--update',
+                                '--', sys.executable, command, env={'PYTHONOPTIMIZE': '1'})
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn('PYTHONOPTIMIZE', out.stderr)
+                receipt = self.receipt()
+                self.assertEqual(receipt.get('inherited_code_loading_env'), ['PYTHONOPTIMIZE'], receipt)
+                if command.endswith('F1.py'):
+                    self.assertNotIn('suite_command', receipt)  # the command names the test: not a suite command
+                code, data = self.gate('--accept-suite-command')
+                self.assertEqual(code, 2, data)
+                self.assertEqual(data['verdict'], 'CANNOT TELL (passes run in an environment that sets PYTHONOPTIMIZE, '
+                                                  'which can load other code before the test: F1; rerun them with that '
+                                                  'variable unset)')
+                self.assertEqual(list(data['environment_unbound']), ['F1'])
+        # Unset, the declared suite command counts again under --accept-suite-command, and says so.
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--suite-command', '--update',
+                        '--', sys.executable, 'clickthrough-tests/suite.py')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn('inherited_code_loading_env', self.receipt())
+        code, data = self.gate('--accept-suite-command')
+        self.assertEqual(code, 0, data)
+        self.assertIn('accepted with --accept-suite-command', data['verdict'])
+
     def test_only_the_installed_quick_check_is_bound_as_the_quick_check(self):
         from ct_core import bound_as_quick_check
         quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough.json']

@@ -290,8 +290,9 @@ imports that module at start), `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
 `RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`,
 `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `LD_PRELOAD`, `LD_AUDIT`,
 `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH` or `DYLD_FRAMEWORK_PATH`. The
-receipt records why as `binding_problem`, the runner warns to unset the
-variable, and the gate answers `CANNOT TELL (passes run in an environment that
+receipt records why as `binding_problem` and the variables in
+`inherited_code_loading_env` (whatever else is wrong with the command), the
+runner warns to unset the variable, and the gate answers `CANNOT TELL (passes run in an environment that
 sets PYTHONWARNINGS, which can load other code before the test: F1; rerun them
 with that variable unset)`. The test is started with no standard input. Left out on purpose: `LD_LIBRARY_PATH`, which many CI images and conda
 environments set, and `PYTHONIOENCODING` and `PYTHONBREAKPOINT`, which load no
@@ -499,7 +500,9 @@ result, and a failure still counts. It warns, naming the word that kept the
 command from binding, and records `test_file_in_command: false`. Such a pass
 does not count, since it would be another file's outcome under this flow's
 test. If one suite command runs every flow's test without naming the file,
-pass `--suite-command`: the receipt records `suite_command: true`. Such a pass
+pass `--suite-command`: the receipt records `suite_command: true` (only for a
+command that does not name the test file; never for an inherited variable,
+which the gate checks first, so `--accept-suite-command` never covers it). Such a pass
 still does not show that the flow's own test ran, so by default the gate
 answers `CANNOT TELL (N of M passes ran a suite command that does not name the
 flow's test file, ...)`. `ct-check.py --accept-suite-command` lets them count
@@ -645,7 +648,10 @@ One policy applies to reports and CI:
 - Invalid/missing/stale evidence, inventory, cards or coverage prevents READY.
 - Confirmed open critical/high bugs block readiness regardless of flow priority.
   `wont_fix` does not waive a critical/high finding. Unconfirmed serious findings
-  produce CANNOT TELL, likely NOT READY. A critical/high bug marked `fixed` is
+  produce CANNOT TELL, likely NOT READY, unless a run observed a failure: a
+  failing P0 flow is NOT READY whatever else is open, and the unconfirmed bugs
+  are named next to it (`Also open, not confirmed by a run: ...`, in `--json`
+  `unconfirmed_serious_bugs`). A critical/high bug marked `fixed` is
   invalid data unless it lists at least one flow and `fixed_in.run` holds a
   valid executed pass of one of those flows (a live receipt `ct-history.py`
   accepts, or that receipt in its ledger once the folder is pruned). A
@@ -654,12 +660,46 @@ One policy applies to reports and CI:
   fix, and `ct-history.py bugs` must not read the flow as regressed, unstable
   or unproven. When the only failure before the fix is agent-reported (no
   executed test failed before it), the fix counts only with
-  `--accept-agent-reported`, and the gate warns that it did. A bug only
-  traced or read is closed by adding the flow that proves the fix and running it.
+  `--accept-agent-reported`, and the gate warns that it did; for a bug found
+  by running (below) READY also names it (`1 bug(s) found by running closed
+  with only an agent-reported failure before the fix, ...`, in `--json`
+  `fixed_against_agent_reported_failure`). A bug only
+  traced or read (`how_known: traced` or `read`) is closed by adding the flow
+  that proves the fix and running it: nothing needs to have failed before. A
+  bug found by running was seen failing, so its flow's test must be too. A bug
+  counts as found by running when `how_known` is `ran`, and also when
+  `bugs.yaml` now says `traced` or `read` but `found_in.run` names a run (a
+  `found_in` that is not a mapping is read as naming one), it has `proof`
+  files, a ledger snapshot (`ct-history.py snapshot`) recorded it as
+  `how_known: ran`, or the last commit's `bugs.yaml` says `how_known: ran`:
+  relabelling it when marking it fixed does not avoid the rule. For such a bug, with no failing receipt of the flow on record before
+  `fixed_in.run`, the bug's `fixed` is invalid data. Record an executed
+  failing run of the flow before the fix (run the new test on the unfixed
+  product), or have a person accept the fix without one in
+  `.clickthrough/approvals.yaml`:
+
+  ```yaml
+  fix_without_failing_run:
+    B001:
+      accepted_by: Dana Lee
+      accepted_on: 2026-12-08
+      reason: the failure was seen in a walk before the flow had a test
+      run: RUN_ID           # the bug's fixed_in.run; another run is not covered
+  ```
+
+  The acceptance must name who, why and the bug's `fixed_in.run`. The gate
+  then warns, READY names the bug, the person and the reason (`READY (1
+  bug(s) found by running closed with no failing run on record before the
+  fix, accepted: B001 by Dana Lee (...))`), and `--json` lists it under
+  `fixed_without_failing_run`. The gate cannot prove a person wrote it, so
+  guard `approvals.yaml` with `ct-guard.py`.
 - A bug marked `duplicate` leaves the verdict, so its `duplicate_of` must
   name a bug that is not itself a duplicate (two bugs that point at each
   other are invalid data) and that is at least as severe: a critical bug
-  cannot be a duplicate of a low one. An open bug whose listed flows all pass
+  cannot be a duplicate of a low one. A bug whose severity was lowered below
+  `high` since a ledger snapshot recorded it as `critical` or `high` is
+  judged at the recorded severity, as a duplicate and as `fixed` (its fix
+  proof), also when the same edit lowers it and marks it fixed or duplicate. An open bug whose listed flows all pass
   is a warning: record the fix, or list a flow that reproduces it.
 - A `fixed` bug keeps its `flows` and their tests as its regression check. A
   fixed bug found by running (`how_known: ran`) that lists no flow, or whose

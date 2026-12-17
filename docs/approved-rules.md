@@ -220,11 +220,21 @@ approval or an edit that unlocked it says so in the verdict line itself:
 
 - each changed test of a flow with a failure on record (or of a fixed bug)
   that was approved, with approver and date, as above;
+- each critical or high bug found by running (`how_known: ran`, or a bug
+  relabelled `traced` or `read` that `found_in.run`, `proof` or a ledger
+  snapshot marks as run) closed with
+  no failing run of its flow on record before the fix, with who accepted that
+  under `fix_without_failing_run` and why (`docs/runner.md`). `--json` lists
+  these under `fixed_without_failing_run`; and each such bug closed with
+  only an agent-reported failure before the fix under
+  `--accept-agent-reported` (`fixed_against_agent_reported_failure`);
 - failing flows below P0, with who approved the plan that set those
   priorities and when: `READY (1 lower-priority flow failing: F002, under the
   plan approved by product owner on 2026-01-03)`;
-- each bug that is open or `wont_fix` with a severity below `high` while an
-  earlier `ct-history.py snapshot` recorded it as `critical` or `high`:
+- each bug with a severity below `high`, whatever its status, while an
+  earlier `ct-history.py snapshot` recorded it as `critical` or `high` (a bug
+  marked `fixed` or `duplicate` is also judged at that recorded severity, so
+  lowering it in the same edit does not skip its fix proof):
   `bug B007 lowered from high to low since the ledger snapshot of
   2026-01-02`. `--json` lists these under `severity_lowered`. A snapshot
   records every bug's severity and status in the ledger whenever they changed
@@ -266,7 +276,14 @@ missing and the ledger file records an executed failure of one of the bug's
 flows, that record stands in for them and the gate only warns. When
 the last commit holds the ledger, the ledger on disk must be that file plus new
 lines, compared line by line (so a CRLF checkout reads the same), whatever the
-Git index says; a rewrite that was itself committed is
+Git index says. Inside a Git repository git must answer: when it refuses (a
+checkout owned by another user that git does not trust, a damaged repository
+such as a branch ref holding garbage or a lost object store), or when HEAD is a
+branch with no commit while other refs have commits (an orphan branch), the
+ledger cannot be compared, which is an error and CANNOT TELL, not a pass;
+outside a repository, or before the first commit (no ref names any commit),
+nothing is compared. A
+rewrite that was itself committed is
 caught only by `ct-guard.py` against a trusted base. The guard keeps
 `.clickthrough/history.jsonl` append-only by default (new lines at its end pass,
 a removed or altered line is a change), so run it against a trusted base, as the

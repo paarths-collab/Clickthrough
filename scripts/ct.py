@@ -521,11 +521,16 @@ def main():
     # does not count such a pass unless --suite-command declared it.
     binding_kind = {}
     binding_problem = command_binding(root, command, flow.get('test_file'), kind=binding_kind)
+    command_unbound = binding_problem is not None  # the command itself, whatever the environment
     inherited = code_loading_env(os.environ)
     if binding_problem is None and inherited:
         # Set in the runner's own environment, these load other code before or instead of the test.
         binding_problem = (f'{ENV_UNBOUND}{", ".join(inherited)}, which can load other code before the test')
     names_test = binding_problem is None
+    if inherited and command_unbound:
+        print(f'Clickthrough: warning: {ENV_UNBOUND}{", ".join(inherited)}, which can load other code before the '
+              f'test, so a pass will not count toward READY, also with --suite-command. Unset them and run again '
+              f'({BINDING_DOC})', file=sys.stderr)
     if inherited and binding_problem.startswith(ENV_UNBOUND):
         print(f'Clickthrough: warning: {binding_problem}, so a pass will not count toward READY. Unset '
               f'{", ".join(inherited)} and run again ({BINDING_DOC})', file=sys.stderr)
@@ -590,7 +595,8 @@ def main():
                    'unresolved': [{'path': flow.get('test_file'), 'reason': f'imports could not be read: {exc}'}]}
     # A Python file the reading did not read because it is not UTF-8 text with LF or CRLF line endings may import
     # anything: the run is not bound (the gate checks the files again).
-    by_suite = args.suite_command and not names_test  # --suite-command covers only a command that names no test file
+    # --suite-command covers only a command that names no test file, never an inherited variable that loads code.
+    by_suite = args.suite_command and command_unbound
     text_problem = imports_text_problem(imports)
     if text_problem and names_test:
         binding_problem, names_test = text_problem, False
@@ -723,6 +729,8 @@ def main():
                                                               for w in command) else {}),
                **({'binding_problem': binding_problem} if binding_problem else {}),
                **({'suite_command': True} if by_suite else {}),
+               # Recorded whatever binding_problem says, so a suite command cannot hide it (the gate checks it first).
+               **({'inherited_code_loading_env': inherited} if inherited else {}),
                **({'isolation': isolation.record} if isolation else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': (registry.get('run') or {}).get('stubs', []),
