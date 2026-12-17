@@ -62,34 +62,85 @@ def runs(root):
     return sorted(p.name for p in (root / '.clickthrough/runs').iterdir() if (p / 'run.json').is_file())
 
 
+# Linux has /proc; elsewhere (macOS) the same facts come from ps and lsof. A test may set this to False to run
+# the ps/lsof code on Linux (ProcessCheckTest does).
+USE_PROC = Path('/proc/self/stat').is_file()
+
+
+def ps_states():
+    """{pid: ps state} of every process ps can see, from `ps -axo pid=,stat=`. Raises if ps fails."""
+    try:
+        out = subprocess.run(['ps', '-axo', 'pid=,stat='], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise AssertionError('ps is not installed, so the processes of the run cannot be listed')
+    if out.returncode != 0:
+        raise AssertionError(f'cannot list processes with ps (exit {out.returncode}): {out.stderr}')
+    states = {}
+    for line in out.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].isdigit():
+            states[int(fields[0])] = fields[1]
+    if os.getpid() not in states:
+        raise AssertionError(f'ps did not list this test process ({os.getpid()}), so its list cannot be trusted')
+    return states
+
+
+def lsof_cwds(pids):
+    """{pid: current folder} for pids, from `lsof -a -d cwd -p PIDS -Fpn`. Raises if lsof cannot report even this
+    test process, so a check that cannot be made fails instead of passing."""
+    pids = sorted(set(pids) | {os.getpid()})
+    try:
+        out = subprocess.run(['lsof', '-n', '-P', '-w', '-a', '-d', 'cwd', '-p', ','.join(map(str, pids)), '-Fpn'],
+                             capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise AssertionError('lsof is not installed, so the processes left in the project folder cannot be found')
+    # lsof exits 1 when some listed pid has gone in the meantime; the output for the rest is still valid.
+    cwds, pid = {}, None
+    for line in out.stdout.splitlines():
+        if line.startswith('p') and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith('n') and pid is not None:
+            cwds[pid] = Path(line[1:])
+    if cwds.get(os.getpid()) != Path(os.getcwd()).resolve():
+        raise AssertionError(f'lsof did not report the current folder of this test process (exit {out.returncode}): '
+                             f'{out.stderr or out.stdout}')
+    return cwds
+
+
 def alive(pid):
     """Running (a zombie that nothing reaps is not running)."""
     try:
-        state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
-    except (OSError, IndexError):
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    if USE_PROC:
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+            state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        except FileNotFoundError:
             return False
-        except PermissionError:
-            return True
-        return True
-    return state not in ('Z', 'X')
+        return state not in ('Z', 'X')
+    state = ps_states().get(pid)
+    return state is not None and not state.startswith('Z')
 
 
 def processes_in(root):
-    """Pids of running processes whose current folder is root or below it (Linux)."""
-    found = []
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            cwd = Path(os.readlink(entry / 'cwd'))
-        except OSError:
-            continue
-        if (cwd == root or root in cwd.parents) and alive(int(entry.name)):
-            found.append(int(entry.name))
-    return found
+    """Pids of running processes whose current folder is root or below it."""
+    root = Path(root).resolve()
+    if USE_PROC:
+        cwds = {}
+        for entry in Path('/proc').iterdir():
+            if entry.name.isdigit():
+                try:
+                    cwds[int(entry.name)] = Path(os.readlink(entry / 'cwd'))
+                except OSError:
+                    continue
+        running = [pid for pid in cwds if alive(pid)]
+    else:
+        running = [pid for pid, state in ps_states().items() if not state.startswith('Z')]
+        cwds = lsof_cwds(running)
+    return sorted(pid for pid in running if pid in cwds and (cwds[pid] == root or root in cwds[pid].parents))
 
 
 def wait_until(predicate, seconds=60, what='condition'):
@@ -346,6 +397,63 @@ class CancelTest(unittest.TestCase):
         s.process.terminate()
         self.assertEqual(s.process.wait(90), 0)
         self.assert_nothing_left(pids)
+
+
+class ProcessCheckTest(unittest.TestCase):
+    """The "nothing of the run is left" check gives the same answers from ps and lsof (macOS) as from /proc (Linux)."""
+
+    def check_both_ways(self, check):
+        ways = [False] + ([True] if Path('/proc/self/stat').is_file() else [])
+        for use_proc in ways:
+            with self.subTest(use_proc=use_proc), unittest.mock.patch(f'{__name__}.USE_PROC', use_proc):
+                check()
+
+    def test_a_process_in_the_project_folder_is_found_until_it_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'deep/er').mkdir(parents=True)
+            inside = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], cwd=root / 'deep/er')
+            outside = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], cwd=tmp + '/..')
+            self.addCleanup(outside.wait)
+            self.addCleanup(outside.kill)
+
+            def found():
+                self.assertTrue(alive(inside.pid))
+                self.assertIn(inside.pid, processes_in(root))
+                self.assertNotIn(outside.pid, processes_in(root))
+                self.assertNotIn(os.getpid(), processes_in(root))
+            self.check_both_ways(found)
+            inside.kill()
+            inside.wait()
+
+            def gone():
+                self.assertFalse(alive(inside.pid))
+                self.assertNotIn(inside.pid, processes_in(root))
+            self.check_both_ways(gone)
+
+    def test_a_zombie_in_the_project_folder_is_not_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            child = subprocess.Popen([sys.executable, '-c', 'pass'], cwd=root)
+            self.addCleanup(child.wait)
+            # Not reaped: the child stays a zombie until child.wait() in the cleanup.
+            wait_until(lambda: ps_states().get(child.pid, 'Z').startswith('Z'), 60, 'the child exited')
+
+            def zombie():
+                self.assertFalse(alive(child.pid))
+                self.assertNotIn(child.pid, processes_in(root))
+            self.check_both_ways(zombie)
+
+    def test_a_check_that_cannot_be_made_fails_instead_of_passing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            only_ps = Path(tmp) / 'only-ps'
+            only_ps.mkdir()
+            (only_ps / 'ps').symlink_to(shutil.which('ps'))
+            for path, missing in [(tmp + '/nothing', 'ps'), (str(only_ps), 'lsof')]:
+                with self.subTest(missing=missing), unittest.mock.patch(f'{__name__}.USE_PROC', False), \
+                        unittest.mock.patch.dict(os.environ, {'PATH': path}):
+                    with self.assertRaisesRegex(AssertionError, missing):
+                        processes_in(Path(tmp))
 
 
 class ConcurrencyTest(unittest.TestCase):
