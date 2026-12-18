@@ -250,12 +250,17 @@ def discovery(roots, runs, results, app):
     results['S1'][app] = {
         'A_tools': {'inventory': inv_a}, 'B_tools': {'inventory': inv_b, 'graph_build_cold': cold},
         'A': pack_of([dict(size_of(out_a), what='ct-inventory.py --json output')], overhead(a, 1)),
-        'B': pack_of([dict(size_of(out_b), what='ct-inventory.py --json output'),
-                      dict(size_of(overview), what='ask overview --detail 2')], overhead(b, 1)),
+        # ct-discover asks the graph only when a registry already exists (re-discovery): on a first discovery
+        # the agent reads what A reads. The overview is kept as a variant (what stage 7 charged B with).
+        'B': pack_of([dict(size_of(out_b), what='ct-inventory.py --json output')], overhead(b, 1)),
+        'B_with_overview': pack_of([dict(size_of(out_b), what='ct-inventory.py --json output'),
+                                    dict(size_of(overview), what='ask overview --detail 2')], overhead(b, 1)),
         'mechanical_s_p50': {'A': inv_a['time']['p50_s'],
                              'B': round(inv_b['time']['p50_s'] + cold['time']['p50_s'], 4)},
-        'note': 'B still reads the inventory to register flows; the graph adds a build and an overview. '
-                'First discovery is extra work for B, never a saving.'}
+        'note': 'B reads the inventory as A does (the ct-discover skill asks the graph only on re-discovery); the '
+                'cold graph build is charged to B in time even though the first answer would build it later. '
+                'B_with_overview is the stage-7 method (an overview read on top). First discovery is never a '
+                'saving for B.'}
     log = git(a, 'log', '-3', '--stat').stdout + git(a, 'status', '--short').stdout
     results['S2'][app] = {
         'A': pack_of([dict(size_of(log), what='git log -3 --stat and git status (nothing changed since the '
@@ -323,6 +328,10 @@ def change_sets(roots, runs, results):
                     row['B_removed'] = {'api:POST /api/contact': 'api:POST /api/contact' not in ids,
                                         'screen:/contact.html': 'screen:/contact.html' not in ids,
                                         'api:POST /api/help-requests added': 'api:POST /api/help-requests' in ids}
+                    flagged = cli.get('missing_in_code') or {}
+                    warn = [w for w in json.loads(changes).get('warnings', []) if w.startswith('missing in code')]
+                    row['B_missing_in_code'] = {'flagged': flagged, 'warned_in_answers': bool(warn),
+                                                'flows_selected': all(set(v) <= b_sel for v in flagged.values())}
                 row['A'] = pack_of([dict(size_of(diff), what='git diff base (both conditions read it)'),
                                     dict(size_of(aff_out), what='ct-affected --json output'),
                                     dict(size_of('' if a_json.get('run_all') else flows_entries(a, a_sel)),
@@ -545,11 +554,14 @@ def roles(root):
                           dict(size_of(yaml.safe_dump(reply, sort_keys=False)), what='flows.yaml reply flows')],
                          overhead(root, 11)),
             'B': pack_of([dict(size_of(personas), what='flows.yaml personas'),
-                          dict(size_of(yaml.safe_dump(reply, sort_keys=False)), what='flows.yaml reply flows'),
-                          dict(size_of(api), what='ask api --target POST /api/tickets/:id/messages --detail 2')],
+                          dict(size_of(api), what='ask api --target POST /api/tickets/:id/messages --detail 2 '
+                                                  '(context.by_role)')],
                          overhead(root, 11)),
-            'note': 'the graph has no role-specific answer beyond each flow\'s persona and signed-in state, so B '
-                    'reads what A reads plus the route answer: no saving is claimed for roles.'}
+            'B_by_role_roles': sorted((json.loads(api).get('context') or {}).get('by_role') or {}),
+            'note': 'B reads the personas and the route answer, whose by_role groups the journeys reaching the route '
+                    'per persona (statuses, expected refusals, verified count, starting auth state); it does not '
+                    'read the reply flows\' text, so it knows which roles are exercised and how, not what each '
+                    'step says. Coverage by role, not what the code permits.'}
 
 
 def resume(root, packs, runs):
