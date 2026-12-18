@@ -2,6 +2,30 @@
 
 ## Unreleased (2.1)
 
+Video of each browser run ([docs/video.md](docs/video.md)). Each journey the
+quick check runs, also under `ct.py run`, has a `timeline.json` next to its
+video: for each step its action, actor, result and window in each actor's
+video. Password, email, card and one-time-code fields, elements marked
+`data-ct-sensitive` and the `sensitive_selectors` of `.clickthrough/config.yaml`
+are blurred in the page while the video is recorded, checked before and after
+each step, and masked in every screenshot. The blur is kept in place when a page
+replaces its own style sheets, reaches shadow roots (declarative and
+streamed-in ones too, before they are painted), follows a password field a
+show-password button turns into a text field, blurs the text of a sensitive
+element that has no box of its own (`display: contents`), also what its
+shadow root, a slot or `::before`/`::after` content shows, through the elements
+that paint it, and any lapse leaves the step unconfirmed. Every page is checked
+once more just before its context closes, so a lapse after the last step's
+check also keeps the video out of a shared export. A Playwright test that
+`ct.py run` starts (`npx playwright test FILE`, adopted tests too) is recorded
+the same way: a hook loaded through
+`NODE_OPTIONS` records every browser context on video with the blur, and writes
+a timeline of its browser actions. The receipt hashes the video and the
+timeline and links them in `videos`; editing either invalidates it. The video
+never decides a result. `ct.py export --from-browser-run` still leaves videos
+out; `--include-blurred-video` copies only videos whose timeline confirms the
+blur at every step and up to the end of the video, with no lapse.
+
 Clickthrough is an installable Python package, `clickthrough` 2.1.0.dev0
 (built and installed locally; not published). It ships the pack
 (`install.sh`, `scripts/`, `skills/`, `templates/`, `hooks/`, `sandbox/`,

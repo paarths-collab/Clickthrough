@@ -200,6 +200,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
 | Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
 | The API the runs were seen to call, from captured traffic (HAR): normalised endpoints in the inventory next to the static scan, differences both ways, OpenAPI 3.1 export | `ct-api.py`, `ct-inventory.py --har` | [API from traffic](docs/api-from-traffic.md) |
+| Video of each browser journey and Playwright test run with a step timeline; password, email, card and marked fields blurred while recording | `ct.py check`, `ct.py run`, `ct.py export --include-blurred-video` | [video](docs/video.md) |
 | Four runnable browser demos | `examples/` | [demos](docs/demos.md) |
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
