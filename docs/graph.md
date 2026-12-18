@@ -269,6 +269,67 @@ remembered causes, fixed or not), `unresolved` (open bugs, open review findings,
 limitations, requirements without a verified journey) and `next` (one action). It builds on, and does not
 repeat, `ct_resume` (the flows to run) and `ct_history`.
 
+## Graph view
+
+`ct-graph.py view` (also `clickthrough graph view`) writes one HTML page that draws the graph; `ct-dashboard.py`
+writes the same page next to the dashboard (`.clickthrough/runs/graph.html`) and links it from its "Product graph"
+section. Nothing depends on it: the CLI and the MCP tool give the same facts as JSON.
+
+```bash
+python3 .clickthrough/bin/ct-graph.py view                          # .clickthrough/runs/graph.html
+python3 .clickthrough/bin/ct-graph.py view --focus 'POST /api/orders' --out .clickthrough/runs/orders.html
+```
+
+- **Same data as agents.** `ct_graph_view.py` reads the graph read-only (`ensure(write=False)`: a stale graph is
+  rebuilt in memory, nothing is written but the page) and the `ask` answers `overview`, `untested`, `diagnose`
+  (detail 2), `next`, `changes` and, when the working tree differs from HEAD in a product file, `impact`. Node and
+  edge statuses come from the graph's own `verification` and `observation` fields; the page decides nothing.
+- **Layers**, left to right: requirements, journeys, screens and states, actions, API calls, business effects, data
+  and dependencies, evidence. By default only screens, states and actions are drawn; buttons add the other layers,
+  the nodes of the failure groups, and what changed since the previous build. Code locations are shown on the node
+  (`server.js:6`), not as nodes.
+- **Status** (colour plus a glyph, a word and a border pattern, never colour alone): `✓ VERIFIED` (solid green: an
+  executed, valid receipt; for a screen, action or route, a verified journey covers it), `✗ FAILED` (thick red: a
+  failed receipt, a `contradicts` edge, a cause `diagnose` names, or an observed request that failed),
+  `! STALE` (dotted amber), `~ OBSERVED` (dash-dot blue: seen in a run or capture, or reached only by journeys
+  without current proof), `? UNTESTED` (dashed grey: only discovered). "(via journeys)" marks a status read from the
+  journeys that reach a node rather than its own receipt. Edges use the same patterns.
+- **Panel**: a node's status and what it means, its failure groups (class, confidence, confirmed or not, first
+  failure, downstream symptoms, the UI inconsistency, verified versus likely, repro, source spans, history), the
+  next action (always ending with the gate), what it is, provenance, prerequisites (`requires`, how it is reached),
+  the separate proof dimensions (discovery confidence, observation, verification, freshness, revision, environment
+  and persona of the last verification), the journeys through it and every connection; an edge shows its own three
+  dimensions and details (statuses, order, attribution).
+- **Tools**: search, highlight a journey (its steps numbered in recorded order), trace a requirement down to its
+  journeys, screens, actions, routes, effects and the receipts that verify or contradict them, find missing
+  coverage (`untested`), the impact of the working-tree change, jump to the first confirmed failure, and a table
+  view of the nodes drawn. Keyboard: Tab to a node, arrows move between nodes, Enter selects, Escape clears, `+`,
+  `-` and `0` zoom, `/` searches. Drag to pan, wheel to zoom.
+- **Bounded**: at most 600 nodes (250 per layer) and 2,000 edges are embedded, the most important first (failures
+  and what the answers name, P0 journeys, nodes most journeys reach); the page draws at most 150 by default, the
+  layers taking turns, and counts the rest ("N more hidden", "N not in this page"). "Draw 50 more" (up to 600) and
+  "show its neighbours" expand on demand; `--focus ID` embeds a node's neighbourhood first.
+- **Safe to open**: one file, inline CSS and SVG, no network requests, no external assets. The data is a JSON block
+  with `<`, `>`, `&` escaped; the one inline script is pinned by its SHA-256 in the page's Content-Security-Policy
+  (`default-src 'none'`) and writes text only with `textContent`. Labels and ids go through the same sanitising as
+  answers (redacted, instruction-like text withheld); no bodies, headers, values or console text are read. The same
+  inputs give the same bytes. The page is written only inside `.clickthrough/runs/` (private, Git-ignored), like
+  the dashboard. Without a `.clickthrough/` folder, or when the graph cannot be built, the page says why.
+
+Measured (in-process `build_page`, p50 of 7; page bytes; headless Chromium load about 50 ms, a layer toggle
+6-11 ms):
+
+| fixture | graph nodes / edges | embedded nodes / edges | page | time |
+| - | - | - | - | - |
+| checkout, 11 failing flows (stage-5 fixture) | 69 / 122 | 69 / 122 | 109 KB | 0.11 s |
+| sample-app, 40 receipts | 238 / 878 | 238 / 874 | 279 KB | 0.20 s |
+| sample-app-hard, 79 receipts | 462 / 1,696 | 462 / 1,687 | 511 KB | 0.42 s |
+| sample-app-hard, a route changed (rebuilt in memory, impact shown) | 462 / 1,696 | 462 / 1,687 | 511 KB | 1.20 s |
+| generated, 2,000 routes and 200 pages | 2,763 / 1,220 | 600 / 974 | 306 KB | 0.26 s |
+
+The script and style are 45 KB of each page. The caps bound a page at roughly 1 MB (an estimate: 600 nodes and
+2,000 edges at their largest records); the test on the generated product requires under 450 KB.
+
 ## Limits
 
 - Static reading only: calls built at run time, routes registered dynamically and handlers
@@ -284,5 +345,7 @@ repeat, `ct_resume` (the flows to run) and `ct_history`.
   route is not established. Dependency hashes cover a route's own lines: a change in a helper it calls does not
   make a remembered fact stale (`impact` still follows imports).
 - Answer sizes are estimated from characters; no tokenizer is used.
+- The graph view draws a static snapshot; a page that is hundreds of nodes wide is still dense. It is checked in
+  headless Chromium (file://) only.
 - The graph and its cache live in `.clickthrough/graph/`, Git-ignored by its own `.gitignore`:
   the graph changes with every build, and it is rebuilt from the committed inputs.
