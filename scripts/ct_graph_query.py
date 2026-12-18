@@ -687,11 +687,44 @@ def cap_api(ctx, a):
                                                           if contradicted else []),
            'next': {'do': 'run', 'flows': flows[:3], 'via': 'ct.py run --flow ID'} if flows and len(verified) < len(flows)
            else ({'do': 'write a journey that reaches it', 'via': 'ct-flows'} if not flows else GATE)}
+    if a['detail'] >= 2:
+        out['context'] = {'by_role': _api_by_role(ctx, nid, flows)}
     if a['detail'] >= 3:
         refs = sorted({e['observation'].get('ref') for e in idx.inc.get(nid, []) if e['observation']['status'] == 'observed'
                        and e['observation'].get('ref')})
         out['evidence'] = {'observations': refs[:a['limit']]}
     return out
+
+
+def _api_by_role(ctx, nid, flows):
+    """Per persona (the flow's `requires` persona state): the journeys reaching this route, the statuses its calls
+    recorded, whether a refusal (4xx) is the expected result, and how many are verified. Coverage by role (§6), read
+    from the registry and the receipts; it says which roles are exercised, not what the code permits."""
+    idx, roles = ctx.idx, {}
+    for f in flows:
+        fid = 'flow:' + f
+        persona = next((e['to'] for e in idx.out.get(fid, []) if e['type'] == 'requires'
+                        and e['to'].startswith('state:persona:')), None)
+        signed = next((e['to'][len('state:auth:'):] for e in idx.out.get(fid, []) if e['type'] == 'requires'
+                       and e['to'].startswith('state:auth:')), None)
+        key = out_label(idx.nodes[persona]['label'][len('acting as '):]) if persona in idx.nodes else 'no persona'
+        r = roles.setdefault(key, {'flows': [], 'statuses': {}, 'refusal_expected': [], 'verified': 0})
+        r['flows'].append(f)
+        if signed and signed not in r.setdefault('starts', []):
+            r['starts'].append(signed)
+        for e in idx.out.get(fid, []):
+            if e['type'] == 'calls' and e['to'] == nid:
+                for st in (e['attrs'].get('statuses') or []) + (e['attrs'].get('error_statuses') or []):
+                    r['statuses'][str(st)] = r['statuses'].get(str(st), 0) + 1
+                if e['attrs'].get('expected_negative'):
+                    r['refusal_expected'].append(f)
+        r['verified'] += ctx.flow_state(f) == 'verified'
+    for r in roles.values():
+        r['flows'] = r['flows'][:8] + (['+%d more' % (len(r['flows']) - 8)] if len(r['flows']) > 8 else [])
+        r['statuses'] = dict(sorted(r['statuses'].items()))
+        if not r['refusal_expected']:
+            del r['refusal_expected']
+    return dict(sorted(roles.items()))
 
 
 def cap_path_to(ctx, a):

@@ -109,6 +109,16 @@ class AnswerTest(unittest.TestCase):
         refusal = self.ask('api', target='DELETE /api/tasks/7')['answer']
         self.assertTrue(refusal['expected_refusal_seen'])
 
+    def test_api_answer_groups_journeys_by_role_at_detail_2(self):
+        self.assertNotIn('context', self.ask('api', target='POST /api/tasks'))  # detail 1 stays small
+        roles = self.ask('api', target='POST /api/tasks', detail=2)['context']['by_role']
+        listed = [f for r in roles.values() for f in r['flows']]
+        self.assertEqual(sorted(listed), sorted(self.ask('api', target='POST /api/tasks')['answer']['flows']))
+        for r in roles.values():
+            self.assertLessEqual(r['verified'], len(r['flows']))
+        refusal = self.ask('api', target='DELETE /api/tasks/7', detail=2)['context']['by_role']
+        self.assertTrue(any('F3' in r.get('refusal_expected', []) for r in refusal.values()))
+
     def test_evidence_gives_references_only(self):
         answer = self.ask('evidence', target='F1')
         ref = answer['answer']['refs'][0]

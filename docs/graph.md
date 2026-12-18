@@ -160,7 +160,7 @@ or receipts to orient itself:
 | `untested` | | flows without current proof, requirements without a verified journey, routes no flow reaches or no error-path flow covers, unprobed outcomes |
 | `explain` | `target` (requirement, flow or node) | the chain (goal, flow, cases, screens, actions, routes, outcomes, receipt) and its first broken or missing link |
 | `dependencies` | `target` | what it uses, what uses it, the journeys that depend on it |
-| `api` | `target` (a route) | source, callers, effects with their confidence, observed statuses, journeys and their proof |
+| `api` | `target` (a route) | source, callers, effects with their confidence, observed statuses, journeys and their proof; detail 2 adds `by_role`: per persona, its journeys, recorded statuses, expected refusals, how many are verified and the auth state they start in (coverage by role, not what the code permits) |
 | `changes` | `since_graph` | proof gained or lost and nodes added, removed or changed since an earlier build |
 | `evidence` | `target` | receipt and capture references (never their content) |
 | `next` | | what to do next, most important first, always ending with the readiness gate |
