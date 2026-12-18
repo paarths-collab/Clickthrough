@@ -125,6 +125,29 @@ the gate now refuses a receipt or artifact under `.clickthrough/live/`, `ct.py
 run` and `ct.py record` refuse files there, and a live check screenshot copied
 into a run folder is refused as a capture. Tested against a local server only.
 
+Network and console capture, a timeline with notes, and report sizes
+([docs/capture-timeline.md](docs/capture-timeline.md)). `ct.py check` writes, for
+every step of every journey, the page's network traffic as a HAR 1.2 file
+(`step-N.har`) and its console messages and page exceptions
+(`step-N.console.json`), plus the journey's `timeline.json` (step boundaries and
+failures); all are hashed in `summary.json` and in a `ct.py run` receipt, and
+`ct.py verify` requires them in results that declare capture. `ct.py note`
+(`clickthrough note`, and the opt-in `add_note` MCP tool) adds a person's or an
+agent's note to a run's timeline without changing any result. `report.html`,
+the dashboard and `ct.py export --from-browser-run` show the timeline with its
+notes. The export takes `--size full|standard|compact|minimal` (default
+`standard`, which for an older result has the same content as the report it
+wrote before); network and console text goes through the `ct_core` redaction
+first, which removes credential headers, every cookie value, secret fields
+(JSON, form and multipart fields of requests and responses, also in body text
+that does not parse, secret-named HTML inputs and meta tags, and secret query
+fields in URL-valued headers) and every such value wherever else it appears,
+also percent-encoded; text typed into the
+page is masked, also URL-encoded, before bodies and messages are cut per size.
+`value_env` values are replaced in the stored files also where a request
+carries them URL-encoded or JSON-escaped. Ideas only from an
+outside session recorder; no code was copied.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted

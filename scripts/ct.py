@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Clickthrough runner: doctor, status, resume, recheck, run, record and export.
+"""Local Clickthrough runner: doctor, status, resume, recheck, run, record, note and export.
 
 Commands execute only when explicitly supplied to `run -- ...`. `record` writes
 a receipt for a walk an agent did with its own tools; it executes nothing.
@@ -391,6 +391,13 @@ def main():
     record.add_argument('--observations', required=True, help='project-relative JSON: tool, steps and assertions')
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
+    note = subs.add_parser('note', help='add a note to the timeline of a run: a browser check result folder or a run')
+    note.add_argument('--run', required=True, help='a result folder of ct.py check under .clickthrough/runs/ (it holds '
+                      'summary.json), or a run ID / folder from ct-new-run.py (it holds run.json)')
+    note.add_argument('--flow', help='the journey (flow ID) the note is about; omit for a note on the whole run')
+    note.add_argument('--step', type=int, help='the step of that journey the note is about (1 is the first)')
+    note.add_argument('--author', choices=('user', 'agent'), default='user', help='who writes the note (default: user)')
+    note.add_argument('text', nargs='+', help='the note; credentials in it are redacted before it is stored')
     export = subs.add_parser('export', help='a shareable copy (the default) or, with --private, a full local copy')
     export.add_argument('source', nargs='?', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
     export.add_argument('--from-browser-run', metavar='DIR', help='instead of a file: the result folder of ct.py check; writes a '
@@ -402,6 +409,9 @@ def main():
                         help='with --from-browser-run: also copy each journey video whose timeline confirms the blur of '
                              'sensitive elements at every step, next to the Markdown (docs/video.md); videos are left '
                              'out by default, and one without a confirmed blur is never copied')
+    export.add_argument('--size', choices=tuple(REPORT_SIZES), default='standard',
+                        help='with --from-browser-run: how much of the run the report holds (full, standard, compact, '
+                        'minimal); docs/capture-timeline.md')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
     export.add_argument('--keep-personal-data', action='store_true', help='leave email addresses and phone numbers '
@@ -421,6 +431,8 @@ def main():
     if CORE_ERROR:
         print(f'Clickthrough: ct_core.py could not be loaded ({CORE_ERROR}); run ct.py doctor', file=sys.stderr)
         return 2
+    if args.action == 'note':
+        return add_note(root, args)
     if args.action != 'export' and not (root / '.clickthrough/flows.yaml').is_file():
         print(f'Clickthrough: no .clickthrough/flows.yaml in {root}: install Clickthrough there (bash install.sh both {root}, '
               'from a Clickthrough clone) or pass --project with the folder that has it. ct.py doctor checks the setup.',
@@ -2021,6 +2033,22 @@ def blurred_videos(folder, flow):
     return chosen, timeline_name, None
 
 
+# What each report size of `export --from-browser-run` holds (docs/capture-timeline.md has the table).
+# steps: whose step list is shown; timeline: which markers; network: which requests; headers: request and response
+# headers and cookies (redacted); body: characters of each request and response body kept (0: none);
+# console: which messages; text: characters of each console message; details: warnings, accessibility, withheld captures.
+REPORT_SIZES = {
+    'full': {'steps': 'all', 'timeline': 'all', 'network': 'all', 'headers': True, 'body': 16384, 'console': 'all',
+             'text': 4000, 'details': True, 'changes': True, 'notes': True},
+    'standard': {'steps': 'all', 'timeline': 'all', 'network': 'all', 'headers': False, 'body': 1024, 'console': 'all',
+                 'text': 500, 'details': True, 'changes': True, 'notes': True},
+    'compact': {'steps': 'not passed', 'timeline': 'failures and notes', 'network': 'failed', 'headers': False, 'body': 0,
+                'console': 'errors', 'text': 300, 'details': False, 'warnings': True, 'changes': True, 'notes': True},
+    'minimal': {'steps': 'none', 'timeline': 'none', 'network': 'none', 'headers': False, 'body': 0, 'console': 'none',
+                'text': 0, 'details': False, 'changes': False, 'notes': False},
+}
+
+
 def export_browser_run(root, args):
     """A Markdown summary of a quick-check result: statuses, steps and counts. Shareable (the default): captures
     withheld and everything in SHAREABLE_CLASSES removed. --private: the full local evidence, for the owner only."""
@@ -2043,11 +2071,45 @@ def export_browser_run(root, args):
     flows = report.get('flows') if isinstance(report, dict) else None
     if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
         raise ValueError('summary.json is not a quick-check summary (no flows list)')
-    from ct_quick import describe_step
+    from ct_quick import describe_step, merge_timeline, describe_marker, read_notes, capture_line, encoded_forms
+    from ct_core import redact_har, redact_console, har_secret_values
+    size = REPORT_SIZES[args.size]
     keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
+    patterns = list(args.redact_pattern)
+
+    def evidence(flow, name):
+        """A capture file of the run, read only when it is listed with the hash it still has."""
+        relative = f'{flow.get("id")}/{name}'
+        file = (folder / relative).resolve()
+        recorded = (flow.get('artifacts') or {}).get(relative)
+        if not file.is_relative_to(folder) or not file.is_file() or file.is_symlink() or digest(file) != recorded:
+            return None
+        try:
+            return json.loads(file.read_text(encoding='utf-8'))
+        except ValueError:
+            return None
+
+    captured = {}      # (flow id, step) -> (capture index entry, HAR or None, console or None)
+    known = set()
+    for flow in flows:
+        for entry in flow.get('captures') or []:
+            if not isinstance(entry, dict) or not isinstance(entry.get('step'), int):
+                continue
+            har = evidence(flow, entry.get('har')) if isinstance(entry.get('har'), str) else None
+            console = evidence(flow, entry.get('console')) if isinstance(entry.get('console'), str) else None
+            if har is not None:
+                try:
+                    known |= har_secret_values(har, keys)
+                except (AttributeError, TypeError):
+                    har = None
+            captured[(flow.get('id'), entry['step'])] = (entry, har, console)
+    if known:
+        # Every cookie value, credential header and secret field the run sent or received, wherever else it appears:
+        # also percent-encoded (in another request's query or a form body), JSON-escaped and HTML-escaped.
+        patterns.append('|'.join(f'(?:{encoded_forms(v)})' for v in sorted(known, key=len, reverse=True)))
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
     share = None if args.private else Shareable(root, [v for f in flows for v in typed_values(f.get('steps'))],
-                                                keys, args.redact_pattern, captures)
+                                                keys, patterns, captures)
 
     def routes(steps):
         """The /routes a journey's configured steps open or expect: pages of the product, not files."""
@@ -2064,7 +2126,7 @@ def export_browser_run(root, args):
         """Text for the report: shareable (paths=False for a configured step, keep for the journey's own routes),
         or in a private export as recorded, with only the caller's --redact-key and --redact-pattern applied."""
         if share is None:
-            return redact(' '.join(str(value).split()), keys, args.redact_pattern)
+            return redact(' '.join(str(value).split()), keys, patterns)
         return share.text(value, paths=paths, keep=keep)
 
     def masked(step):
@@ -2098,6 +2160,82 @@ def export_browser_run(root, args):
               + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
     if report.get('error'):
         lines.append(f'- Run error: {clean(report["error"])}')
+    def typed(steps):
+        for step in steps if isinstance(steps, list) else []:
+            if isinstance(step, dict):
+                if step.get('action') == 'fill' and isinstance(step.get('value'), str):
+                    yield ' '.join(step['value'].split())
+                yield from typed(step.get('steps'))
+    entered = sorted({v for f in flows for v in typed(f.get('steps')) if len(v) >= 3}, key=len, reverse=True)
+    # Also as a request or page carries it (a form POST sends it percent-encoded); applied before a body is cut.
+    entered_masks = [(re.compile(encoded_forms(v)), '<entered text>') for v in entered]
+
+    def captured_text(value, paths=True):
+        """Text the app sent or logged: what was typed into the page is <entered text> there too."""
+        text = ' '.join(str(value).split())
+        for pattern, replacement in entered_masks:
+            text = pattern.sub(replacement, text)
+        return clean(text, paths=paths)
+
+    def code(text):
+        """Inline code that the text cannot end early."""
+        fence = '`' * (max((len(run) for run in re.findall('`+', text)), default=0) + 1)
+        return f'{fence} {text} {fence}'
+
+    def network_lines(flow, number):
+        entry, har, console = captured.get((flow.get('id'), number), (None, None, None))
+        if entry is None or (size['network'] == 'none' and size['console'] == 'none'):
+            return []
+        lines = []
+        for kind, data, shown in (('Network', har, size['network']), ('Console', console, size['console'])):
+            if data is None and shown != 'none':
+                lines.append(f'   - {kind} capture: not shown (missing, unreadable or changed since the run)')
+        if har is not None and size['network'] != 'none':
+            try:
+                shared = redact_har(har, keys, patterns, size['body'], entered_masks)
+            except ValueError:
+                shared = {'log': {'entries': []}}
+                lines.append('   - Network capture: not a HAR file; not shown')
+            for item in shared['log']['entries']:
+                request, response = item.get('request', {}), item.get('response', {})
+                status = response.get('status', 0)
+                failed = bool(item.get('_error')) or not isinstance(status, int) or status >= 400 or status == 0
+                if size['network'] == 'failed' and not failed:
+                    continue
+                line = (f'   - {clean(request.get("method"))} {captured_text(request.get("url"), paths=False)} → '
+                        f'{clean(status) if status else "no response"}')
+                if item.get('_error'):
+                    line += f' ({captured_text(item["_error"])})'
+                if size['network'] == 'all':
+                    line += f', {clean(round(item.get("time") or 0))} ms'
+                lines.append(line)
+                if size['headers']:
+                    for label, part in (('Request', request), ('Response', response)):
+                        heads = '; '.join(f'{captured_text(h["name"])}: <redacted>' if h['value'] == '<redacted>' else
+                                          captured_text(f'{h["name"]}: {h["value"]}') for h in part.get('headers', []))
+                        if heads:
+                            lines.append(f'     - {label} headers: {code(heads)}')
+                        jar = ', '.join(captured_text(f'{c["name"]}={c["value"]}') for c in part.get('cookies', []))
+                        if jar:
+                            lines.append(f'     - {label} cookies: {code(jar)}')
+                if size['body']:
+                    for label, holder in (('Request body', request.get('postData') or {}), ('Response body', response.get('content') or {})):
+                        if isinstance(holder.get('text'), str) and holder['text']:
+                            cut = f' ({clean(holder["comment"])})' if 'truncated' in str(holder.get('comment', '')) else ''
+                            lines.append(f'     - {label} ({clean(holder.get("mimeType") or "unknown type")}){cut}: '
+                                         f'{code(captured_text(holder["text"]))}')
+        if console is not None and size['console'] != 'none':
+            messages = redact_console(console, keys, patterns, size['text'], entered_masks)
+            if size['console'] == 'errors':
+                messages = [m for m in messages if m.get('type') in ('error', 'exception')]
+            for message in messages:
+                lines.append(f'   - Console {clean(message.get("type"))}: {captured_text(message.get("text", ""))}'
+                             + (' (cut)' if message.get('truncated') else ''))
+        if lines and size['network'] == 'all':
+            lines.insert(0, f'   - {clean(capture_line(entry))}:')
+        return lines
+
+    notes = read_notes(folder) if size['notes'] else []
     withheld, copies = 0, []
     for flow in flows:
         own = routes(flow.get('steps')) | known
@@ -2105,17 +2243,36 @@ def export_browser_run(root, args):
                       f'{clean(label(flow.get("status")))}', '']
         lines.append(f'Error: {clean(flow["error"], keep=own)}' if flow.get('error') else
                      ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
-        if flow.get('warnings'):
+        withheld += len(flow.get('artifacts') or {})
+        if size['steps'] == 'none':
+            continue
+        if flow.get('warnings') and (size['details'] or size.get('warnings')):
             lines += ['', 'Warnings:'] + [f'- {clean(w, keep=own)}' for w in flow['warnings']]
         steps = [masked(s) for s in flow.get('steps') or []]
         log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
-        if steps:
+        if steps and (size['steps'] == 'all' or flow.get('status') != 'pass'):
             lines += ['', 'Steps:']
-        for number, step in enumerate(steps, 1):
-            entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
-            who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
-            tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
-            lines.append(f'{number}. {who}{clean(describe_step(step), paths=False)}{tail}')
+            for number, step in enumerate(steps, 1):
+                entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
+                who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
+                tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
+                lines.append(f'{number}. {who}{clean(describe_step(step), paths=False)}{tail}')
+                lines += network_lines(flow, number)
+        timeline = merge_timeline(flow.get('timeline'), notes, flow.get('id')) if size['timeline'] != 'none' else []
+        if size['timeline'] == 'failures and notes':
+            timeline = [m for m in timeline if m.get('kind') in ('failure', 'note')]
+        if timeline:
+            lines += ['', 'Timeline:']
+            for marker in timeline:
+                if not isinstance(marker, dict):
+                    continue
+                if marker.get('kind') == 'step_start' and isinstance(marker.get('step'), int) and 0 < marker['step'] <= len(steps):
+                    marker = dict(marker, label=describe_step(steps[marker['step'] - 1]))      # entered text stays out
+                when = f'+{clean(marker.get("t_ms"))} ms ' if marker.get('kind') != 'note' else ''
+                text = clean(describe_marker(marker), paths=marker.get('kind') != 'step_start', keep=own)
+                lines.append(f'- {when}{text}' + (f' ({clean(marker["at"])})' if marker.get('kind') == 'note' else ''))
+        if not size['details']:
+            continue
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
             lines += ['', 'Accessibility (axe-core covers only part of accessibility):']
@@ -2135,10 +2292,11 @@ def export_browser_run(root, args):
                 target = f'{clean(flow.get("id", "?"))}/timeline.json'
                 copies.append((folder / timeline_name, video_dir / target))
                 lines.append(f'- Step timeline: [{target}]({video_dir.name}/{target})')
-                names = [n for n in names if n not in {name for _, name in videos} | {timeline_name}]
+                shared_names = {name for _, name in videos} | {timeline_name}
+                withheld -= len([n for n in names if n in shared_names])
+                names = [n for n in names if n not in shared_names]
             elif reason:
                 lines += ['', f'Video withheld: {reason}.']
-        withheld += len(names)
         if names:
             kinds = {}
             for name in names:
@@ -2150,17 +2308,23 @@ def export_browser_run(root, args):
                 lines += [f'- `{name}`' for name in names]
             else:
                 lines += ['', f'Private captures withheld: {len(names)} ({described})']
-    changes = [c for c in report.get('changes') or [] if isinstance(c, dict)]
+    ids = [f.get('id') for f in flows]
+    loose = [n for n in notes if not any(n.get('flow') == i or str(i).startswith(f'{n.get("flow")}@') for i in ids)]
+    if loose:
+        lines += ['', '## Notes on this run', '']
+        lines += [f'- {clean(describe_marker(dict(n, kind="note")))}' + (f' (journey {clean(n["flow"])})' if n.get('flow') else '')
+                  + f' ({clean(n["at"])})' for n in loose]
+    changes = [c for c in report.get('changes') or [] if isinstance(c, dict)] if size['changes'] else []
     if changes:
         lines += ['', '## Changes since the compared run', '']
         lines += [f'- {clean(c.get("id"))}: {clean(c.get("before"))} → {clean(c.get("after"))}' for c in changes]
         if report.get('comparison_note'):
             lines += ['', clean(report['comparison_note'])]
     if share is None:
-        lines += ['', '---', 'Written by `ct.py export --from-browser-run --private`: the full local evidence. Do not share it.']
+        lines += ['', '---', f'Written by `ct.py export --from-browser-run --private --size {args.size}`: the full local evidence. Do not share it.']
     else:
         share.removed['capture'] += withheld
-        lines += ['', '---', 'Shareable export written by `ct.py export --from-browser-run`. Screenshots, recordings and '
+        lines += ['', '---', f'Shareable export written by `ct.py export --from-browser-run --size {args.size}`. Screenshots, recordings and '
                   'traces are never included. Removed from this report, wherever it was recognised:', '']
         lines += [f'- {item}' for item in share.summary()]
         lines += ['', '**A person must review this report before it is shared.** Removal is pattern-based: it can miss a '
@@ -2178,7 +2342,7 @@ def export_browser_run(root, args):
         target.parent.mkdir(parents=True, exist_ok=True)
         with source.open('rb') as reader, target.open('xb') as writer:
             shutil.copyfileobj(reader, writer)
-    printed = {'export': args.out, 'sha256': digest(destination), 'mode': 'private' if share is None else 'shareable',
+    printed = {'export': args.out, 'sha256': digest(destination), 'mode': 'private' if share is None else 'shareable', 'size': args.size,
                'withheld_captures': withheld,
                **({'blurred_videos': [str(t.relative_to(root)) for _, t in copies]} if video_dir is not None else {})}
     if share is None:
@@ -2223,6 +2387,63 @@ def compare_assertions(root, previous, summary):
         if not ct_compare.unchanged(found):
             changes.append(redact({'id': f['id'], 'before_receipt': old, 'after_receipt': new, **found}))
     return changes, redact(skipped)
+
+
+NOTE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$')
+MAX_NOTE = 2000
+
+
+def note_folder(root, value):
+    """The folder a note goes to: a ct.py check result (summary.json) or a run (run.json) under .clickthrough/runs/."""
+    runs = root / '.clickthrough' / 'runs'
+    candidate = runs / value if NOTE_ID.match(value) and (runs / value).is_dir() else root / value
+    if Path(value).is_absolute() or os.path.realpath(candidate) != os.path.abspath(candidate):
+        raise ValueError('--run must be a project-relative folder under .clickthrough/runs/, not through a symlink')
+    folder = Path(os.path.abspath(candidate))
+    if not folder.is_relative_to(runs) or folder == runs or not folder.is_dir():
+        raise ValueError(f'--run {value}: no such folder under .clickthrough/runs/ (give the folder of ct.py check, '
+                         'which holds report.html, or a run ID)')
+    if not (folder / 'summary.json').is_file() and not (folder / 'run.json').is_file():
+        raise ValueError(f'--run {value}: neither a ct.py check result (summary.json) nor a run (run.json)')
+    return folder
+
+
+def add_note(root, args):
+    """Append one note to <folder>/notes.jsonl. Notes are shown in the timeline of the HTML report, the dashboard and
+    ct.py export; they are not evidence and never change a receipt or a result."""
+    from ct_quick import NOTES_FILE, save_report
+    folder = note_folder(root, args.run)
+    text = ' '.join(' '.join(args.text).split())
+    if not text or len(text) > MAX_NOTE:
+        raise ValueError(f'the note must be 1 to {MAX_NOTE} characters')
+    if args.flow is not None and not NOTE_ID.match(args.flow):
+        raise ValueError('--flow must be a flow ID (letters, digits, _ . @ -)')
+    if args.step is not None and (args.flow is None or args.step < 1):
+        raise ValueError('--step needs --flow and must be 1 or more')
+    report = None
+    if (folder / 'summary.json').is_file():
+        report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
+        results = [f for f in (report.get('flows') or []) + (report.get('sessions') or []) if isinstance(f, dict)]
+        if args.flow is not None and report.get('status') != 'running':
+            # A finished run: the journey must be one of its results (or the journey a viewport result belongs to).
+            known = [f for f in results if args.flow in (f.get('id'), f.get('journey'))]
+            if not known:
+                raise ValueError(f'--flow {args.flow}: this run has no such journey (it has '
+                                 + ', '.join(str(f.get('id')) for f in results[:20]) + ')')
+            if args.step is not None and args.step > max(len(f.get('steps') or []) for f in known):
+                raise ValueError(f'--step {args.step}: journey {args.flow} has fewer steps')
+    record = {'at': datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+              'author': args.author, 'text': redact(text),
+              **({'flow': args.flow} if args.flow is not None else {}), **({'step': args.step} if args.step is not None else {})}
+    path = folder / NOTES_FILE
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    with os.fdopen(fd, 'a', encoding='utf-8') as stream:
+        stream.write(json.dumps(record) + '\n')
+    if report is not None and report.get('status') != 'running' and isinstance(report.get('flows'), list):
+        save_report(folder, report, summary=False)      # the HTML report shows the note; summary.json is not touched
+    print(json.dumps({'note': record, 'file': str(path.relative_to(root)),
+                      'shown_in': 'the timeline of report.html, ct-dashboard.py and ct.py export --from-browser-run'}))
+    return 0
 
 
 def safe_output(root, relative):

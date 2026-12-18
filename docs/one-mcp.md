@@ -63,7 +63,7 @@ one entry, `clickthrough mcp`, to each client's project file:
 
 Without `.clickthrough/mcp.yaml` it is exactly the read-only server of
 [MCP server](mcp.md): eight tools, nothing written. The file is the person's
-opt-in to two more groups. It is read once when the server starts, so every
+opt-in to more groups: prove, explore and notes. It is read once when the server starts, so every
 client that starts the server on the project gets the same tools; a change
 needs a restart of the server.
 
@@ -76,6 +76,8 @@ prove:
 explore:
   enabled: true                  # start Microsoft's Playwright MCP; its tools appear as explore_*
   start_timeout: 30              # optional: seconds to wait for it at the first tool list (default 30)
+notes:
+  enabled: true                  # add_note: a note on a run's timeline (docs/capture-timeline.md)
 ```
 
 `runner` can also be a list of words. It must name `{test_file}` (so each flow
@@ -121,6 +123,18 @@ program. A file with a problem leaves that group off; the server logs why and
   server's input, or stops the server with SIGTERM or SIGHUP, the server
   cancels its running jobs before it exits. A server killed with SIGKILL cannot
   do that: its batch then runs on until each flow ends or reaches its timeout.
+
+### Notes: a note on a run's timeline
+
+With `notes: {enabled: true}`, the server has one more tool, `add_note`
+(arguments `run`, `text`, and optionally `flow_id` and `step`). It runs
+`ct.py note --author agent` in a child process, so the rules are that
+command's own: the folder must be a `ct.py check` result or a run under
+`.clickthrough/runs/`, never through a symlink, and credentials in the text are
+redacted before it is stored. The note shows in the timeline of the run's
+`report.html`, the dashboard and `ct.py export`. It is an annotation, never
+evidence: it changes no receipt and no result. See
+[capture-timeline.md](capture-timeline.md#notes).
 
 ### Concurrency: one project, several clients
 

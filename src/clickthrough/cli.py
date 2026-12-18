@@ -12,7 +12,8 @@ package install behaves as a clone does:
   clickthrough doctor                first-run check of the project in the current folder (ct.py doctor)
   clickthrough check ...             the readiness gate (scripts/ct-check.py)
   clickthrough run ...               run a flow with assertions (ct.py run); also status, resume, recheck,
-                                     record and export, as in ct.py
+                                     record, note and export, as in ct.py
+  clickthrough note --run DIR TEXT   add a note to a run's timeline (ct.py note; docs/capture-timeline.md)
   clickthrough ct ...                any ct.py command, such as the browser quick check (ct.py check)
   clickthrough import-session FILE   a session-recorder ZIP or HAR as a draft bug and journey, reported, not
                                      proven (scripts/ct-import-session.py, docs/import.md)
@@ -29,7 +30,7 @@ from clickthrough import __version__
 HERE = Path(__file__).resolve().parent
 MODES = ('claude', 'codex', 'cursor', 'both', 'plugin')
 # ct.py commands reachable directly; anything else of ct.py goes through `clickthrough ct`.
-CT_PY_COMMANDS = ('doctor', 'run', 'status', 'resume', 'recheck', 'record', 'export')
+CT_PY_COMMANDS = ('doctor', 'run', 'status', 'resume', 'recheck', 'record', 'note', 'export')
 SHELL_TOOLS = {'collect-run': 'collect-run.sh'}
 INIT_FLAGS = ('--with-hook', '--with-mcp')
 INIT_USAGE = ('usage: clickthrough init [%s [PROJECT]] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]\n'

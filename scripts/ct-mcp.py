@@ -676,6 +676,10 @@ class Extras:
                          'and records a normal receipt; rerun_affected reruns the flows a change affects; run_status and '
                          'run_cancel follow a job; check_outcome runs a flow\'s probes now (not evidence); ready_check is the '
                          'release gate.')
+        if self.config.get('notes'):
+            server.extra_tools = {**server.extra_tools, **module.make_note_tools(ToolError, schema, FLOW_ID)}
+            notes.append('add_note (from .clickthrough/mcp.yaml) writes a note on a run\'s timeline; notes are never '
+                         'evidence.')
         if self.config['explore']:
             server.explore = module.Explore(self.root, self.config['explore']['start_timeout'])  # starts when first needed
             notes.append('explore_* tools are browser exploration (Playwright MCP), logged to .clickthrough/explore/ '
@@ -698,7 +702,7 @@ def load_extras(root):
     config, problems = ct_mcp_extra.read_config(root)
     for problem in problems:
         log(problem)
-    if not config['prove'] and not config['explore']:
+    if not config['prove'] and not config['explore'] and not config.get('notes'):
         return None
     return Extras(root, ct_mcp_extra, config, problems)
 

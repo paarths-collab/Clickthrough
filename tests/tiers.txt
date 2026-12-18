@@ -111,6 +111,7 @@ slow test_ct_isolate_real
 slow test_ct_run_process_group
 fast test_ct_quick_oom
 slow test_ct_quick_stop
+slow test_ct_capture_timeline
 slow test_ct_run_quick_stop
 slow test_ct_cancel_lifecycle
 slow test_ct_quick_docker_real
