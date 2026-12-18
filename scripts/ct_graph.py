@@ -274,7 +274,7 @@ def validate(graph, authoritative=None):
         if edge['from'] not in nodes or edge['to'] not in nodes:
             problems.append('edge dropped: dangling %s' % edge.get('id'))
             continue
-        edge = json.loads(json.dumps(edge))
+        edge = dict(edge)  # only whole sub-objects are replaced below, never modified in place
         disc = edge.get('discovery') if isinstance(edge.get('discovery'), dict) else {}
         if disc.get('confidence') not in CONFIDENCE:
             problems.append('edge %s: unknown confidence reset to unknown' % edge.get('id'))
@@ -380,13 +380,25 @@ def scan_code(root, full=False):
     return items, diagnostics, state.get('extra', {}), cache, stats
 
 
+_YAML_MEMO = {}
+
+
 def read_yaml(path):
+    """The parsed YAML file, or None. Parsed once per process while its size, mtime, ctime and inode stay the
+    same (a large flows.yaml takes 40 ms to parse; a query reads it several times). Callers must not modify it."""
     import yaml
     loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)  # the C loader when PyYAML has it: the same safe subset
+    stamp = _stat_fp(path)
+    key = str(path)
+    if stamp != '-' and key in _YAML_MEMO and _YAML_MEMO[key][0] == stamp:
+        return _YAML_MEMO[key][1]
     try:
         data = yaml.load(Path(path).read_text(encoding='utf-8'), Loader=loader)
     except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
         return None
+    if len(_YAML_MEMO) > 64:
+        _YAML_MEMO.clear()
+    _YAML_MEMO[key] = (stamp, data)
     return data
 
 
@@ -933,6 +945,197 @@ def authoritative_claims(verification):
     return out
 
 
+# ---- the verification cache ----------------------------------------------------------------------------------
+# flow_verification runs the gate's receipt checks for every flow (about 2 ms a flow), on every build and load.
+# Its result is kept in .clickthrough/graph/verification.json under a key that covers every input those checks
+# read: the verifier's code, the product identity, flows.yaml, the test helpers, the imported sessions and
+# reviews, and, per flow, the receipt, its run.json, its test file and every file of its attempt folder (and each
+# artifact it lists) by size, mtime, ctime and inode (ctime cannot be set back by a process, so a rewritten file
+# always changes the key). Any difference recomputes. A cached entry is also checked against what it claims: it
+# must hash to its stored digest, name the receipt the registry names now, and a cached `verified` must have a
+# registry pass, an executed receipt and that receipt's product and flow digests equal to the current ones. On
+# any doubt the checks run again: the cache can only save time, never grant proof recomputation would not.
+
+VCACHE_FILE = CACHE_DIR + '/verification.json'
+VCACHE_SCHEMA = 1
+VERIFIER_FILES = ('ct_graph.py', 'ct_core.py', 'ct-check.py', 'ct_probe.py')
+_VERIFIER_SHA = {}
+
+
+def verifier_sha256():
+    """Digest of the code that judges receipts (this file, ct_core, ct-check, ct_probe)."""
+    stamp = tuple(_stat_fp(HERE / name) for name in VERIFIER_FILES)
+    if stamp not in _VERIFIER_SHA:
+        h = hashlib.sha256()
+        for name in VERIFIER_FILES:
+            path = HERE / name
+            h.update(name.encode() + b'\0' + (path.read_bytes() if path.is_file() else b'-') + b'\0')
+        _VERIFIER_SHA.clear()
+        _VERIFIER_SHA[stamp] = h.hexdigest()
+    return _VERIFIER_SHA[stamp]
+
+
+def _stat_fp(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return '-'
+    return '%d:%d:%d:%d:%d' % (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_mode)
+
+
+def _folder_fp(folder, h, limit=2000):
+    """Feed the stat fingerprint of every entry under folder (not following links) into h."""
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames.sort()
+        for name in sorted(dirnames + filenames):
+            path = os.path.join(dirpath, name)
+            h.update(path.encode('utf-8', 'surrogateescape') + b'\0' + _stat_fp(path).encode() + b'\n')
+            count += 1
+            if count > limit:
+                h.update(b'too many files\n')
+                return
+
+
+def verification_key(root, registry, ident):
+    """The cache key of flow_verification for this state of its inputs (see the comment above)."""
+    root = Path(root)
+    h = hashlib.sha256()
+    h.update(('schema %d\nverifier %s\nproduct %s %s\n' % (VCACHE_SCHEMA, verifier_sha256(), ident.get('product_sha256'),
+                                                             ident.get('commit'))).encode())
+    h.update(('registry %s\nevidence %s\n' % (_sha_of(root, REGISTRY), evidence_inputs_sha256(root, registry))).encode())
+    try:
+        support = ct_core.support_digests(root, registry)
+    except Exception as exc:  # unreadable helpers: a key that never matches a stored one
+        support = 'error %s %f' % (type(exc).__name__, time.time())
+    h.update(('support %s\n' % json.dumps(support, sort_keys=True, default=str)).encode())
+    flows = registry.get('flows') if isinstance(registry, dict) and isinstance(registry.get('flows'), list) else []
+    runs = root / '.clickthrough/runs'
+    h.update(b'runs ' + _stat_fp(runs).encode() + b'\n')
+    for flow in flows:
+        if not isinstance(flow, dict):
+            continue
+        last = flow.get('last_run') if isinstance(flow.get('last_run'), dict) else {}
+        result = last.get('result')
+        if not isinstance(result, str):
+            continue
+        h.update(('flow %s %s\n' % (flow.get('id'), result)).encode('utf-8', 'surrogateescape'))
+        if isinstance(flow.get('test_file'), str):
+            h.update(_stat_fp(root / flow['test_file']).encode() + b'\n')
+        receipt_path = root / result
+        folder = receipt_path.parent
+        h.update(_stat_fp(folder).encode() + b' ' + _stat_fp(folder.parent).encode() + b'\n')
+        h.update(_stat_fp(folder.parent / 'run.json').encode() + b'\n')
+        _folder_fp(folder, h)
+        receipt = _receipt_memo(root, flow)
+        for artifact in (receipt or {}).get('artifacts') or [] if isinstance(receipt, dict) else []:
+            if isinstance(artifact, dict) and isinstance(artifact.get('path'), str):
+                h.update(artifact['path'].encode('utf-8', 'surrogateescape') + b' '
+                         + _stat_fp(root / artifact['path']).encode() + b'\n')
+    return h.hexdigest()
+
+
+_RECEIPTS = {}
+
+
+def _receipt_memo(root, flow):
+    """ct_core.read_receipt, parsed once per process while the file's stat fingerprint stays the same."""
+    result = (flow.get('last_run') or {}).get('result') if isinstance(flow.get('last_run'), dict) else None
+    if not isinstance(result, str):
+        return None
+    key = (str(root), result)
+    stamp = _stat_fp(Path(root) / result)
+    if key in _RECEIPTS and _RECEIPTS[key][0] == stamp and stamp != '-':
+        return _RECEIPTS[key][1]
+    receipt = ct_core.read_receipt(root, flow)
+    if len(_RECEIPTS) > 4096:
+        _RECEIPTS.clear()
+    _RECEIPTS[key] = (stamp, receipt)
+    return receipt
+
+
+def _vcache_digest(key, verification):
+    return content_sha256({'key': key, 'verification': verification})
+
+
+def _vcache_entry_ok(root, flow, entry, current):
+    """A cached entry is believable only when it still names this flow's receipt, and a cached `verified` agrees
+    with that receipt's own executed source, product digest and flow digest (cheap reads, no hashing)."""
+    if not isinstance(entry, dict) or not isinstance(entry.get('verification'), dict):
+        return False
+    if entry.get('ref') != (flow.get('last_run') or {}).get('result'):
+        return False
+    claims = [entry['verification'].get('status')] + [c.get('status') for c in (entry.get('cases') or {}).values()
+                                                       if isinstance(c, dict)]
+    claims += [p.get('claim', {}).get('status') for p in (entry.get('effects') or {}).values() if isinstance(p, dict)]
+    if any(c not in VERIFICATION for c in claims):
+        return False
+    if 'verified' in claims:
+        receipt = _receipt_memo(root, flow)
+        if flow.get('status') != 'pass' or not isinstance(receipt, dict) \
+                or receipt.get('evidence_source') != ct_core.EXECUTED \
+                or receipt.get('product_sha256') != current.get('product_sha256') \
+                or receipt.get('flow_sha256') != ct_core.flow_digest(flow):
+            return False
+    return True
+
+
+def read_verification_cache(root, registry, key, current):
+    """The cached verification for `key`, or (None, reason). Never trusted past its digest and spot checks."""
+    path = Path(root) / VCACHE_FILE
+    if not path.exists():
+        return None, 'no verification cache'
+    if path.is_symlink() or not path.is_file():
+        return None, 'verification cache is not a regular file'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return None, 'verification cache unreadable'
+    if not isinstance(data, dict) or data.get('schema') != VCACHE_SCHEMA or not isinstance(data.get('verification'), dict):
+        return None, 'verification cache malformed'
+    if data.get('key') != key:
+        return None, 'inputs changed'
+    if data.get('sha256') != _vcache_digest(key, data['verification']):
+        return None, 'verification cache does not match its digest'
+    flows = {f['id']: f for f in (registry or {}).get('flows') or [] if isinstance(f, dict) and isinstance(f.get('id'), str)} \
+        if isinstance(registry, dict) else {}
+    expected = {fid for fid, f in flows.items() if isinstance((f.get('last_run') or {}).get('result'), str)}
+    if set(data['verification']) != expected:
+        return None, 'verification cache names other flows'
+    for fid, entry in data['verification'].items():
+        if not _vcache_entry_ok(root, flows[fid], entry, current):
+            return None, 'verification cache entry for %s failed its spot check' % fid
+    return data['verification'], None
+
+
+def cached_flow_verification(root, registry, ident, write=False, stats=None):
+    """flow_verification, from the cache when its key matches and it passes its checks; else recomputed (and
+    stored when write is true: the caller holds graph_lock)."""
+    stats = stats if stats is not None else {}
+    t = time.monotonic()
+    try:
+        key = verification_key(root, registry, ident)
+    except Exception as exc:  # anything odd in the inputs: recompute, never trust
+        key, stats['vcache'] = None, 'key failed: %s' % type(exc).__name__
+    if key is not None:
+        found, reason = read_verification_cache(root, registry, key, ident)
+        stats['vcache_key_s'] = round(time.monotonic() - t, 4)
+        if found is not None:
+            stats['vcache'] = 'hit'
+            return found
+        stats['vcache'] = 'miss: ' + reason
+    verification = flow_verification(root, registry, ident)
+    verification = json.loads(json.dumps(verification))  # the same shape a cache hit gives (lists, not tuples)
+    if write and key is not None:
+        try:
+            ct_core.project_write_text(root, VCACHE_FILE, json.dumps(
+                {'schema': VCACHE_SCHEMA, 'key': key, 'sha256': _vcache_digest(key, verification),
+                 'verification': verification}, sort_keys=True, separators=(',', ':')) + '\n')
+        except (OSError, ValueError) as exc:
+            stats['vcache_write'] = 'not written: %s' % type(exc).__name__
+    return verification
+
+
 # ---- execution evidence: captures, imported sessions, reviews --------------------------------------------------
 # Read from the records the runner and the other tools already keep; nothing is fetched or run. What a capture
 # shows is an observation (observation.status), never proof: only the gate's own checks above give verification.
@@ -1331,14 +1534,20 @@ def read_graph_file(root):
         return None, 'graph.json unreadable (%s); ignored and rebuilt' % type(exc).__name__
 
 
-def load(root, verification=None, ident=None):
+def load(root, verification=None, ident=None, write=False, stats=None):
     """(graph or None, problems). The file is never trusted: structure, hash and schema are checked, and every
-    claim of proof is replaced with what the receipts give now."""
+    claim of proof is replaced with what the receipts give now (from the verification cache when its key still
+    matches every input; with write, a recomputed result is stored for the next load)."""
     raw, problem = read_graph_file(root)
     if raw is None:
         return None, [problem]
     if verification is None:
-        verification = flow_verification(root, read_yaml(Path(root) / REGISTRY), ident)
+        ident = ident or ct_core.identity(root)
+        if write:
+            with graph_lock(root):
+                verification = cached_flow_verification(root, read_yaml(Path(root) / REGISTRY), ident, True, stats)
+        else:
+            verification = cached_flow_verification(root, read_yaml(Path(root) / REGISTRY), ident, False, stats)
     clean, problems = validate(raw, authoritative_claims(verification))
     if clean is None:
         return None, problems
@@ -1396,7 +1605,8 @@ def build(root, full=False, write=True):
         registry = read_yaml(root / REGISTRY)
         ledger = read_yaml(root / LEDGER)
         ident = ct_core.identity(root)
-        verification = flow_verification(root, registry, ident)
+        vstats = {}
+        verification = cached_flow_verification(root, registry, ident, write=write, stats=vstats)
         timings['verification_s'] = round(time.monotonic() - t, 4)
         t = time.monotonic()
         execution = execution_facts(root, registry if isinstance(registry, dict) else None, verification)
@@ -1427,23 +1637,29 @@ def build(root, full=False, write=True):
         'full_rescan_reasons': scan_stats.get('full_rescan_reasons', []),
         'previous_graph': prev_problem or 'read',
         **diff, 'nodes': len(graph['nodes']), 'edges': len(graph['edges']),
-        'elapsed_s': round(time.monotonic() - start, 4), 'timings': timings,
+        'elapsed_s': round(time.monotonic() - start, 4), 'timings': timings, 'verification_cache': vstats.get('vcache'),
     }
     return graph, stats
 
 
-def ensure(root):
-    """(graph, info): the stored graph when it is valid and current, else a fresh build."""
+def ensure(root, write=True):
+    """(graph, info): the stored graph when it is valid and current, else a fresh (incremental) build. With write
+    false nothing is written: a stale graph is rebuilt in memory only (the read-only MCP tools use this)."""
     root = Path(root).resolve()
     ident = ct_core.identity(root)
-    graph, problems = load(root, ident=ident)
+    vstats = {}
+    graph, problems = load(root, ident=ident, write=write, stats=vstats)
     if graph is not None:
         reasons = staleness(root, graph, ident)
         if not reasons:
-            return graph, {'rebuilt': False, 'problems': problems}
+            return graph, {'rebuilt': False, 'problems': problems, 'verification_cache': vstats.get('vcache'),
+                           'stale_reasons': []}
         problems = problems + ['stale: ' + r for r in reasons]
-    graph, stats = build(root)
-    return graph, {'rebuilt': True, 'problems': problems, 'stats': stats}
+    else:
+        reasons = []
+    graph, stats = build(root, write=write)
+    return graph, {'rebuilt': True, 'written': write, 'problems': problems, 'stats': stats,
+                   'verification_cache': stats.get('verification_cache'), 'stale_reasons': reasons}
 
 
 # ---- queries ------------------------------------------------------------------------------------------------

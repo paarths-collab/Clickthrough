@@ -75,6 +75,19 @@ Proof is recomputed from the receipts each time the graph is built or loaded. A 
 become fresh by rebuilding. Discovery never turns into proof: an inferred call is never
 marked verified.
 
+The receipt checks cost about 2 ms a flow, so their result is kept in
+`.clickthrough/graph/verification.json` under a key that covers every input they read: the
+verifier's code (`ct_graph.py`, `ct_core.py`, `ct-check.py`, `ct_probe.py`), the product
+identity, `flows.yaml`, the test helpers, imported sessions and reviews, and per flow its
+receipt, `run.json`, test file, every file of its attempt folder and each artifact it lists
+(size, mtime, ctime and inode: rewriting a file, even with the same bytes, changes its ctime).
+Any change recomputes. A cache entry is believed only when its digest matches, it names the
+receipt the registry names now, and, for a `verified` claim, the registry says pass and the
+receipt is executed with the current product and flow digests; on any doubt the checks run
+again. A cache forged with a matching key and digest therefore cannot claim a failed or stale
+flow verified. Measured on the stage-3 receipts fixture (in-process `ensure()` of an
+unchanged project, p50 of 15): 0.13 s to 0.05 s with 40 receipts, 0.25 s to 0.10 s with 79.
+
 The graph never decides readiness: `ct-check.py --require-ready` does, and only it.
 
 ## Incremental builds
