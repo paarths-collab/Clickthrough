@@ -185,6 +185,32 @@ def explore_problem(root, relative):
     return None
 
 
+# What `clickthrough import-session` (scripts/ct-import-session.py, docs/import.md) writes: a draft bug and a draft
+# journey from someone else's session recording, labelled "reported, not proven". An import is never evidence: a
+# receipt, an artifact or observations under it is refused wherever explore_problem refuses exploration.
+IMPORTS_DIR = '.clickthrough/imports'
+
+
+def import_problem(root, relative):
+    """An error message when a project-relative path lies under .clickthrough/imports/, else None."""
+    if not isinstance(relative, str) or not relative:
+        return None
+    try:
+        resolved = (Path(root) / relative).resolve()
+        imports = (Path(root) / IMPORTS_DIR).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == imports or resolved.is_relative_to(imports):
+        return (f'{relative} is under {IMPORTS_DIR}/, which holds imported session recordings: reported, not proven, '
+                'and never evidence. Reproduce the bug with ct.py run and link the run (ct-import-session.py link)')
+    return None
+
+
+def not_evidence_problem(root, relative):
+    """explore_problem or import_problem: why a path can never be evidence, or None."""
+    return explore_problem(root, relative) or import_problem(root, relative)
+
+
 def local_file(root, relative, nonempty=True):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError('expected a project-relative file path')
@@ -2867,8 +2893,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
     fid = flow.get('id')
     last = flow.get('last_run') or {}
     try:
-        if explore_problem(root, last.get('result')):
-            raise ValueError(explore_problem(root, last.get('result')))
+        if not_evidence_problem(root, last.get('result')):
+            raise ValueError(not_evidence_problem(root, last.get('result')))
         receipt = json.loads(local_file(root, last.get('result')).read_text())
         if not isinstance(receipt, dict) or receipt.get('version') != 1:
             raise ValueError('result must be a version 1 execution receipt')
@@ -2934,8 +2960,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             raise ValueError('result needs hashed artifacts')
         paths = set()
         for artifact in artifacts:
-            if explore_problem(root, artifact['path']):
-                errors.append(f'{fid}: {explore_problem(root, artifact["path"])}')
+            if not_evidence_problem(root, artifact['path']):
+                errors.append(f'{fid}: {not_evidence_problem(root, artifact["path"])}')
             path = local_file(root, artifact['path'])
             paths.add(artifact['path'])
             if path.suffix.lower() not in ARTIFACT_TYPES or digest(path) != artifact.get('sha256'):

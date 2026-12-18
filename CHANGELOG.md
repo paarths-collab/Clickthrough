@@ -63,6 +63,17 @@ scanned and observed is listed twice (`GET /api/orders/:id` from the code,
 choice (`--host`, or the default) is recorded in the inventory's `traffic`
 section and reused by the staleness check.
 
+`clickthrough import-session FILE` ([docs/import.md](docs/import.md)) reads a
+session-recorder ZIP export (`report.md` and `network.har`; the export format
+only, no recorder code) or a plain HAR into a draft bug and a draft journey under
+`.clickthrough/imports/`, labelled reported, not proven. The archive is read in
+memory and never extracted or run; zip-slip and absolute paths, symlinks,
+encrypted, duplicate and oversize entries refuse it. Headers, cookies and bodies
+are never kept and query values are redacted. Drafts never count: copied into
+`flows.yaml` or `bugs.yaml` with `draft:` they are an error, and a receipt or
+artifact under `.clickthrough/imports/` is refused as evidence. `link` records the
+Clickthrough run (an executed receipt, after the import) that reproduced it.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted

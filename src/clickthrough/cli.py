@@ -14,6 +14,8 @@ package install behaves as a clone does:
   clickthrough run ...               run a flow with assertions (ct.py run); also status, resume, recheck,
                                      record and export, as in ct.py
   clickthrough ct ...                any ct.py command, such as the browser quick check (ct.py check)
+  clickthrough import-session FILE   a session-recorder ZIP or HAR as a draft bug and journey, reported, not
+                                     proven (scripts/ct-import-session.py, docs/import.md)
   clickthrough TOOL ...              any other tool: scripts/ct-TOOL.py (clickthrough history, clickthrough risk)
   clickthrough version               the package version
 """

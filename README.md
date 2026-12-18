@@ -206,6 +206,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
 | Record stated requirements as checked quotes and map each to a flow | `ct-requirements.py` | [requirements import](docs/requirements-import.md) |
 | Turn a user complaint into a reproduction (`ct-repro` skill) and check its outcome against the receipts | `ct-complaint.py` | [complaints](docs/complaints.md) |
+| Import a recorded session (session-recorder ZIP or HAR) as a draft bug and a draft journey, reported, not proven, and link the run that reproduces it | `clickthrough import-session` (`ct-import-session.py`) | [importing a session](docs/import.md) |
 | Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (env-only is a hygiene filter, not a secret boundary; no sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |
 | A token or minute cap a person sets, counted from the session log; an optional Claude Code hook stops new work at it | `ct-budget.py` | [budgets](docs/budgets.md) |
 | Which changed files are consequential (path rules), and a gate that then requires a current independent review | `ct-risk.py` | [consequential changes](docs/risk.md) |
