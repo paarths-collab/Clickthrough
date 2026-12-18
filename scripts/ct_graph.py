@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The product graph: one typed, directed index over what Clickthrough already knows (docs/graph.md).
 
-A derived file, `.clickthrough/graph.json`. Every fact in it comes from an authoritative input and is rebuilt
-from them: the code map (ct-inventory.py scan, with per-file reuse kept in `.clickthrough/graph-cache/`), the
+A derived file, `.clickthrough/graph/graph.json`. Every fact in it comes from an authoritative input and is rebuilt
+from them: the code map (ct-inventory.py scan, with per-file reuse kept in `.clickthrough/graph/files.json`), the
 registry (`flows.yaml`: goals, flows, surfaces, personas, case cards), the requirement ledger
 (`requirements.yaml`) and the receipts the registry names. Deleting the graph or its cache loses nothing.
 
@@ -42,8 +42,10 @@ sys.path.insert(0, str(HERE))
 import ct_core  # noqa: E402
 
 SCHEMA = 1
-GRAPH_FILE = '.clickthrough/graph.json'
-CACHE_DIR = '.clickthrough/graph-cache'
+# One private folder, Git-ignored by its own .gitignore: the graph changes with every build, and a committed copy
+# would dirty the tree (and block a branch switch) after the next one. It is rebuilt from committed inputs.
+CACHE_DIR = '.clickthrough/graph'
+GRAPH_FILE = CACHE_DIR + '/graph.json'
 CACHE_FILE = CACHE_DIR + '/files.json'
 LOCK_FILE = CACHE_DIR + '/graph.lock'
 LEDGER = '.clickthrough/requirements.yaml'
@@ -393,33 +395,30 @@ DATA_WRITE = re.compile(r'\b(DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?|DROP\s+TABLE(?:
 WRITE_EDGE = {'DELETE': 'deletes', 'TRUNCATE': 'deletes', 'DROP': 'deletes', 'UPDATE': 'updates', 'INSERT': 'creates'}
 
 
+LOCATION_PART = re.compile(r'(?:\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+)?(https?://[^\s,;]+|(?<![\w/])/[^\s,;]*)')
+
+
 def _location_targets(location, screens, apis):
     """Graph ids a registry surface `location` names: a page path, 'METHOD /path', or a URL's path."""
     if not isinstance(location, str):
         return []
     out = []
-    for part in re.split(r'[,\s]+(?=/|[A-Z]+ /|https?://)', location.strip()):
-        part = part.strip()
-        method = None
-        m = re.match(r'^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)\s+(/\S*)', part)
-        if m:
-            method, part = m.group(1), m.group(2)
-        m = re.match(r'^https?://[^/\s]+(/\S*)?', part)
-        from_url = bool(m)
-        if m:
-            part = m.group(1) or '/'
-        if not part.startswith('/') or (part == '/' and not from_url and location.strip() != '/'):
+    for m in LOCATION_PART.finditer(location):
+        method, part = m.group(1), m.group(2)
+        from_url = part.startswith(('http://', 'https://'))
+        if from_url:
+            part = re.sub(r'^https?://[^/\s]+', '', part) or '/'
+        if part == '/' and not from_url and location.strip() not in ('/', (method or '') + ' /'):
             continue  # a lone '/' inside words ("outbox / /dev/mail") is a separator, not the root page
-        part = part.split()[0]
         sid = screen_id(part)
         if method is None and sid in screens:
             out.append(sid)
             continue
         route = normalize_route(part)
-        for aid, (m_, path) in apis.items():
-            if path == route and (method is None or m_ == method or m_ == 'ANY'):
-                out.append(aid)
-        if method is None and not out and part.endswith(('.html', '.htm')):
+        found = [aid for aid, (m_, path) in apis.items()
+                 if path == route and (method is None or m_ == method or m_ == 'ANY')]
+        out += found
+        if method is None and not found and part.split('?')[0].endswith(('.html', '.htm')):
             out.append(sid)
     return sorted(set(out))
 
@@ -804,8 +803,8 @@ def built_from(root, items, diagnostics, ident=None):
 def graph_lock(root):
     """One writer at a time per project (the same flock pattern as ct_core.registry_lock)."""
     import fcntl
-    folder = cache_folder(root)
-    with (folder / 'graph.lock').open('a') as lock:
+    cache_folder(root)
+    with (Path(root) / LOCK_FILE).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -1034,7 +1033,7 @@ class Index:
                          and n != 'screen:/')
         undeclared = sorted(n for n, node in self.nodes.items() if node['type'] == 'api' and node['attrs'].get('declared') is False)
         return {'not_reached_by_any_flow': uncovered, 'screens_no_link_leads_to': orphans,
-                'apis_called_but_not_found_in_code': undeclared}
+                'apis_called_but_not_found_by_scanner': undeclared}
 
 
 REVERSE_IMPACT = ('implemented_by', 'calls', 'contains', 'located_at', 'visits', 'performs', 'starts_at',
@@ -1051,15 +1050,25 @@ def changed_hunks(root, path, base):
                          capture_output=True, text=True, errors='replace')
     if out.returncode != 0 or not out.stdout.strip() or 'Binary files' in out.stdout or '\nrename from' in out.stdout:
         return None
-    lines, texts = set(), []
+    lines, added, removed = set(), [], []
     for row in out.stdout.splitlines():
         m = re.match(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', row)
         if m:
             start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
             lines.update(range(start, start + count) if count else (start, start + 1))
-        elif row.startswith(('+', '-')) and not row.startswith(('+++', '---')):
-            texts.append(row[1:])
-    return sorted(lines), texts
+        elif row.startswith('+') and not row.startswith('+++'):
+            added.append(row[1:])
+        elif row.startswith('-') and not row.startswith('---'):
+            removed.append(row[1:])
+    return sorted(lines), added, removed
+
+
+def _indent(row):
+    return len(row) - len(row.lstrip(' \t'))
+
+
+TRIVIAL = re.compile(r'^\s*(?:$|//|#|/\*|\*|[})\]];?,?\s*$|[})\]]\s*[)}\]];?\s*$)')
+ROUTE_TEXT = re.compile(r"""['"`]\^?\\?/""")
 
 
 def _span_nodes(idx, root, path, hunks):
@@ -1075,8 +1084,15 @@ def _span_nodes(idx, root, path, hunks):
         text = (Path(root) / path).read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return whole, 'whole-file'
-    lines, texts = hunks
+    lines, added, removed = hunks
+    texts = added + removed
     route_lines = [line for line, _ in routes]
+    route_indent = min(_indent(text[r - 1]) for r in route_lines if 0 < r <= len(text))
+    for row in removed:  # a deleted statement at the routes' own level (a guard between them) is shared code
+        if _indent(row) <= route_indent and not TRIVIAL.match(row) and not ROUTE_TEXT.search(row) \
+                and not (_indent(row) == 0 and DEFINES.match(row)):
+            return whole, 'whole-file'
+
     tops = [n for n, row in enumerate(text, 1) if row[:1] not in (' ', '\t') and DEFINES.match(row)]
 
     def name_at(number):
@@ -1126,6 +1142,13 @@ def _span_nodes(idx, root, path, hunks):
             if row.strip() and not row.strip().startswith(('//', '#', '/*', '*', 'import ', 'from ', "'use ", '"use ')):
                 return whole, 'whole-file'
             continue
+        row = text[number - 1] if number <= len(text) else ''
+        if number != owner and _indent(row) <= _indent(text[owner - 1]) and not TRIVIAL.match(row):
+            m = DEFINES.match(row)
+            if m:  # a name defined between route blocks: the routes that use it are reached
+                queue.append(('name', m.group(1) or m.group(2)))
+                continue
+            return whole, 'whole-file'  # a statement between route blocks (a guard, a shared step) runs for later routes
         reached.add([nid for line, nid in routes if line == owner][0])
     if not reached:
         return whole, 'whole-file'

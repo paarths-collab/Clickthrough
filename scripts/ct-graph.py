@@ -12,8 +12,8 @@ Usage:
     ct-graph.py [--project DIR] gaps
 
 Every command prints one JSON object. `build` re-reads only the files whose bytes changed since the last
-build (the cache is .clickthrough/graph-cache/, git-ignored) and reports what it reused. The query commands
-load .clickthrough/graph.json, rebuild it when it is missing, invalid or out of date, and recompute every
+build (the cache is .clickthrough/graph/, git-ignored) and reports what it reused. The query commands
+load .clickthrough/graph/graph.json, rebuild it when it is missing, invalid or out of date, and recompute every
 claim of proof from the receipts (a graph edited by hand cannot claim a flow verified).
 
 The graph is discovery, not proof. Readiness is decided only by ct-check.py; `impact` orders work and is

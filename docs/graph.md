@@ -3,8 +3,8 @@
 `ct-graph.py` keeps one typed, directed index of what Clickthrough already knows about a
 product, so an agent can ask "what calls this route", "which journeys reach this screen" or
 "what could this change break" without rereading the source, the inventory, `flows.yaml` and
-the receipts. It is a derived file, `.clickthrough/graph.json`: every fact in it is rebuilt
-from the authoritative inputs, and deleting it (or its cache, `.clickthrough/graph-cache/`)
+the receipts. It is a derived file, `.clickthrough/graph/graph.json`: every fact in it is rebuilt
+from the authoritative inputs, and deleting it (or the whole `.clickthrough/graph/` folder)
 loses nothing.
 
 ```bash
@@ -58,7 +58,7 @@ The graph never decides readiness: `ct-check.py --require-ready` does, and only 
 
 `build` reads only the files whose bytes changed since the last build. `ct-inventory.py`'s
 `scan()` keeps, per file, what the file gave (keyed by the SHA-256 of its bytes) in
-`.clickthrough/graph-cache/files.json`, and the parsed facts of each Python file; the steps
+`.clickthrough/graph/files.json`, and the parsed facts of each Python file; the steps
 that join files (Python router prefixes, client route tables) run again over every file, so an
 incremental build gives the same nodes and edges as a clean one (`build --full`). Everything is
 read again when:
@@ -95,5 +95,5 @@ changed product.
   file. When the scanner misses a route, the effect lands on the previous one.
 - Captured traffic, browser observations and outcome probes are not yet connected as
   observations of individual routes; only receipts are.
-- The graph file is not git-ignored by the installer. It changes with every build; commit
-  it only if you want a snapshot.
+- The graph and its cache live in `.clickthrough/graph/`, Git-ignored by its own `.gitignore`:
+  the graph changes with every build, and it is rebuilt from the committed inputs.
