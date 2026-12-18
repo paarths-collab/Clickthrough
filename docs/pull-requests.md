@@ -315,8 +315,14 @@ posted it, not something GitHub enforces.
 ## Safety choices
 
 - **Strings from the registry are untrusted.** Flow ids, findings, bug ids,
-  warnings and errors are reduced to one line, stripped of control, bidi and
-  zero-width characters, truncated, and escaped: Markdown punctuation is
+  warnings and errors (and the checker's own error output) are stripped of
+  control, bidi and zero-width characters and reduced to one line, then
+  redacted with the `ct_core` patterns `ct.py export` uses (secret shapes,
+  email addresses and phone numbers; see
+  [retention.md](retention.md#redaction-of-shared-text)), in the step summary,
+  the annotations and the JUnit XML alike, then truncated and escaped. In that
+  order, a secret split by an invisible character is redacted whole, and
+  nothing removed after redaction can put one back together. Escaping: Markdown punctuation is
   backslash-escaped, `& < >` and `:` and `@` become entities (so no line can start
   with `::`, nothing autolinks and nothing mentions anyone). Annotation messages
   escape `%`, CR and LF, and annotation properties also escape `:` and `,`. JUnit

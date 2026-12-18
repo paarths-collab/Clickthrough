@@ -170,13 +170,17 @@ class ListTest(unittest.TestCase):
         directory = run_dir / "evidence" / "a001"
         directory.mkdir(parents=True)
         atomic_json(run_dir / "run.json", {"version": 1, "run_id": "r1", "product_sha256": "P1"})
-        (directory / "output.txt").write_text("output a001")
-        artifacts = hash_artifacts(self.root, {str((directory / "output.txt").relative_to(self.root))})
+        # What ct.py run keeps next to the receipt: output.txt with the exit code, and the test's assertions.json.
+        assertions = [{"expected": "it works", "observed": "it did not", "passed": False}]
+        (directory / "output.txt").write_text("output a001\n\nClickthrough: the command exited with code 1\n")
+        atomic_json(directory / "assertions.json", assertions)
+        artifacts = hash_artifacts(self.root, {str((directory / name).relative_to(self.root))
+                                               for name in ("output.txt", "assertions.json")})
         atomic_json(directory / "result.json", {
             "version": 1, "evidence_source": "executed", "flow_id": "F1", "run_id": "r1", "commit": "c" * 40,
             "product_sha256": "P1", "flow_sha256": "x", "status": "fail", "recorded_at": "2030-01-01T00:00:00+00:00",
             "environment": {"target": "local", "description": "fixture"},
-            "assertions": [{"expected": "it works", "observed": "it did not", "passed": False}],
+            "assertions": assertions,
             "test_file": "clickthrough-tests/F1.py", "test_sha256": content_digest(self.test_file),
             "test_support_sha256": support, "command": ["true"], "exit_code": 1, "artifacts": artifacts})
 

@@ -153,6 +153,19 @@ inventory review now sees one more entry point or scan limit of the same name in
 a file. A recorded inventory review can read as stale once for that reason:
 review the new list and record it again.
 
+JavaScript and TypeScript comments are found by a lexer, so a regular expression,
+a template literal, JSX text such as `<code>/*</code>` or a TypeScript type
+assertion no longer hides the routes after it, and a commented-out route stays out
+even when its comment shows a "/*" example. What the lexer cannot read is reported
+as could not determine and the rest of the file is still read. As in JavaScript,
+a `//` comment ends at a carriage return, U+2028 or U+2029 as well as at a line
+feed, so a route after one is listed; line numbers still count `\n` only. Routes found this
+way make a recorded inventory review stale: reconcile them and record it again.
+The inventory now records the scanner that wrote it (`scanner_sha256`), and
+ct-check and ct-approve read one written by another version of ct-inventory.py,
+including any written before this release, as out of date: regenerate it after
+upgrading, so routes the new scanner finds reach the review.
+
 Service doubles support required fields, route overrides, response sequences,
 delays, disconnections and recursive credential redaction. CI includes Linux and
 macOS lifecycle/regression coverage. Optional behavioral evaluations use separate
@@ -275,6 +288,67 @@ for another tree, and `ct-check.py --json` adds `product_sha256` and `commit`.
 `ct-visual.py` decides on pixel counts, `ct-applicable.py` says "cannot tell"
 unless it can positively classify a repository as having no interface, and
 `ct-adopt.py` records failures outside test cases.
+`ct-visual.py` validates every baseline index entry before comparing (hashes,
+dimensions, date, approver, ignore regions inside the image, no unknown fields
+or letter-case duplicates) and refuses a baseline image linked out of the
+baselines folder; `--max-ignored` can no longer be raised above 0.5.
+A damaged index (a value that does not match its YAML tag, a FIFO, a link, over
+8 MiB) is invalid input, never a traceback or a hang, and a run screenshot that
+is a link to its approved baseline is refused like `--image` (checked again on
+the file actually read). A step number has at most 9 digits, and a baselines
+folder that is a file, a dangling link or a loop is invalid input for `compare`
+and `baseline approve`.
+A link loop (index, flow folder, `--root`, `--image`) is no longer a traceback
+on Python 3.11 and 3.12; flow, step and run ids have at most 100 characters and
+`--ignore` numbers at most 9 digits; and any unexpected error exits 1 with a
+JSON error (and, for `compare`, a failing assertion), never a traceback.
+
+`ct-env.py`'s check of data commands (seed, reset, prove, job, clock moves,
+snapshot restore) now fails closed. A command runs only when every host it could
+reach is proven local, within the limits listed in `docs/environments.md`
+(a script in another language, a file the command reads or runs, `xargs` fed
+from a pipe). A string command that expands a variable ct-env cannot
+resolve (one not listed in `run.env`, or one the command sets itself), `$1`,
+`$@`, `$(...)`, `` `...` `` or `$((...))` is refused, and the error names the
+expansion. To allow it, write the value into the command, or list the variable
+under `run.env` so ct-env passes it and checks its value. Variables listed in
+`run.env` are read with their values, so `mysql -h $H db.example.com` with an
+empty `H` is read as bash runs it. Quoted values in libpq and ADO.NET connection
+strings (`host='db.example.com'`), a URL with a missing scheme
+(`curl ://api.example.com/x`) and an empty user (`curl @api.example.com/x`) are
+read. A `run.env` host variable (`PGHOST`, `REDIS_HOST`, `*_SERVER`) is read like
+the same inline assignment, so an integer or short dotted address
+(`PGHOST=167772165`, `PGHOST=10.1`) is refused in both. A seed or reset written
+as a shell one-liner with its own variables may now be refused. `$0`, `$PWD`
+and `$OLDPWD` are never resolved, `CT_SNAPSHOT_DIR` and `CT_CLOCK_TO` only in
+the command ct-env gives them to, and a name the command sets is found after
+quote removal and brace expansion (`printf -v H''X`, `read -r D\B`). A command
+that sets a `run.env` or host variable other than by `NAME=value` (`read PGHOST
+< file`, `printf -v PGHOST`, `for PGHOST in`) or runs a file in its own shell
+(`source FILE`, `. FILE`) is refused, naming the variable or the form. A command
+that changes `IFS` has its unquoted variables refused as unresolved (quote them),
+and a data command that feeds text to a shell or interpreter at run time is
+refused in every form, honest or not, with the form named: a here-document or
+here-string to any command (`psql <<SQL` included), a process substitution
+(`<(...)`, `>(...)`), a pipe into a shell or interpreter (`| bash`, `| tcsh`,
+`| pwsh`, `| python3`, `| node`, `| ssh`, `| xargs`), `echo` or `printf` piped
+into any command (also from inside a piped `{ ...; }`, subshell, `if`, `case`,
+loop or function, or through a wrapper such as `sudo -u app echo`), `eval`,
+`source`, `sudo -s`/`-i`, and `ssh` (also `slogin`, `autossh`) with a remote
+command or redirected stdin. Shells named with `.exe` or a version suffix
+(`powershell.exe`, `bash5.2`) count as shells. Put the script or input in a file and run it as a
+command of its own (`bash seed.sh`, `psql -h localhost -f seed.sql`). A
+backslash escape in a libpq host value (`psql "host='db\.example.com'"`, `-h`,
+`--host`, `*HOST`) is refused too, as libpq removes it; SQL Server's
+`Server=host\instance` is unchanged.
+
+This guard is a safety net against mistakes, not a security boundary. It reads
+command text and catches a copied production URL or a wrong `-h`; a command
+written to get past it (a script in another language, a file it runs, an
+obfuscated form) can still reach any host the machine can reach. Real
+protection is network isolation: run data steps in a container, VM or sandbox
+with no route or credentials to production (`docs/environments.md`, "Where data
+commands point", lists the limits).
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
@@ -369,6 +443,60 @@ An agent-reported receipt (`ct.py record`) is compared the same way with the
 `observations.json` hashed next to it: a `result.json` whose steps, assertions
 or status differ from those observations is invalid evidence, so a failing walk
 edited into a pass is no longer READY under `--accept-agent-reported`.
+
+Receipt evidence fails closed. A receipt with no `evidence_source` is invalid
+("rerun the flow"), not read as executed. Deleting a kept file together with
+its artifact entry no longer skips the comparison: a receipt `ct.py run` wrote
+must keep `output.txt`, and `assertions.json` unless it records that the test
+wrote none, and an agent-reported receipt must keep `observations.json`. The
+exit code in `output.txt` is compared before anything else.
+Every field of the test's own assertions is compared, so `case_ids`,
+`check_ids` or `flag` edited in `result.json` make it invalid; the runner's probe
+assertions and `outcome_checks` are compared with the hashed `probes.json`, and
+its trace-rule assertions and `trace_checks` with the rules rerun against the
+trace in the receipt folder. A receipt whose `assertions.json` is missing must
+record exactly the one failed assertion `ct.py run` writes then (no `outcome`),
+and the exit-code assertion may carry nothing but `expected`, `observed` and
+`passed`. An `exit_code` that is not a whole number (`0.0`, `false`) is invalid
+rather than read as 0, and `loosened_by` edits are caught like `flag`; runner
+probe assertions dropped together with `outcome_checks` are still compared with
+the `probes.json` the runner kept, and runner assertions appended with nothing
+recorded behind them are invalid. `ct.py run` writes the trace rules (with the
+rules hash) and probes it checks into `output.txt` before the test starts, so
+trace-rule or probe results dropped from `result.json` (with `probes.json` and
+its listing deleted too), or a forged rules hash that would skip the
+recompute, make the receipt invalid in the history as well as at the gate.
+Runner trace-rule or probe results (with `trace_checks`, `outcome_checks` or a
+runner `probes.json`) in a receipt whose `output.txt` does not record that the
+runner checked them are invalid too, so appending them to a flow without
+`trace_rules` or probes no longer adds `case_ids` nobody observed. Those
+lines end with one `ct.py run` always writes, `Clickthrough: the test output
+follows`, and count only before it, so a test that prints a runner line itself
+does not back appended runner results. The test's output is appended to
+`output.txt`, and a test that rewrites the runner lines anyway (seeking its
+stdout or opening the file by path) gets them written again and its run
+recorded as a failure that `result.json` must keep; and the gate refuses runner trace-rule
+or probe results for a flow that declares no `trace_rules`, or no probes or
+claims, even with `output.txt` rewritten and rehashed. Receipts recorded before
+`output.txt` carried those lines and that hold runner results are therefore
+invalid evidence: rerun those flows. After checking trace rules, `ct.py run` ends
+`output.txt` with the sha256 of the trace bytes it checked them against (read
+once, so a trace swapped during the check cannot be hashed in place of the one
+checked; `null` when there was no regular file to read) and whether it checked
+the rules at all, and keeps both as `trace_checks.trace_sha256` and
+`trace_checks.checked`. Where the rules were not checked (the rules file
+changed, went missing or was refused during the run), the runner's one "no
+trace rule was checked" failure is the only trace result a receipt may hold,
+even with the rules file put back. A trace file written after a run that wrote none,
+removed, changed or swapped for another file, a folder or a link makes the
+receipt invalid, so a run whose test wrote no trace can no longer be edited
+into a recomputed pass; this also binds a trace whose extension is not hashed
+among the artifacts (`.ndjson`). A trace the test writes as a link is not read:
+it is a failed trace-rule check. Receipts with trace rules recorded before this
+line was written are invalid evidence: rerun those flows.
+A timed-out run's "test command completes within --timeout" failure, which
+`ct.py run` appends first among its own assertions, is accepted only with exit
+code 124.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A

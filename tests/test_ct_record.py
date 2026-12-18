@@ -319,7 +319,9 @@ class RecordTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertTrue(any('no test_file' in e for e in result['errors']), result)
 
-    def test_legacy_unlabeled_executed_receipt_still_validates(self):
+    def test_a_receipt_without_evidence_source_is_invalid_not_executed(self):
+        """A receipt that does not say where its observations came from is not read as executed: ct.py run and
+        ct.py record always write the label, so a receipt without it is invalid evidence and must be rerun."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root, test_file=True)
@@ -327,14 +329,83 @@ class RecordTest(unittest.TestCase):
                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
                             sys.executable, 'clickthrough-tests/F1.py')
             self.assertEqual(out.returncode, 0, out.stderr)
+            code, result = self.gate(root, '--require-ready')
+            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
             path = self.receipt_path(root)
             receipt = json.loads(path.read_text())
             self.assertEqual(receipt['evidence_source'], 'executed')
             del receipt['evidence_source']
             path.write_text(json.dumps(receipt))
             code, result = self.gate(root, '--require-ready')
-            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
-            self.assertEqual(result['evidence_sources'], {'executed': ['F1'], 'agent_reported': []})
+            self.assertNotEqual(code, 0, result)
+            self.assertNotEqual(result['verdict'], 'READY')
+            self.assertTrue(any('result has no evidence_source' in e and 'rerun the flow' in e for e in result['errors']),
+                            result['errors'])
+            self.assertEqual(result['evidence_sources'], {'executed': [], 'agent_reported': []})
+
+    def test_an_agent_reported_receipt_without_evidence_source_is_not_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            del receipt['evidence_source']
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertNotEqual(code, 0, result)
+            self.assertNotEqual(result['verdict'].split(' ')[0], 'READY', result['verdict'])
+            self.assertTrue(any('result has no evidence_source' in e for e in result['errors']), result['errors'])
+
+    def forget_observations(self, root):
+        """Delete observations.json next to the current receipt, its artifact entry and its registry evidence."""
+        result = self.flow(root)['last_run']['result']
+        relative = os.path.join(os.path.dirname(result), 'observations.json')
+        (root / relative).unlink()
+        path = root / result
+        receipt = json.loads(path.read_text())
+        receipt['artifacts'] = [a for a in receipt['artifacts'] if os.path.normpath(a['path']) != relative]
+        path.write_text(json.dumps(receipt))
+        registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+        last = registry['flows'][0]['last_run']
+        last['evidence'] = [p for p in last['evidence'] if os.path.normpath(p) != relative]
+        (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+
+    def test_deleting_observations_json_does_not_hide_an_edited_walk(self):
+        """A failing walk edited into a pass, with observations.json and every mention of it deleted: ct.py record
+        always keeps that copy, so its absence makes the receipt invalid, never READY."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id, passed=False)).returncode, 1)
+            self.forget_observations(root)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            receipt['status'] = 'pass'
+            for a in receipt['assertions']:
+                a.update(passed=True, observed='correct')
+            path.write_text(json.dumps(receipt))
+            registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+            registry['flows'][0]['status'] = 'pass'
+            (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertNotEqual(code, 0, result)
+            self.assertNotEqual(result['verdict'].split(' ')[0], 'READY', result['verdict'])
+            self.assertTrue(any('observations.json is missing from the receipt folder' in e for e in result['errors']),
+                            result['errors'])
+
+    def test_an_honest_walk_is_ready_and_without_its_observations_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 0, result)
+            self.assertTrue(result['verdict'].startswith('READY'), result['verdict'])
+            self.forget_observations(root)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertNotEqual(code, 0, result)
+            self.assertTrue(any('observations.json is missing' in e for e in result['errors']), result['errors'])
 
     def test_product_change_makes_recorded_receipt_stale(self):
         with tempfile.TemporaryDirectory() as tmp:

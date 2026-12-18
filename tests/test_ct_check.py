@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECK = os.path.join(ROOT, "scripts", "ct-check.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json, support_digest
+from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json, support_digest, PROBES_HEADER, RUNNER_END
 _spec = importlib.util.spec_from_file_location("ct_check", CHECK)
 CT = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CT)
@@ -89,9 +89,17 @@ class CheckTest(unittest.TestCase):
                 (root / output).parent.mkdir(parents=True, exist_ok=True)
                 (root / output).write_text("Observed home page\n")
                 last = f.setdefault("last_run", {})
-                last.setdefault("result", ".clickthrough/runs/r1/evidence/" + f["id"] + ".json")
+                last.setdefault("result", ".clickthrough/runs/r1/evidence/" + f["id"] + "/result.json")
                 evidence = [p for p in last.get("evidence", []) if (root / p).is_file()]
-                atomic_json(root / last["result"], {"version": 1, **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["node", f.get("test_file") or "t/none.js"], "exit_code": 0 if f["status"] == "pass" else 1, "assertions": [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}], "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
+                # What ct.py run keeps next to every receipt: the test's assertions.json and output.txt, hashed.
+                folder = os.path.dirname(last["result"])
+                exit_code = 0 if f["status"] == "pass" else 1
+                assertions = [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}]
+                (root / folder).mkdir(parents=True, exist_ok=True)
+                atomic_json(root / folder / "assertions.json", assertions)
+                (root / folder / "output.txt").write_text(f"Observed home page\n\nClickthrough: the command exited with code {exit_code}\n")
+                evidence += [p for p in (folder + "/assertions.json", folder + "/output.txt") if p not in evidence]
+                atomic_json(root / last["result"], {"version": 1, "evidence_source": "executed", **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["node", f.get("test_file") or "t/none.js"], "exit_code": exit_code, "assertions": assertions, "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
             (root / ".clickthrough/flows.yaml").write_text(yaml.safe_dump(registry))
             if approve:
                 approve_fixture(root, registry)
@@ -299,7 +307,7 @@ class CheckTest(unittest.TestCase):
             atomic_json(ct / run_id / "run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id=run_id))
             if receipt:
                 copied = json.loads((ct / "r1/evidence/F1/result.json").read_text())
-                atomic_json(ct / run_id / "evidence/a1/result.json", dict(copied, run_id=run_id, **changes))
+                place_receipt(ct / run_id / "evidence/a1/result.json", dict(copied, run_id=run_id, **changes))
         return mutate
 
     def serious_fix_named(self, run_id, mutate, *extra):
@@ -319,7 +327,7 @@ class CheckTest(unittest.TestCase):
                        recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "open home", "saw": "an error"}],
                        assertions=[{"expected": "home visible", "observed": "error", "passed": False,
                                     "case_ids": ["S1-C1", "G1-C1"]}])
-        atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+        place_receipt(ct / "r0/evidence/a1/result.json", receipt)
 
     def test_a_fix_proven_only_against_a_walked_failure_needs_accept_agent_reported(self):
         code, out = self.serious_fix_named("r1", self.walked_failure_before_the_fix)
@@ -629,10 +637,8 @@ class CheckTest(unittest.TestCase):
             for check in data['checks']:
                 check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
             path.write_text(yaml.safe_dump(data))
-            receipt = root / '.clickthrough/runs/r1/evidence/F1.json'
-            data = json.loads(receipt.read_text())
-            data['assertions'][0]['check_ids'] = list(CATEGORIES)
-            receipt.write_text(json.dumps(data))
+            # As if the test had observed them: assertions.json says the same (edit_receipt).
+            edit_receipt(root, 'F1', lambda data: data['assertions'][0].update(check_ids=list(CATEGORIES)))
         code, out = self.run_check(BASE, mutate=change, extra_args=['--json'])
         result = json.loads(out)
         self.assertEqual((code, result['verdict']), (0, 'READY'), out)
@@ -651,10 +657,8 @@ class CheckTest(unittest.TestCase):
             for check in data['checks']:
                 check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
             path.write_text(yaml.safe_dump(data))
-            receipt = root / '.clickthrough/runs/r1/evidence/F1.json'
-            data = json.loads(receipt.read_text())
-            data['assertions'][0]['check_ids'] = list(CATEGORIES)
-            receipt.write_text(json.dumps(data))
+            # As if the test had observed them: assertions.json says the same (edit_receipt).
+            edit_receipt(root, 'F1', lambda data: data['assertions'][0].update(check_ids=list(CATEGORIES)))
             if drop_plan:
                 self.drop_plan(root)
             else:
@@ -871,13 +875,28 @@ def outcome(verdicts, probes=PROBES, **extra):
 
 
 def set_outcome(record):
+    """Give the F1 receipt the probe results `record`, the way ct.py run writes them: outcome_checks, the same
+    record in probes.json (hashed among the artifacts), one runner assertion per probe that ran, and the line in
+    output.txt, after the Command line, that says the runner ran probes (with the runner's end line)."""
     def mutate(root):
-        path = root / ".clickthrough/runs/r1/evidence/F1.json"
+        path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
         receipt = json.loads(path.read_text())
         if record is None:
             receipt.pop("outcome_checks", None)
         else:
             receipt["outcome_checks"] = record
+            output = path.parent / "output.txt"
+            output.write_text(f"Command: {json.dumps(receipt['command'])}\n{PROBES_HEADER}\n{RUNNER_END}\n" + output.read_text())
+            for entry in receipt["artifacts"]:
+                if Path(entry["path"]).name == "output.txt":
+                    entry["sha256"] = digest(output)
+            kept = path.parent / "probes.json"
+            atomic_json(kept, record)
+            receipt["artifacts"].append({"path": kept.relative_to(root).as_posix(), "sha256": digest(kept)})
+            receipt["assertions"] += [
+                {"expected": f"runner probe {r['id']} ({r['kind']}) backs: {r['backs']}",
+                 "observed": f"{r['verdict']}: fixture", "passed": r["verdict"] == "pass", "source": "runner",
+                 "probe_id": r["id"]} for r in record["probes"] if r["verdict"] != "skipped"]
         path.write_text(json.dumps(receipt))
     return mutate
 
@@ -905,6 +924,22 @@ class ProbeGateTest(unittest.TestCase):
                  "other probes": (dict(outcome({"row": "pass"}), probes_sha256="0" * 64), "probes changed")}
         for name, (record, reason) in cases.items():
             with self.subTest(name):
+                if name in ("error", "proved_nothing"):
+                    # ct.py run records a failed runner assertion for such a probe, so the receipt cannot be a
+                    # pass: the gate reports it as invalid evidence. probe_outcome still refuses it on its own.
+                    with tempfile.TemporaryDirectory() as tmp:
+                        receipt = Path(tmp) / ".clickthrough/runs/r1/evidence/F1/result.json"
+                        receipt.parent.mkdir(parents=True)
+                        receipt.write_text(json.dumps({"version": 1, "evidence_source": "executed", "status": "pass",
+                                                       "outcome_checks": record}))
+                        flow = dict(probed()["flows"][0], last_run={"result": str(receipt.relative_to(tmp))})
+                        found, _ = CT.probe_outcome(Path(tmp), flow)
+                        self.assertIn(reason, found or "")
+                    code, result = self.check(probed(), set_outcome(record))
+                    self.assertNotEqual((code, result["verdict"]), (0, "READY"), result)
+                    self.assertTrue(any("runner probe assertion" in e or "failed assertions" in e
+                                        for e in result["errors"]), result["errors"])
+                    continue
                 code, result = self.check(probed(), set_outcome(record))
                 self.assertEqual(code, 2, result)
                 self.assertTrue(result["verdict"].startswith("CANNOT TELL (runner probes did not run or did not pass: F1"),
@@ -920,10 +955,10 @@ class ProbeGateTest(unittest.TestCase):
     def test_agent_reported_pass_of_a_probed_flow_is_not_verified(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            receipt = root / ".clickthrough/runs/r1/evidence/F1.json"
+            receipt = root / ".clickthrough/runs/r1/evidence/F1/result.json"
             receipt.parent.mkdir(parents=True)
             receipt.write_text(json.dumps({"version": 1, "evidence_source": "agent_reported", "status": "pass"}))
-            flow = dict(probed()["flows"][0], last_run={"result": ".clickthrough/runs/r1/evidence/F1.json"})
+            flow = dict(probed()["flows"][0], last_run={"result": ".clickthrough/runs/r1/evidence/F1/result.json"})
             self.assertEqual(CT.probe_outcome(root, flow), ("agent-reported pass: no runner probe ran", []))
 
     def test_probes_are_validated_at_the_flows_stage(self):
@@ -950,12 +985,38 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def place_receipt(path, receipt):
+    """Write a fixture receipt at path (result.json in its own attempt folder) with what ct.py run or ct.py record
+    keeps next to it: assertions.json and output.txt, or observations.json, hashed among its artifacts. Entries of
+    those files copied from another receipt's folder are dropped."""
+    path = Path(path)
+    folder = path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    root = next(p for p in path.parents if p.name == ".clickthrough").parent
+    kept = ("assertions.json", "output.txt", "observations.json")
+    artifacts = [a for a in receipt.get("artifacts") or [] if Path(a["path"]).name not in kept]
+    if receipt.get("evidence_source") == "agent_reported":
+        written = {folder / "observations.json": json.dumps({"steps": receipt.get("steps"),
+                                                             "assertions": receipt.get("assertions")})}
+    else:
+        written = {folder / "assertions.json": json.dumps(receipt.get("assertions")),
+                   folder / "output.txt": f"output\n\nClickthrough: the command exited with code {receipt.get('exit_code')}\n"}
+    for file, text in written.items():
+        file.write_text(text)
+        artifacts.append({"path": file.relative_to(root).as_posix(), "sha256": digest(file)})
+    atomic_json(path, dict(receipt, artifacts=artifacts))
+
+
 def edit_receipt(root, flow_id, change):
-    """Rewrite one fixture receipt in place (fixture receipts are named after their flow)."""
-    path = root / f".clickthrough/runs/r1/evidence/{flow_id}.json"
+    """Rewrite one fixture receipt in place (fixture receipts are in a folder named after their flow), as if its
+    run had recorded the changed receipt: the files kept next to it are written to match (place_receipt)."""
+    path = root / f".clickthrough/runs/r1/evidence/{flow_id}/result.json"
     receipt = json.loads(path.read_text())
     change(receipt)
-    path.write_text(json.dumps(receipt))
+    if not isinstance(receipt.get("assertions"), list):
+        path.write_text(json.dumps(receipt))  # a malformed receipt: nothing to keep next to it
+        return
+    place_receipt(path, receipt)
 
 
 class MalformedReceiptTest(unittest.TestCase):
@@ -978,7 +1039,7 @@ class MalformedReceiptTest(unittest.TestCase):
 
     def test_malformed_receipts_are_errors_not_crashes(self):
         def unreadable(root):
-            (root / ".clickthrough/runs/r1/evidence/F1.json").write_text("[1, 2]")
+            (root / ".clickthrough/runs/r1/evidence/F1/result.json").write_text("[1, 2]")
         for name, mutate in (("assertions is a number", lambda root: edit_receipt(root, "F1", lambda r: r.update(assertions=5))),
                              ("assertions is an object", lambda root: edit_receipt(root, "F1", lambda r: r.update(assertions={"a": 1}))),
                              ("receipt is a list", unreadable)):
@@ -1396,6 +1457,15 @@ class FixedBugRegressionTest(unittest.TestCase):
         code, out = self.run_check(reg, bugs=[self.ran(flows=["F2"])])
         self.assertIn("ERROR bug B001: fixed, but has no regression test (F2 test file does not exist: t/gone.test.js)", out)
 
+    def test_a_fixed_bugs_test_file_that_is_a_folder_is_a_gap(self):
+        # N6 final repair 2: the check reads the name through the shared resolver, and still needs a file there.
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="untested", test_file="t/dir"))
+        reg["flows"][-1].pop("last_run")
+        code, out = self.run_check(reg, bugs=[self.ran(flows=["F2"])], files=("README.md", "t/F1.test.js", "t/dir/x"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B001: fixed, but has no regression test (F2 test file does not exist: t/dir)", out)
+
     def test_the_same_gaps_are_only_a_warning_for_a_bug_that_was_read_or_traced(self):
         code, out = self.run_check(BASE, bugs=[bug("B001", flows=[], **self.FIXED)], extra_args=("--require-ready",))
         self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
@@ -1483,7 +1553,7 @@ def earlier_failure(flow_id="F1", run_id="r0", attempt="a1", **changes):
         receipt.update(run_id=run_id, status="fail", exit_code=1, recorded_at="2025-12-31T00:00:00Z",
                        assertions=copy.deepcopy(FAILED_ASSERTIONS))
         receipt.update(changes)
-        atomic_json(ct / run_id / f"evidence/{attempt}/result.json", receipt)
+        place_receipt(ct / run_id / f"evidence/{attempt}/result.json", receipt)
     return mutate
 
 
@@ -1537,7 +1607,7 @@ class FlakyGateTest(unittest.TestCase):
             atomic_json(ct / "r2/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r2"))
             for attempt in ("a1", "a2", "a3"):
                 receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
-                atomic_json(ct / f"r2/evidence/{attempt}/result.json", dict(receipt, run_id="r2"))
+                place_receipt(ct / f"r2/evidence/{attempt}/result.json", dict(receipt, run_id="r2"))
         code, data = self.check(history_registry(), both(earlier_failure(), passed_again))
         self.assertEqual(code, 2, data)
         self.assertTrue(data["verdict"].startswith("CANNOT TELL (flaky"), data["verdict"])
@@ -1805,7 +1875,7 @@ def later_run(test_file=TEST, content=None, status="pass", run_id="r2", recorded
         flow["last_run"].update(run_id=run_id, result=f".clickthrough/runs/{run_id}/evidence/F1/result.json")
         receipt["flow_sha256"] = flow_digest(flow)
         receipt["test_support_sha256"] = support_digest(root, registry)
-        atomic_json(ct / run_id / "evidence/F1/result.json", receipt)
+        place_receipt(ct / run_id / "evidence/F1/result.json", receipt)
         path.write_text(yaml.safe_dump(registry))
     return mutate
 
@@ -2103,7 +2173,7 @@ class LowerPriorityFailureTest(unittest.TestCase):
             receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
             receipt.update(run_id="r0", flow_id="F9", status="fail", exit_code=1, recorded_at="2025-12-31T00:00:00Z",
                            assertions=copy.deepcopy(FAILED_ASSERTIONS), product_sha256="0" * 64)
-            atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+            place_receipt(ct / "r0/evidence/a1/result.json", receipt)
         code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=renamed,
                                    extra_args=("--json", "--require-ready"))
         data = json.loads(out)
@@ -2689,7 +2759,7 @@ class FixProofHowKnownTest(unittest.TestCase):
             receipt.update(run_id="r0", product_sha256="0" * 64, status="fail", evidence_source="agent_reported",
                            recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "x", "saw": "an error"}],
                            assertions=copy.deepcopy(FAILED_ASSERTIONS))
-            atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+            place_receipt(ct / "r0/evidence/a1/result.json", receipt)  # with its hashed observations.json
         for flows in (["F1", "F2"], ["F2", "F1"]):
             with self.subTest(flows=flows):
                 code, out = self.run_check(reg, bugs=[fixed_bug(flows=flows)],
@@ -3147,7 +3217,8 @@ def walked_failure_of_f1(root):
     receipt.update(run_id="r0", product_sha256="0" * 64, status="fail", evidence_source="agent_reported",
                    recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "x", "saw": "an error"}],
                    assertions=copy.deepcopy(FAILED_ASSERTIONS))
-    atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+    # With the hashed observations.json ct.py record keeps, without which an agent-reported receipt is invalid.
+    place_receipt(ct / "r0/evidence/a1/result.json", receipt)
 
 
 class FoundByRunningRecordsTest(unittest.TestCase):

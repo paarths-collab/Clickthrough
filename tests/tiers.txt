@@ -27,6 +27,7 @@ fast test_ct_new_run
 fast test_ct_pairs
 fast test_ct_prune
 fast test_ct_quick
+fast test_named_paths
 fast test_ct_receipt_binding
 fast test_ct_run_quick_binding
 fast test_ct_signals
@@ -80,7 +81,10 @@ slow test_ct_mcp_one
 slow test_ct_mutate
 slow test_ct_parallel
 slow test_ct_probe
+slow test_ct_receipt_fail_closed
 slow test_ct_record
+slow test_ct_redaction_corpus
+slow test_ct_redaction_never_worse
 slow test_ct_repeat
 slow test_ct_review
 slow test_ct_review_gate
@@ -88,6 +92,7 @@ slow test_ct_run_all
 slow test_ct_run_receipt
 slow test_ct_trace
 slow test_ct_video
+slow test_ct_trace_file_after_run
 slow test_integrations
 slow test_run_cohort
 slow test_score_run
@@ -95,6 +100,7 @@ fast test_ct_requirements
 fast test_ct_complaint
 slow test_ct_env_accounts
 slow test_ct_env_clock
+slow test_ct_env_prod_guard
 slow test_ct_env_prove
 slow test_ct_env_snapshot
 fast test_ct_changes

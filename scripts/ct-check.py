@@ -23,7 +23,7 @@ import builtins
 import ct_traffic
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
                      trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
-                     executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
+                     executed_failures, item_pattern, load_review, local_file, match_pattern, named_problem, runner_problem, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns,
                      imports_text_problem, test_imports)
 import hashlib
@@ -123,13 +123,24 @@ def load_cards(root, registry):
     return cards, problems
 
 
-def inventory_digest(items, diagnostics):
-    """(items_sha256, items_count) of a saved inventory, computed as ct-inventory.py --json does."""
+def inventory_module():
+    """ct-inventory.py, next to this script."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("ct_inventory", str(Path(__file__).with_name("ct-inventory.py")))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.items_digest(items, diagnostics)
+    return module
+
+
+def inventory_digest(items, diagnostics):
+    """(items_sha256, items_count) of a saved inventory, computed as ct-inventory.py --json does."""
+    return inventory_module().items_digest(items, diagnostics)
+
+
+def inventory_scanner_differs(doc):
+    """True when `doc`, an inventory ct-inventory.py --json wrote (it carries `version`), was written by
+    another version of the scanner than the one next to this script: a newer scan may find routes it missed."""
+    return ("version" in doc or "items_sha256" in doc) and doc.get("scanner_sha256") != inventory_module().scanner_sha256()
 
 
 def load_approvals(root):
@@ -340,7 +351,9 @@ def probe_outcome(root, flow):
         return "its receipt cannot be read", []
     if not isinstance(receipt, dict):
         return "its receipt cannot be read", []
-    if receipt.get("evidence_source", "executed") == AGENT_REPORTED:
+    if "evidence_source" not in receipt:
+        return "its receipt has no evidence_source; rerun the flow with ct.py run", []
+    if receipt.get("evidence_source") != EXECUTED:
         return "agent-reported pass: no runner probe ran", []
     checks = receipt.get("outcome_checks")
     if not isinstance(checks, dict) or checks.get("checked_by") != "runner" or not isinstance(checks.get("probes"), list):
@@ -1098,11 +1111,13 @@ def main():
             if sid not in p0_surfaces or s.get("type") not in deep_types or s.get("excluded"):
                 continue
             path = s.get("cases")
+            unreadable = named_problem(root, path) if path else None
             if not path:
                 shallow.append(sid)
-            elif not os.path.exists(os.path.join(root, str(path))):
+            elif unreadable:
                 shallow.append(sid)
-                warn(f"{sid}: cases file does not exist: {path}")
+                warn(f"{sid}: cases file does not exist: {path}" if unreadable == "missing"
+                     else f"{sid}: cases file cannot be read inside the project: {unreadable}")
         if shallow:
             listing = ", ".join(str(x) for x in shallow[:20]) + (" ..." if len(shallow) > 20 else "")
             warn(f"{len(shallow)} P0 components have no `cases` file yet (ct-cases): {listing}")
@@ -1115,10 +1130,12 @@ def main():
                 continue  # partial audits may be reported but cannot pass the release gate
             if not test_file and f.get("status") in ("pass", "fail") and receipt_source(root, f) == AGENT_REPORTED:
                 continue  # a recorded walk has no test; its receipt is checked below
+            unreadable = (named_problem(root, test_file) or runner_problem(root, test_file)) if test_file else None
             if not test_file:
                 err(f"{f.get('id')}: {f.get('status')} but no test_file")
-            elif not os.path.exists(os.path.join(root, test_file)):
-                err(f"{f.get('id')}: test file does not exist: {test_file}")
+            elif unreadable:
+                err(f"{f.get('id')}: test file does not exist: {test_file}" if unreadable == "missing"
+                    else f"{f.get('id')}: test file cannot be read inside the project: {unreadable}")
 
     # ---- results ----------------------------------------------------------
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
@@ -1505,10 +1522,13 @@ def main():
                     kept = [by_flow[fid] for fid in b.get("flows") or [] if fid in by_flow]
                     gaps = [] if b.get("flows") else ["it lists no flow"]
                     for f in kept:
+                        # A fixed bug's test must be a file (a folder is a gap), read as the gate reads it.
+                        unreadable = named_problem(root, f["test_file"], need_file=True) if f.get("test_file") else None
                         if not f.get("test_file"):
                             gaps.append(f"{f.get('id')} has no test_file")
-                        elif not os.path.isfile(os.path.join(root, f["test_file"])):
-                            gaps.append(f"{f.get('id')} test file does not exist: {f['test_file']}")
+                        elif unreadable:
+                            gaps.append(f"{f.get('id')} test file does not exist: {f['test_file']}" if unreadable == "missing"
+                                        else f"{f.get('id')} test file cannot be read inside the project: {unreadable}")
                     if gaps and not (severity_of(b) in ("critical", "high") and not b.get("flows")):
                         # A bug only read or traced had no test before the fix, so there it is a warning.
                         (err if b.get("how_known") == "ran" else warn)(
@@ -1653,11 +1673,13 @@ def main():
             if gid not in p0_goal_ids:
                 continue
             card = g.get("cases")
+            unreadable = named_problem(root, card) if card else None
             if not card:
                 err(f"goal {gid} ({g.get('title')}): P0 workflow has no workflow card; map it "
                     "(ct-catalog section 3) before testing")
-            elif not os.path.exists(os.path.join(root, str(card))):
-                err(f"goal {gid}: workflow card does not exist: {card}")
+            elif unreadable:
+                err(f"goal {gid}: workflow card does not exist: {card}" if unreadable == "missing"
+                    else f"goal {gid}: workflow card cannot be read inside the project: {unreadable}")
 
     # ---- coverage against the code map ----------------------------------
     uncovered = []
@@ -1681,6 +1703,10 @@ def main():
                         "`git add --renormalize .` and commit, check every file out again with no uncommitted "
                         "changes (`git rm --cached -r -q . && git reset --hard`), then regenerate and reconcile the "
                         "inventory once and rerun the flows)")
+                elif inventory_scanner_differs(inventory_doc):
+                    err("inventory was generated by another version of ct-inventory.py, which may miss entry points "
+                        "this one finds; regenerate it with ct-inventory.py --json --out .clickthrough/inventory.json, "
+                        "then reconcile any changed entry points and record the review again")
                 missing = ct_traffic.unrecorded(root, inventory_doc)
                 if missing:
                     # Captured traffic is a source of entry points like the code (docs/api-from-traffic.md).

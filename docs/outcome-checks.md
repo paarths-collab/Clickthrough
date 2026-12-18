@@ -109,6 +109,28 @@ every other artifact) and adds to the receipt:
 A skipped probe adds no assertion, so the test's own result stands, but the
 release gate does not count the flow as verified (see below).
 
+The gate and `ct-history.py` compare the receipt with `probes.json`:
+`outcome_checks` must equal it, and there must be one runner assertion per
+probe that ran, in order, whose `probe_id`, pass and verdict match it. A
+`result.json` whose probe verdicts or probe assertions were edited, or whose
+folder no longer has the listed `probes.json`, is invalid evidence, never a
+pass. Deleting the probe assertions and `outcome_checks` from `result.json`
+while the runner's `probes.json` is still in the folder is invalid as well, and
+so is deleting `probes.json` and its listing too: `output.txt` (hashed) records
+that the runner ran probes, in a line written before the test starts (receipts
+recorded before that line existed are refused for this only by the gate's
+check of the flow's current receipt). Without that line no probe result counts:
+probe assertions, `outcome_checks` or a runner `probes.json` added to a receipt
+whose `output.txt` does not record that probes ran make it invalid evidence,
+even when the added `probes.json` is listed with its hash. The line counts only
+when the runner's end line (`Clickthrough: the test output follows`) follows
+it, so a test that prints it itself does not count, and a test that rewrites
+the runner's lines in `output.txt` (its stdout) gets them written again and its
+run recorded as a failure (`docs/runner.md`). The gate also refuses
+probe results for a flow that declares no probes or claims, even with
+`output.txt` rewritten and rehashed. Rewriting `probes.json` and its hash as
+well, for a flow that has probes, is not detected here.
+
 A test that writes an assertion with `"source": "runner"` is refused: its run is
 recorded as a failure.
 

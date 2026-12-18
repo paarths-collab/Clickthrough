@@ -37,6 +37,7 @@ _no_bytecode_in_project(sys.argv[1:])
 import argparse
 import atexit
 import contextlib
+import hashlib
 import signal
 from datetime import datetime, timezone
 import json
@@ -52,11 +53,14 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
+                         document_unredacted, unredacted, resolve_named, runner_problem, command_dotdot_problem, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
-                         not_evidence_problem, video_links, adopted_wrapper)
+                         not_evidence_problem, video_links, adopted_wrapper,
+                         runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION,
+                         trace_read_line)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -395,6 +399,8 @@ def main():
                              'out by default, and one without a confirmed blur is never copied')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
+    export.add_argument('--keep-personal-data', action='store_true', help='leave email addresses and phone numbers '
+                        'as they are (by default they are masked like secrets)')
     for sub in subs.choices.values():
         # Accepted after the command too (before `--` for run); left unset there, the top-level value stands.
         sub.add_argument('--project', default=argparse.SUPPRESS, help='project root, as before the command')
@@ -491,14 +497,20 @@ def main():
         if source == destination or destination.exists():
             raise ValueError('export destination must be a new file')
         original = source.read_text(encoding='utf-8')
-        keys = tuple(k.lower() for k in args.redact_key)
-        if source.suffix == '.json':
-            output = json.dumps(redact(json.loads(original), keys, args.redact_pattern), indent=2)
-        elif source.suffix == '.jsonl':
-            output = '\n'.join(json.dumps(redact(json.loads(line), keys, args.redact_pattern)) for line in original.splitlines() if line.strip())
+        keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
+        suffix = source.suffix.lower()
+        if suffix == '.json':
+            data = redact_document(json.loads(original), keys, args.redact_pattern, personal)
+            output = json.dumps(data, indent=2)
+        elif suffix == '.jsonl':
+            data = redact_document([json.loads(line) for line in original.splitlines() if line.strip()],
+                                   keys, args.redact_pattern, personal)
+            output = '\n'.join(json.dumps(record) for record in data)
         else:
-            output = redact(original, keys, args.redact_pattern)
-        if SECRET_TEXT.search(output):
+            data, output = None, redact(original, keys, args.redact_pattern, personal)
+        # Searched again as written and, for JSON, with its strings read together (a key split across values,
+        # a token cut between records, a private key whose lines are dict keys).
+        if unredacted(output, personal) or (data is not None and document_unredacted(data, personal)):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:
@@ -515,6 +527,9 @@ def main():
                          f'ct.py run --flow {args.flow} ... -- python3 clickthrough-tests/{args.flow}.py')
     if args.timeout <= 0:
         raise ValueError('--timeout must be a positive number of seconds')
+    if command_dotdot_problem(root, command):
+        # The runner would read the word as text, the gate through the link: refused before anything runs.
+        raise ValueError(f'{args.flow}: nothing was run: {command_dotdot_problem(root, command)}')
     preflight(root, registry, args)
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:
@@ -573,6 +588,8 @@ def main():
         if trace_rules_problem(flow):
             raise ValueError(trace_rules_problem(flow))
         rules_hash = digest(local_file(root, trace_spec['rules']))
+    if runner_problem(root, flow.get('test_file')):
+        raise ValueError(f"{flow.get('id')}: test_file {flow.get('test_file')}: {runner_problem(root, flow.get('test_file'))}")
     test = local_file(root, flow.get('test_file'))
     test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
@@ -655,16 +672,22 @@ def main():
         # Before the test: each probe's expected state must be absent, or it proves nothing.
         before = ct_probe.run_phase(root, probes, 'before') if probes else {}
         output = attempt / 'output.txt'
-        stream = output.open('w')
+        # Appending: the test's writes to its stdout land after the runner's lines even if it seeks back to the
+        # start (keep_runner_lines checks the file afterwards, for a test that opens it by path).
+        stream = output.open('a')
     except BaseException:
         if isolation:
             isolation.close()  # the private TMPDIR is removed on every path
         raise
     timed_out = False
+    command_line = 'Command: ' + json.dumps(command) + '\n'
+    runner_lines = command_line + runner_checks_header(trace_spec, rules_hash, probes)
     with stream:
         process = None
         try:
-            stream.write('Command: ' + json.dumps(command) + '\n')
+            # What the runner itself checks after the test, in the hashed transcript before the test writes to it,
+            # so a receipt whose runner results were dropped or edited shows (ct_core.runner_checks_declared).
+            stream.write(runner_lines)
             stream.flush()
             # Held while starting, so a stop cannot land after the test started but
             # before `process` names it; the test itself starts with signals unblocked.
@@ -711,6 +734,10 @@ def main():
                 isolation.close()
         # The exit code in the hashed transcript too, so an edit of result.json alone shows.
         stream.write(f'\nClickthrough: the command exited with code {code}\n')
+    # The runner's lines must still open output.txt: a test that rewrote them (to claim checks the runner did not
+    # run, or to hide ones it did) gets them written again, and its run is a recorded failure.
+    rewritten, kept_lines = keep_runner_lines(
+        output, runner_lines, command_line + runner_checks_header(trace_spec, rules_hash, probes, rewritten=True))
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
@@ -752,12 +779,27 @@ def main():
     if trace_spec is not None:
         checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
         assertions = assertions + checked
+        # The hash of the very bytes the rules were checked against (None: no regular file to read), and whether
+        # the rules were checked at all, recorded last in the hashed output.txt as in trace_checks: a trace written,
+        # removed or changed after the run no longer matches it, and a check the runner could not run cannot be
+        # replaced by recomputed results (ct_core.runner_assertions_problem).
+        trace_line = trace_read_line(trace_spec['file'], trace_checks['trace_sha256'],
+                                     trace_checks['checked']).encode('utf-8')
+        with output.open('ab') as stream:
+            stream.write(trace_line)
+    else:
+        trace_line = b''
     outcome = None
-    if probes and (probes['probes'] or probes['claims']):
+    if runner_probes_planned(probes):
         # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
         checked, outcome = ct_probe.conclude(probes, before, after)
         assertions = assertions + checked
         atomic_json(attempt / 'probes.json', outcome)
+    if rewritten:
+        print('Clickthrough: the test rewrote the runner lines at the start of output.txt (its stdout); they were '
+              'written again and the run is recorded as a failure. A test must only append to its output',
+              file=sys.stderr)
+        assertions = assertions + [dict(REWRITTEN_ASSERTION)]
     status = 'pass' if code == 0 and all(a['passed'] for a in assertions) else 'fail'
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})
@@ -773,6 +815,13 @@ def main():
     paths.update(str(p.relative_to(root)) for p in attempt.rglob('*')
                  if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES and p.stat().st_size)
     artifacts = hash_artifacts(root, paths)
+    # What was hashed must be what was checked: a process the test left outside its group could rewrite output.txt
+    # between the check above and the hashing.
+    kept = output.read_bytes()
+    if not kept.startswith(kept_lines) or not kept.endswith(trace_line) or not any(
+            a['path'] == str(output.relative_to(root)) and a['sha256'] == hashlib.sha256(kept).hexdigest()
+            for a in artifacts):
+        raise ValueError('output.txt changed while ct.py run hashed it; evidence retained, result not accepted')
     # Each video with the timeline that places the steps in it (docs/video.md), both hashed above. Evidence only:
     # the status is decided by the exit code and the assertions before this, and nothing reads it from a video.
     videos = video_links(root, attempt, {a['path'] for a in artifacts})
@@ -867,10 +916,16 @@ def other_test_file(root, registry, flow, command):
             return (root / value).resolve() if isinstance(value, str) and value else None
         except (OSError, RuntimeError, ValueError):
             return None
-    own = resolved(flow.get('test_file'))
+
+    def named(value):   # a registry name: read as every other part of the audit reads it (resolve_named)
+        try:
+            return Path(resolve_named(root, value).path)
+        except ValueError:
+            return None
+    own = named(flow.get('test_file'))
     others = {}
     for item in registry.get('flows') or []:
-        path = resolved(item.get('test_file')) if isinstance(item, dict) else None
+        path = named(item.get('test_file')) if isinstance(item, dict) else None
         if path is not None and path != own and path.is_file():
             others[path] = item['test_file']
     for arg in command:
@@ -1000,7 +1055,7 @@ def export_browser_run(root, args):
     if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
         raise ValueError('summary.json is not a quick-check summary (no flows list)')
     from ct_quick import describe_step
-    keys = tuple(k.lower() for k in args.redact_key)
+    keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
@@ -1056,7 +1111,7 @@ def export_browser_run(root, args):
             text = PATH_TAIL.sub('<local path>', text)
         for token, route in kept.items():
             text = text.replace(token, route)
-        return redact(text, keys, args.redact_pattern)
+        return redact(text, keys, args.redact_pattern, personal)
 
     def masked(step):
         """The step as configured, without the text that was typed into the page."""
@@ -1137,7 +1192,9 @@ def export_browser_run(root, args):
     lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
               'text typed into the page is shown as <entered text>.']
     output = '\n'.join(lines)
-    if SECRET_TEXT.search(output):
+    # Each line is checked alone: every value was cleaned onto one line, and read together a word ending one
+    # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token.
+    if any(unredacted(line, personal) for line in output.splitlines()):
         raise ValueError('secret signature remains after redaction')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:
