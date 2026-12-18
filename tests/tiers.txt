@@ -9,6 +9,7 @@
 # With no option, scripts/verify runs both tiers. Re-time before moving a module.
 fast test_benchmark_workflow
 fast test_collect_run
+fast test_ct_api_traffic
 fast test_ct_approve
 fast test_ct_approve_list
 fast test_ct_cli

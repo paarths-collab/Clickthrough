@@ -48,8 +48,10 @@ number of entries per kind; run it only after the reviewer went through the
 inventory, its scan limits and the runtime and docs. `items_sha256` and
 `items_count` record exactly which entries the reviewer saw (any entry added,
 removed or renamed gives a different digest); `list` compares them with the
-current inventory. The inventory must be current (regenerate it first); only the
-`inventory_review` value in flows.yaml changes.
+current inventory. The inventory must be current (regenerate it first): the
+product unchanged since it was generated, and no entry point in the traffic
+captured under .clickthrough/runs/ that it does not list (docs/api-from-traffic.md);
+only the `inventory_review` value in flows.yaml changes.
 
 `test` pins the sha256 of a flow's test file as it is now. ct-check.py needs
 it when the regression test of a fixed critical or high bug changed (or the
@@ -79,6 +81,7 @@ _spec.loader.exec_module(check)
 yaml = check.yaml
 # The comment-keeping, parse-verified text edit of flows.yaml (ct_core.save_result_in_place)
 # only edits flows, so the case edit below reuses its helpers rather than copying them.
+import ct_traffic  # noqa: E402
 from ct_core import UnsafeEdit, _inline, _node_end, content_digest, content_digests, identity, support_digest, test_imports  # noqa: E402  (ct-check already put scripts/ on sys.path)
 
 
@@ -298,6 +301,10 @@ def approve_inventory(root, path, by, on, notes):
     if doc.get("product_sha256") != identity(root)["product_sha256"]:
         raise ValueError(".clickthrough/inventory.json is stale: regenerate it with ct-inventory.py --json "
                          "--out .clickthrough/inventory.json, review the new list, then record the review")
+    missing = ct_traffic.unrecorded(root, doc)
+    if missing:
+        raise ValueError(".clickthrough/inventory.json is stale: " + ct_traffic.stale_message(missing)
+                         + ", review the new list, then record the review")
     if doc.get("items_sha256") != items_sha256:
         raise ValueError(".clickthrough/inventory.json has no matching items_sha256: regenerate it with this "
                          "version of ct-inventory.py")
@@ -447,7 +454,7 @@ def inventory_review_status(root, registry):
     try:
         with open(os.path.join(root, ".clickthrough", "inventory.json"), encoding="utf-8") as handle:
             doc = json.load(handle)
-        if doc.get("product_sha256") != identity(root)["product_sha256"]:
+        if doc.get("product_sha256") != identity(root)["product_sha256"] or ct_traffic.unrecorded(root, doc):
             return {**out, "status": "inventory_out_of_date"}
         if review.get("items_sha256"):
             digest, count = load_inventory_module().items_digest(doc["items"], doc.get("diagnostics") or [])

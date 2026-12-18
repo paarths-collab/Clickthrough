@@ -39,6 +39,30 @@ Without Node.js the explore tools are absent and `doctor` says why. Without
 `mcp.yaml` the server is the read-only v2.0 server. Not live-tested in Codex or
 Cursor.
 
+The API seen in captured traffic ([docs/api-from-traffic.md](docs/api-from-traffic.md)).
+The HAR files of the runs (`.clickthrough/runs/`) and any given with
+`ct-inventory.py --har FILE` become endpoints: method and path with ids, UUIDs,
+numbers and dates as `{param}`, the statuses seen and the query parameter
+names (no values). Static files, CORS preflights and other hosts are left out
+and counted. The inventory lists them as `source: observed` items next to the
+static scan and reports the differences both ways: seen at runtime but not found
+by the scanner, and found by the scanner but never exercised. They count in
+`items_sha256`; a run that shows an entry point the saved inventory does not list
+makes it out of date for `ct-check.py` and `ct-approve.py`, and once regenerated
+the recorded inventory review is stale, as with a new static route. `ct-api.py`
+(`clickthrough api`) lists the endpoints and `--openapi FILE` exports them as an
+OpenAPI 3.1 document. Nothing is fetched.
+
+Upgrading with HAR files already under `.clickthrough/runs/`: they are read
+from now on, with no option to skip them. The next `ct-check.py` reports the
+inventory as stale until it is regenerated; the regenerated inventory lists the
+observed endpoints, so the recorded inventory review is no longer current and
+each observed endpoint needs a surface `covers` pattern. An endpoint both
+scanned and observed is listed twice (`GET /api/orders/:id` from the code,
+`GET /api/orders/{param}` observed) and needs a pattern for each form. The host
+choice (`--host`, or the default) is recorded in the inventory's `traffic`
+section and reused by the staleness check.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted
