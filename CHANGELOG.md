@@ -1,5 +1,23 @@
 # Changes
 
+## Unreleased (2.1)
+
+Clickthrough is an installable Python package, `clickthrough` 2.1.0.dev0
+(built and installed locally; not published). It ships the pack
+(`install.sh`, `scripts/`, `skills/`, `templates/`, `hooks/`, `sandbox/`,
+`integrations/`) and one command: `clickthrough init` installs into a project
+through the same installer as `install.sh`, with the same backups and symlink
+refusals and the same files. `clickthrough mcp` starts the MCP server over
+stdio. `doctor`, `check`, `run` and `version` are subcommands too, and every
+`ct-*` tool is `clickthrough <tool>`. It works with pip, pipx and uvx; the
+`browser` extra adds the pinned Playwright. The build backend uses only the
+standard library, so building needs no download, and it ships only
+git-tracked files: an untracked `.env` or scratch file in a clone stays out,
+and in a git checkout a missing or failing git (for example "dubious
+ownership") stops the build instead of shipping every file.
+`install.sh` is unchanged.
+See [docs/package.md](docs/package.md).
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted
