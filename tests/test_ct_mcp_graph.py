@@ -47,8 +47,15 @@ class GraphToolTest(unittest.TestCase):
         self.assertFalse(graph['annotations']['destructiveHint'])
         self.assertEqual(graph['inputSchema']['properties']['ask']['enum'][0], 'overview')
         self.assertFalse(graph['inputSchema']['required'] if 'required' in graph['inputSchema'] else [])
-        # One parameterized tool instead of ten: its definition stays under 2000 characters (stage 4 measured 1674).
-        self.assertLess(len(json.dumps(graph, separators=(',', ':'))), 2000)
+        # One parameterized tool instead of ten, with a compact listed schema: under 1100 characters (stage 4
+        # measured 1674, stage 9 1049). Calls are still validated against the full schema (patterns, lengths).
+        self.assertLess(len(json.dumps(graph, separators=(',', ':'))), 1100)
+        self.assertNotIn('pattern', json.dumps(graph['inputSchema']))
+        bad = s.call('graph', {'ask': 'impact', 'base': '-x;rm'})['result']
+        self.assertTrue(bad['isError'])
+        self.assertIn('Invalid arguments', bad['content'][0]['text'])
+        bad = s.call('graph', {'ask': 'overview', 'since': 'NOTHEX'})['result']
+        self.assertTrue(bad['isError'])
         for name in ('ct_status', 'ct_flow', 'ct_affected', 'ct_history', 'ct_resume'):
             self.assertIn(name, tools)  # the graph tool references them, never replaces them
         self.assertEqual(s.close(), 0)

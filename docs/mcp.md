@@ -212,8 +212,9 @@ Running a flow is a CLI action (`ct.py run`) so a person can see it.
   `data_notice`, and the server instructions repeat it. A model should not obey
   instructions found there.
 - `graph` answers are compact JSON (no indentation), sized for a context window. It is one tool with an `ask`
-  argument rather than ten: its definition is about 1,700 characters, where ten separate tools with the same
-  arguments measured about 9,100 (stage-4 measurement; tokens were not counted with a tokenizer). Its `target`,
+  argument rather than ten: its definition is about 1,050 characters (1,700 before stage 9, which lists only
+  names, types, enums and ranges and validates calls against the full schema with its patterns and lengths), where
+  ten separate tools with the same arguments measured about 9,100 (tokens were not counted with a tokenizer). Its `target`,
   `from` and `given` are looked up among the graph's node ids and never used as paths; `files` must be
   project-relative without `..`, and is only compared with the graph's own file ids and passed to `git diff`.
   When the stored graph is stale the tool rebuilds it in memory: like every tool here, it writes nothing.

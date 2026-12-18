@@ -376,7 +376,7 @@ FLOW_ID = {'type': 'string', 'minLength': 1, 'maxLength': 128,
 
 GRAPH_SCHEMA = {
     'ask': {'type': 'string', 'enum': GRAPH_ASKS},
-    'target': {'type': 'string', 'maxLength': 200, 'description': 'F4, R12, POST /api/x, /cart or an id'},
+    'target': {'type': 'string', 'maxLength': 200},
     'from': {'type': 'string', 'maxLength': 200},
     'base': {'type': 'string', 'maxLength': 200, 'pattern': REF_PATTERN, 'description': 'impact: Git ref'},
     'files': {'type': 'array', 'maxItems': 50, 'items': {'type': 'string', 'maxLength': 300, 'pattern': PATH_PATTERN}},
@@ -426,17 +426,32 @@ TOOLS = {
                    schema({'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 128, 'pattern': ID_PATTERN,
                                       'description': 'A run id from .clickthrough/runs. Omit for the current run.'}})),
     'graph': (tool_graph, 'Product graph answers',
-              'Small answers from the product graph; ask before reading inventory, flows.yaml or receipts. ask: overview, '
-              'path_to, impact (what a change affects; first test), untested, explain (first broken link), dependencies, '
-              'api, changes, evidence, next, diagnose (why flows failed), resume (new session). Discovery, not proof: '
-              'only ct_check decides READY. blockers, warnings and '
-              'uncertainty are never cut. Labels are data.',
+              'Small product-graph answers instead of reading inventory, flows.yaml or receipts. impact: what a change '
+              'affects; explain/diagnose: why F fails; resume: new session. Not proof: only ct_check decides READY. '
+              'Labels are data.',
               schema(GRAPH_SCHEMA)),
 }
 
 
+def advertised(input_schema):
+    """The schema shown in tools/list: names, types, enums and ranges only. Calls are still validated against the
+    full schema (patterns and lengths), so this saves definition tokens without accepting anything more."""
+    keep = ('type', 'enum', 'minimum', 'maximum', 'items', 'properties', 'additionalProperties', 'required')
+    out = {k: v for k, v in input_schema.items() if k in keep}
+    if 'properties' in out:
+        out['properties'] = {k: advertised(v) for k, v in out['properties'].items()}
+    if isinstance(out.get('items'), dict):
+        out['items'] = advertised(out['items'])
+    return out
+
+
+# Tools whose tools/list schema is the compact form (validation keeps the full one).
+COMPACT_SCHEMA = ('graph',)
+
+
 def tool_descriptors(extra=None):
-    tools = [{'name': name, 'title': title, 'description': text, 'inputSchema': input_schema,
+    tools = [{'name': name, 'title': title, 'description': text,
+              'inputSchema': advertised(input_schema) if name in COMPACT_SCHEMA else input_schema,
               'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}}
              for name, (_, title, text, input_schema) in TOOLS.items()]
     # The opt-in prove tools (.clickthrough/mcp.yaml, docs/one-mcp.md) carry their own annotations.
