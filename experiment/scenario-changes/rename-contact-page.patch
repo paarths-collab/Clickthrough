@@ -1,0 +1,72 @@
+Rename "Contact us" to "Ask for help"
+
+The page is now /help-request.html and posts to /api/help-requests.
+The old page and route are removed.
+
+diff --git a/public/contact.html b/public/help-request.html
+similarity index 84%
+rename from public/contact.html
+rename to public/help-request.html
+index e7de6d6..bd9d565 100644
+--- a/public/contact.html
++++ b/public/help-request.html
+@@ -1,9 +1,9 @@
+ <!doctype html>
+ <html lang="en">
+-<head><meta charset="utf-8"><title>Contact us - Helpline</title><link rel="stylesheet" href="/style.css"></head>
++<head><meta charset="utf-8"><title>Ask for help - Helpline</title><link rel="stylesheet" href="/style.css"></head>
+ <body class="plain">
+ <main>
+-  <h1>Contact us</h1>
++  <h1>Ask for help</h1>
+   <p>No account needed. We will reply by email.</p>
+   <form id="form">
+     <label for="name">Your name</label>
+@@ -23,7 +23,7 @@
+ <script>
+ $('form').addEventListener('submit', async (e) => {
+   e.preventDefault();
+-  const res = await api('POST', '/api/contact', {
++  const res = await api('POST', '/api/help-requests', {
+     name: $('name').value, email: $('email').value, subject: $('subject').value, message: $('message').value,
+   });
+   if (!res.ok) return say('msg', res.data.error || 'Could not send your message.', 'error');
+diff --git a/public/index.html b/public/index.html
+index 2fbe340..ce72bb7 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -14,7 +14,7 @@
+   <p id="msg" class="msg"></p>
+   <p><a href="/forgot.html">Forgot password?</a></p>
+   <p><a href="/signup.html">Create a customer account</a></p>
+-  <p><a href="/contact.html">Contact us without an account</a></p>
++  <p><a href="/help-request.html">Ask for help without an account</a></p>
+ </main>
+ <script src="/app.js"></script>
+ <script>
+diff --git a/server.js b/server.js
+index 347d500..f14a432 100644
+--- a/server.js
++++ b/server.js
+@@ -197,7 +197,7 @@ async function handle(req, res) {
+     return json(res, 200, { ok: true });
+   }
+ 
+-  if (method === 'POST' && p === '/api/contact') {
++  if (method === 'POST' && p === '/api/help-requests') {
+     const email = clean(body.email).toLowerCase();
+     const subject = clean(body.subject);
+     if (!email) return json(res, 400, { error: 'Email is required.' });
+diff --git a/tests/api.test.js b/tests/api.test.js
+index 8c465b4..9dfe9b6 100644
+--- a/tests/api.test.js
++++ b/tests/api.test.js
+@@ -64,7 +64,7 @@ test('customer opens a ticket and sees it', async () => {
+ });
+ 
+ test('contact form creates a ticket', async () => {
+-  const res = await call('POST', '/api/contact', {
++  const res = await call('POST', '/api/help-requests', {
+     name: 'Sam', email: 'sam@example.com', subject: 'Hello', description: 'A question',
+   });
+   assert.strictEqual(res.status, 201);

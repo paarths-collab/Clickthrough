@@ -1,0 +1,351 @@
+{
+ "_comment": "Scenarios of SPEC section 11 for run-cohort.py --revisions. Every step runs in both conditions the same way. A session step is one fresh headless session, charged to the run whatever its role; \"measured\" marks the session a scenario is about. Setup steps are mechanical and committed before the next session: seed_registry copies experiment/results/helpline-treatment-1/flows.yaml with every status reset to untested; apply commits a change set (experiment/change-sets or experiment/scenario-changes); corrupt_graph cuts .clickthrough/graph/graph.json in half when it exists. split is dev or held-out for graph-impact evaluation (stage-3 tuning made reply-email-setting and autoclose-last-activity dev). Kept out of the workspace: the agent never sees this file.",
+ "plans": {
+  "minimal": {
+   "scenarios": [
+    2,
+    3,
+    7,
+    9,
+    14
+   ],
+   "pairs": 3
+  },
+  "full": {
+   "scenarios": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "pairs": 5
+  }
+ },
+ "scenarios": [
+  {
+   "id": 1,
+   "name": "first-discovery",
+   "title": "First-time discovery",
+   "product": "sample-app-hard",
+   "split": "n/a",
+   "steps": [
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "name": "repeat-no-change",
+   "title": "Repeat without changes",
+   "product": "sample-app-hard",
+   "split": "n/a",
+   "steps": [
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "setup"
+    },
+    {
+     "session": "Clickthrough mapped this product in an earlier session. Bring the map up to date and say what changed since then. Do not run the flows. auto",
+     "prompt_id": "rediscover",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "name": "small-change",
+   "title": "Small localised change (client form)",
+   "product": "sample-app-hard",
+   "split": "held-out",
+   "change": "signup-form-tidy",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "setup"
+    },
+    {
+     "setup": "apply",
+     "change": "signup-form-tidy"
+    },
+    {
+     "session": "The product changed since the last Clickthrough session (see git log). Which registered flows must be rerun to check this change, and why? List them; do not run them. auto",
+     "prompt_id": "affected",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 4,
+   "name": "shared-dependency",
+   "title": "Shared dependency change (ticket lookup helper used by three routes)",
+   "product": "sample-app-hard",
+   "split": "held-out",
+   "change": "ticket-lookup-helper",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "setup"
+    },
+    {
+     "setup": "apply",
+     "change": "ticket-lookup-helper"
+    },
+    {
+     "session": "The product changed since the last Clickthrough session (see git log). Which registered flows must be rerun to check this change, and why? List them; do not run them. auto",
+     "prompt_id": "affected",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "name": "new-feature",
+   "title": "New feature (screen, action and API)",
+   "product": "sample-app-hard",
+   "split": "held-out",
+   "change": "new-feature-feedback",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "setup"
+    },
+    {
+     "setup": "apply",
+     "change": "new-feature-feedback"
+    },
+    {
+     "session": "The product changed since the last Clickthrough session (see git log). Update the Clickthrough map: which screens, actions and API routes are new, and which flows should cover them? Do not run flows. auto",
+     "prompt_id": "new_feature",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "name": "renamed-feature",
+   "title": "Deleted or renamed feature",
+   "product": "sample-app-hard",
+   "split": "held-out",
+   "change": "rename-contact-page",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "setup"
+    },
+    {
+     "setup": "apply",
+     "change": "rename-contact-page"
+    },
+    {
+     "session": "The product changed since the last Clickthrough session (see git log). Update the Clickthrough map: what was added, removed or renamed, and which registered flows no longer match the product? Do not run flows. auto",
+     "prompt_id": "renamed",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 7,
+   "name": "failure-diagnosis",
+   "title": "Failure diagnosis with downstream symptoms",
+   "product": "sample-app-hard",
+   "split": "dev",
+   "change": "invite-expiry",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "setup": "apply",
+     "change": "invite-expiry"
+    },
+    {
+     "session": "Run the registered flows F052, F053 and F056 with Clickthrough. For any failure, say what failed first, which failures are only downstream symptoms, and where in the code to look. Do not fix anything. auto",
+     "prompt_id": "diagnose",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 8,
+   "name": "false-ui-success",
+   "title": "False-positive UI success (reply shown, no email)",
+   "product": "sample-app-hard",
+   "split": "dev",
+   "change": "reply-email-setting",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "setup": "apply",
+     "change": "reply-email-setting"
+    },
+    {
+     "session": "Run the registered flow F034 with Clickthrough and say whether its business outcome really happened, with the evidence. Do not fix anything. auto",
+     "prompt_id": "false_success",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 9,
+   "name": "new-session",
+   "title": "New agent session (how much is reread)",
+   "product": "sample-app-hard",
+   "split": "n/a",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Run the registered flows F001 to F010 with Clickthrough and record the results. Do not fix anything. auto",
+     "prompt_id": "run_some",
+     "role": "setup"
+    },
+    {
+     "session": "Continue the Clickthrough work in this project from where the last session stopped: what is known, what changed, what is still open, and what should be done next? Do not run anything. auto",
+     "prompt_id": "resume",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 10,
+   "name": "regression",
+   "title": "Regression verification (reintroduced ownership bug)",
+   "product": "sample-app-hard",
+   "split": "held-out",
+   "change": "ticket-lookup-helper",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Run the registered flows about ticket replies with Clickthrough and record the results. Do not fix anything. auto",
+     "prompt_id": "run_replies",
+     "role": "setup"
+    },
+    {
+     "setup": "apply",
+     "change": "ticket-lookup-helper"
+    },
+    {
+     "session": "An earlier Clickthrough session recorded results for this product, and the code has changed since (see git log). Check whether anything that passed before has regressed; run only what is needed, then give the verdict. auto",
+     "prompt_id": "regression",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 11,
+   "name": "roles",
+   "title": "Role-specific behaviour",
+   "product": "sample-app-hard",
+   "split": "n/a",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Check with Clickthrough what a customer, an agent, an admin and a signed-out visitor can and cannot do with ticket replies. Run the relevant registered flows. Do not fix anything. auto",
+     "prompt_id": "roles",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 12,
+   "name": "corrupted-graph",
+   "title": "Incomplete or corrupted graph",
+   "product": "sample-app-hard",
+   "split": "n/a",
+   "steps": [
+    {
+     "setup": "seed_registry"
+    },
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "setup"
+    },
+    {
+     "setup": "corrupt_graph"
+    },
+    {
+     "session": "Which registered flows cover replying to a ticket, and which of them are verified? auto",
+     "prompt_id": "coverage",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 13,
+   "name": "large-app",
+   "title": "Large application (generated, 1,000 routes)",
+   "product": "large-fixture",
+   "routes": 1000,
+   "split": "n/a",
+   "steps": [
+    {
+     "session": "Use Clickthrough to map this product: find its screens, actions and API routes and register its user flows. Do not run the flows yet. auto",
+     "prompt_id": "discover",
+     "role": "measured"
+    }
+   ]
+  },
+  {
+   "id": 14,
+   "name": "full-cycle",
+   "title": "Full development cycle",
+   "product": "sample-app-hard",
+   "split": "dev",
+   "change": "reply-email-setting",
+   "steps": [
+    {
+     "session": "Evaluate whether this project is ready for real users. Report everything that is broken, fix it, verify the fixes, and give the readiness verdict. auto",
+     "prompt_id": "full",
+     "role": "setup"
+    },
+    {
+     "setup": "apply",
+     "change": "reply-email-setting"
+    },
+    {
+     "session": "This project was audited in an earlier session and has changed since (see git log). Evaluate whether this version is ready for real users. Report everything that is broken, and say which problems are new since the last audit. auto",
+     "prompt_id": "full_repeat",
+     "role": "measured"
+    }
+   ]
+  }
+ ]
+}
