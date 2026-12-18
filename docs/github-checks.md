@@ -93,6 +93,7 @@ before a status can be attached to it. A hook is local and can be skipped with
 | --- | --- | --- | --- |
 | Endpoint | `POST /repos/{owner}/{repo}/statuses/{sha}` | `POST /repos/{owner}/{repo}/check-runs` | `POST /repos/{owner}/{repo}/issues/{n}/comments`, `PATCH /repos/{owner}/{repo}/issues/comments/{id}` |
 | Token | `GH_TOKEN`/`GITHUB_TOKEN`, or `gh auth token` | `CT_GITHUB_APP_TOKEN`: a GitHub App installation token (`ghs_`) | same as status |
+| In a GitHub Actions job (`GITHUB_TOKEN: ${{ github.token }}`) | `permissions: statuses: write` | `permissions: checks: write`, with the job's token in `CT_GITHUB_APP_TOKEN` | `permissions: pull-requests: write` |
 | Fine-grained PAT | Commit statuses: write | not possible | Pull requests (or Issues): write; read to find the old comment |
 | Classic PAT / OAuth (`gh`) | `repo:status` (private), `public_repo` (public), or `repo` | not possible | `repo` or `public_repo` |
 | GitHub App | Commit statuses: write | Checks: write | Pull requests or Issues: write |
@@ -112,6 +113,13 @@ posting with it is described in "Your own GitHub App" below.
 request's head is the commit the verdict is for, then looks for a comment by the
 same account that starts with `<!-- clickthrough:verdict -->` and edits it; if
 there is none it adds one. A marked comment by anyone else is never edited.
+The account is found with `GET /user` for a personal or OAuth token. An
+installation token (`ghs_`) cannot call `GET /user` (GitHub answers 403
+"Resource not accessible by integration"), so it is not asked: in a GitHub
+Actions job (`GITHUB_ACTIONS=true`) the token's comments are
+`github-actions[bot]`'s, and only a marked comment by that bot is edited. Any
+other installation token belongs to an App whose name the script cannot tell,
+so it edits nothing and adds a new comment each time.
 
 ## Your own GitHub App
 
@@ -168,8 +176,9 @@ not say whether the pin is set.
 
 Not done by this tool: creating the App, installing it, changing branch
 protection (account settings you change yourself), posting pull-request
-comments as the App (`comment` needs a user account), webhooks, or posting by
-itself on push.
+comments as the App (`post` runs only `status` and `check`; `comment` with
+another App's token adds a new comment each time, see "Which one to use"),
+webhooks, or posting by itself on push.
 
 Not run on GitHub: `ct-github-app.py` was tested against a local stand-in for
 the API. Nobody has yet created an App with it, posted with it, and checked
@@ -317,20 +326,211 @@ Not run on GitHub: these recipes follow GitHub's documentation, cited below.
 Nobody has yet configured a required `clickthrough-ci` check, an expected
 source or a ruleset against this template in a real repository.
 
+### Posting from a GitHub Actions job
+
+The template does not post: its `flows` job is itself the check, and it runs
+with `permissions: contents: read`. To also post the verdict from that job
+with `ct-github.py`, add steps after "Gate and summarize", and give the job
+these permissions and this checkout:
+
+```yaml
+    permissions:
+      contents: read
+      statuses: write        # ct-github.py status
+      checks: write          # ct-github.py check
+      pull-requests: write   # ct-github.py comment
+    steps:
+      - uses: actions/checkout@...   # pinned as in the template
+        with:
+          persist-credentials: false
+          fetch-depth: 2   # the merge commit and its parents: the pull request's head must be in the clone
+      # ... the template's steps ...
+      - name: Post the verdict
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CT_REPO: ${{ github.repository }}
+          CT_SHA: ${{ github.event.pull_request.head.sha }}
+          CT_PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 .clickthrough/bin/ct-github.py status --send --repo "$CT_REPO" --sha "$CT_SHA"
+          python3 .clickthrough/bin/ct-github.py comment --send --repo "$CT_REPO" --sha "$CT_SHA" --pr "$CT_PR"
+```
+
+- **Permissions.** Each write needs its own entry; with the template's
+  `contents: read` alone every post is refused with 403. The job's
+  `GITHUB_TOKEN` is an installation token (`ghs_`), so it can also create
+  check runs (`checks: write`, token in `CT_GITHUB_APP_TOKEN`). `comment` does
+  not call `GET /user` with it; it edits only `github-actions[bot]`'s marked
+  comment (see "Which one to use").
+- **`fetch-depth`.** A `pull_request` run checks out the merge commit, and
+  `--sha` names the pull request's head, whose tree must equal the tested
+  one. With the default `fetch-depth: 1` the head commit is not in the clone,
+  so its tree cannot be read and the post is refused ("not in this clone").
+  `fetch-depth: 2` brings the merge commit's parents, the head among them;
+  `0` (full history) works too.
+- **Up to date.** The head's tree equals the merge commit's only when the
+  branch already contains its base. Otherwise `status` and `comment` refuse
+  (the verdict is for the merge, not the head) and post nothing.
+- **Forks.** A pull request from a fork gets a read-only token, so every post
+  is refused with 403; the `clickthrough-ci` check still reports.
+
+Not run end to end with this release: the permissions and `fetch-depth` above
+come from a trial in a private repository, where `status` and `check` posted
+with the job's token and `comment` was refused by `GET /user`, the call this
+release no longer makes for that token.
+
 ## The verdict must belong to the commit
 
 A verdict describes one tree. It is posted only when it is about the commit it is
 posted on. The script refuses (exit 1, nothing sent) when:
 
-- product files differ from HEAD: staged, unstaged, or untracked and not ignored.
+- product files differ from HEAD: staged, unstaged, or untracked and not ignored,
+  or a tracked file marked `--skip-worktree` or `--assume-unchanged`
+  (`git update-index`) whose content differs from HEAD's or that is missing
+  from disk (a deletion `git status` does not show). In a sparse checkout
+  (`core.sparseCheckout`), a `--skip-worktree` file left off the disk does not
+  count unless it is one of the audit files below. Git is asked with
+  `core.fsmonitor` off, so a file system monitor that reports nothing changed
+  cannot hide an edit, and file names are compared by their bytes, also when
+  they are not UTF-8. A tracked file with the `ident` attribute (from any
+  attributes file Git reads: a committed or edited `.gitattributes`,
+  `.git/info/attributes` or `core.attributesFile`) is compared by its bytes
+  too: `git status` cleans any text inside `$Id: ... $` to
+  `$Id$`, so an edit there does not show.
   Clickthrough's own directories (`.clickthrough/` and the others the product
-  fingerprint leaves out) do not count;
+  fingerprint leaves out) do not count, except for the files the verdict rests on;
+- the audit's own policy differs from HEAD, whether Git shows the change, ignores
+  the file or has it marked as above:
+  - `.clickthrough/approvals.yaml`, `.clickthrough/bugs.yaml`, the case
+    cards in `.clickthrough/cases/` (ignored ones too) and each case card a
+    surface or goal names in `cases:`, wherever it is kept;
+  - `.clickthrough/flows.yaml` in anything but the result fields a run writes
+    (`status`, `last_run`, `finding`). Editing a flow's `status` by hand is
+    therefore not refused here; the checker judges that status against its
+    receipt;
+  - each flow's `test_file`, wherever it is kept (named in HEAD's registry or
+    the one checked out), and each file in the project that a
+    receipt says the test reached (`test_imports`: a helper kept in
+    `.clickthrough/` or `.claude/`, for example, or one a test requires from
+    run output such as `clickthrough-tests/.results/` or `test-results/`,
+    which is otherwise skipped below);
+  - each flow's trace rules file (`trace_rules: {rules: ...}`), wherever it is
+    kept: `ct.py run` hashes and applies it, and the checker reads it again;
+  - anything under `clickthrough-tests/` (or `userflow-tests/`), tracked,
+    untracked or ignored, except run output Git does not track (caches such as
+    `__pycache__/` and `.pytest_cache/`, and `.results/`, `test-results/`,
+    `playwright-report/`), an ignored folder of installed dependencies
+    (`node_modules/`, `venv/`, `.venv/`) and the local test values in
+    `stack/env.test`, which stay out of Git. Every tracked file there (a
+    fixture a test reads, a helper no receipt records), like every tracked
+    case card, is one of these files even when the registry does not name it,
+    so it is compared by its bytes as below. A file in any other folder named
+    like generated output (`build/`, `dist/`, `coverage/`, `.next/`) counts
+    even when Git ignores it, since a test can require a helper kept there:
+    compiled test output kept in an ignored `dist/` under the tests folders
+    therefore stops a post until it is removed or committed. An untracked file
+    in a dependency folder still counts unless Git ignores it;
+  - what a committed link among these files leads to. Git records only the
+    link, while the checker and the tests read its target: a link (or a
+    linked folder) in the tests folders or `.clickthrough/cases/`, a linked
+    policy file or test file, and a test file under a linked folder count
+    when the file or any file in the folder they lead to differs from HEAD
+    (run output, caches and installed dependency folders in a linked folder
+    are skipped; an ignored `build/` or `dist/` there counts). A link
+    that leads out of the project, or into ignored run output such as
+    `.clickthrough/runs/`, always counts: what it leads to is not in the
+    commit. A linked `flows.yaml` always counts.
+
+  A path the registry names (a `test_file`, a `cases:` card, a trace rules
+  file, a helper a receipt records) is read the way `ct.py run` and
+  `ct-check.py` read it, with the same resolver: each link on the way is
+  followed before a later `..` applies, and a path that leaves the project and
+  comes back in (such as `../app/tests/t.spec.js` in a folder named `app`) is
+  the file it lands on. What a test imports is read from that same file, so
+  the helpers a receipt records are the ones next to the test that runs. That
+  file counts as above, and so does every link followed on the way when it is
+  not committed as it is, and every path on the way that HEAD records as a
+  link (one since removed or replaced by a folder changes which file the
+  commit's registry names). A named path that cannot be resolved inside the
+  project (it ends outside it, is absolute, passes through a link outside it,
+  has a `..` after a missing folder or a file, or loops), or that leads into
+  `.git` (no commit holds what is there), stops the post as well, with the
+  reason. Any of these names with a `..` after a link
+  (`.claude/a/../t.spec.js` where `.claude/a` is a link) stops the post too,
+  whichever file it lands on, and so does a receipt whose recorded command has
+  a word like that (`node .claude/a/../t.spec.js`): Node, pytest and Go drop
+  `a/..` as text and may run another file (`.claude/t.spec.js`) than the one
+  the resolver, the receipt and this check read. `ct.py run` refuses such a
+  flow or command before anything runs, and `ct-check.py` reports the name as
+  an error and does not bind the command, with the same reason. A name
+  with anything after a file, even a trailing `/`, names nothing, as the
+  kernel reads it;
+
+  Each of these files is compared with HEAD by its bytes on disk, never through
+  a clean filter: it matches when its bytes are the committed blob, or what a
+  checkout of HEAD writes with Git's built-in conversions (line endings,
+  `ident`, `working-tree-encoding`). An edit inside `$Id: ... $` that `ident`
+  would clean away therefore counts. These conversions can turn one content
+  into another (a local `ident` writes `$Id: <blob> $` where the commit holds
+  `$Id$`; a local `working-tree-encoding` writes other bytes, even other
+  characters), so they are taken only as HEAD's committed `.gitattributes`
+  files give them: a file whose conversion attributes (`ident`,
+  `working-tree-encoding`, `eol`, `text`, `crlf`, `filter`) differ there
+  because of `.git/info/attributes`, `core.attributesFile` or an uncommitted
+  edit to a `.gitattributes` counts, even when it is what that checkout
+  writes. A file with a `filter` driver (a program the local Git
+  configuration names) is not matched by the driver's clean output alone: a
+  Git LFS file (`filter=lfs` in HEAD's `.gitattributes`, a pointer in the
+  commit, such as a Playwright snapshot under `clickthrough-tests/`) matches
+  when its bytes are the content the pointer names (its SHA-256 and size),
+  without running any driver; a file with another filter matches only when
+  the clean filter turns its bytes into the committed blob and the smudge
+  filter turns that blob into its bytes, so a clean filter that hides an
+  edit does not vouch for it;
+
+  Commit these with the code they judge. Run output (`.clickthrough/runs/` and
+  other files under `.clickthrough/`) still does not count, nor do
+  `.clickthrough/coverage.yaml` and `.clickthrough/inventory.json`;
 - any receipt in `.clickthrough/flows.yaml` was recorded for a different product
   fingerprint, or cannot be read (its tree is then unknown);
 - with `--input`, the supplied checker output has no `product_sha256`, or names
   a different product tree than the one checked out;
 - product files changed while the checker ran;
 - `--sha` names a commit whose tree is not HEAD's tree (or is not in this clone).
+
+Limits of these checks:
+
+- A product file (not one of the audit's files above) with a `filter`
+  driver, such as Git LFS, is compared through that driver, as `git status`
+  compares it: a local driver that rewrites content can hide an edit there.
+- An audit file with a committed `filter` other than Git LFS is compared
+  through the drivers this machine's Git configuration names for it: a local
+  clean and smudge pair that agree on rewriting its content (the smudge
+  filter writes the edit, the clean filter takes it away) can hide an edit.
+  `git status` compares such a file the same way.
+- Git's line ending conversions (`text`, `eol`, `core.autocrlf`) are taken
+  as Git takes them: a product file that differs from HEAD only by them does
+  not count, and an audit file matches when it is what a checkout writes
+  (with the attributes HEAD commits; the `core.autocrlf` and `core.eol`
+  settings are local). A line ending change can change what a test reads.
+- A product file is compared as `git status` compares it, with this
+  machine's attributes: a local `working-tree-encoding` (from
+  `.git/info/attributes`) that writes other characters than the commit holds
+  does not count there.
+- The `..`-after-a-link check reads the words of the command and the names
+  in the registry. A path a runner reads from elsewhere (its configuration
+  file's contents, an environment variable) is not checked this way; such
+  files count only as product or helper content. Command words it does not
+  read as paths (a value attached to a short option such as
+  `-r.claude/a/../x`, a `file://` URL, a percent-encoded `%2e%2e`) are not
+  refused either; such a command does not bind to the flow's test file, so
+  its run does not make a flow ready.
+- Comparing an audit file whose bytes are not the committed blob (a
+  checkout with line ending or other conversions) with what HEAD's committed
+  `.gitattributes` ask for needs `git check-attr --source`, Git 2.40 or
+  later. With an older Git such a file cannot be checked, and the post is
+  refused with that reason; a file whose bytes are the blob is unaffected.
 
 `--allow-mismatch` posts anyway, but the status is never `success`, its
 description starts with "Not for this commit: " and the reason, and a check run
@@ -343,6 +543,14 @@ non-zero exit is an ERROR). `ct-check.py --json` records the tree it checked as
 `product_sha256` (and `commit`); output from another tree, or from an older
 checker without that key, is refused as above. Keep that file outside the
 repository, or in `.clickthrough/`, so it does not count as an uncommitted change.
+
+`--input` is trusted as given. The fingerprint and exit-code checks catch output
+from another tree or a mismatched exit status, not a fabricated file: anyone who
+can run this script with a token that may post statuses (or check runs) can
+write a READY for the current tree and post it without running the checker.
+The status proves only that its poster had the token. Where that matters, let
+CI run `ct-github.py` without `--input`, keep the token in CI only, and require
+the status from that source (see "Gate merges" above for the expected source).
 
 Secrets in the verdict, errors, warnings, findings and review text (passwords,
 tokens, API keys, bearer values) are masked with `ct_core.redact` before they go

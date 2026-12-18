@@ -288,9 +288,14 @@ You come here after phase 5, or from any step that stopped. Do every step.
    Only when the human asks to post the verdict on GitHub:
    `python3 .clickthrough/bin/ct-github.py status` prints the request, and
    nothing is sent without `--send`. It posts only a verdict about the
-   checked-out commit: it refuses when product files differ from HEAD or a
-   receipt was recorded for another tree (`--allow-mismatch` posts a
-   "Not for this commit" status that is never success). A status from your
+   checked-out commit: it refuses when product files differ from HEAD, when
+   the approvals, bugs, case cards, flow definitions, tests or test helpers
+   are not committed (only the result fields a run writes into `flows.yaml`
+   and run output may stay uncommitted), or when a receipt was recorded for
+   another tree (`--allow-mismatch` posts a "Not for this commit" status
+   that is never success). Since you do not commit unless asked, tell the
+   human that the files you added or changed must be committed before the
+   verdict can be posted. A status from your
    machine is an attestation, not enforcement (`docs/github-checks.md`).
    If your harness will not let you write `report.md` (some subagents
    cannot), put the whole report in your final message and say plainly that
