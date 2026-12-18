@@ -323,7 +323,10 @@ edits that change no entry point, and the gate asks for a new one when an entry
 point is added, removed or renamed. Entry points observed in captured traffic
 count too: a run that shows one the inventory does not list makes the inventory
 out of date, and once regenerated the review is stale
-([API from traffic](api-from-traffic.md)).
+([API from traffic](api-from-traffic.md)). The inventory also records the version
+of `ct-inventory.py` that wrote it (`scanner_sha256`): after an upgrade the gate and
+`ct-approve.py` read an inventory from the older scanner as out of date, so routes
+the new scanner discovers make the review stale once the inventory is regenerated.
 
 ## What this does not protect against
 

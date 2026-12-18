@@ -1,4 +1,5 @@
 """Shared local artifact, identity and privacy helpers. No network calls."""
+import bisect
 import contextlib
 import fnmatch
 import hashlib
@@ -7,8 +8,10 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import stat
 import subprocess
 import tempfile
+import unicodedata
 
 MODES = ('review', 'auto', 'recheck', 'update', 'discover', 'continue', 'fix')
 CATEGORIES = ('accessibility', 'devices', 'recovery', 'concurrency', 'background',
@@ -67,13 +70,701 @@ ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov', '.zi
 # pack those without looking. They are still accepted as supporting artifacts.
 CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov'}
 _MP4_BOXES = (b'ftyp', b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot')
-# Every receipt says where its observations came from. Receipts without the
-# label were written by `ct.py run` and are read as executed.
+# Every receipt says where its observations came from. A receipt without the label (one from before it
+# existed, or one edited since) is invalid, never read as executed: nothing says the runner ran it.
 EXECUTED, AGENT_REPORTED = 'executed', 'agent_reported'
+MISSING_SOURCE = ('result has no evidence_source, so nothing says whether ct.py run executed it or an agent '
+                  'reported it; rerun the flow with ct.py run (or record the walk again with ct.py record)')
 # The targets ct.py run and record accept; a receipt names one of them.
 RUN_TARGETS = ('local', 'staging', 'production')
 SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[-_]?key', re.I)
-SECRET_TEXT = re.compile(r'(?i)(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
+# Secret shapes: the one list every tool uses (ct.py export and its post-redaction check, ct-summary,
+# the dashboard, the review packet, ct-trace `secrets: true`, receipts, probe and environment logs).
+# Each entry is (name, pattern, replacement). Flags are inline and scoped, and no pattern refers back to
+# its own groups, so SECRET_TEXT can join them into one search. `(?!<redacted)` keeps a value that was
+# already replaced from counting as a secret again. Matching runs on plain_text(): format characters
+# (zero-width, bidi) and stray control characters are dropped and unusual spaces become plain ones first,
+# so a secret split by an invisible character is still one secret. Still pattern-based: a secret of
+# unknown shape passes.
+_TC = r'[\w.~+/=-]'
+_TOKENISH = rf'(?={_TC}*(?:[0-9+/=]|[a-z]{_TC}*[A-Z])){_TC}{{8,}}'  # a credential, not a word
+# Basic credentials are base64 ("user:password"): whole 4-character groups, a digit, symbol or mixed case.
+_BASE64 = (r'(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Za-z0-9+/]*[A-Z]))(?:[A-Za-z0-9+/]{4}){2,}'
+           r'(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\w+/=-]|\.\w)')
+_DIGEST_PARAM = r'[\w-]+=(?:"[^"\r\n]*"|[^\s,"]+)'
+_PAIR_WORDS = r'(?:password|passwd|secret|token|authorization|cookie|api[-_]?key)'
+_HEADER = r'(?:proxy-)?authorization|set-cookie|cookie'
+_HEADER_NAME = re.compile(r'(?i:' + _HEADER + r')')
+# Quoted values: (quote, body up to the closing quote). `\"` is a quote inside escaped JSON text.
+_QUOTED = (('"', r'(?:[^"\\\r\n]|\\.)+'), ("'", r"(?:[^'\\\r\n]|\\.)+"), (r'\\"', r'(?:[^"\\\r\n]|\\[^"\r\n])+'))
+# URL and form parameters. The separator may be URL-encoded (a redirect inside a redirect) or absent at the
+# start of a form body ("code=...&grant_type=..."); `code`, `state`, `sig`, `key` and `auth` count only
+# with a credential-like value (a digit, mixed case or 10 characters), so "?state=empty" or "?key=value" stay.
+_PSEP = r'(?:(?<![^\s"\'(])|[?&#;]|%(?:25)?(?:3F|26|23|3B))'
+_PEQ = r'(?:=|%(?:25)?3D)'
+_PVAL = r'(?:[^&\s"\'<>#%]|%(?!(?:25)*2[36])[0-9A-Fa-f]{2})+'
+# The value of a parameter whose name says it is a secret runs to whitespace, '"', '<', '>' or '&' (also an
+# encoded '&'), as a NAME=value assignment does: a '#', a stray '%' or an apostrophe inside it does not end it.
+_PVAL_SECRET = r'(?:[^&\s"<>%]|%(?!(?:25)*26))+'
+_PSTRONG = (r'authorization|access_token|refresh_token|id_token|session_token|token|client_secret|secret|password|passwd|'
+            r'api_key|apikey|signature|oauth_token|oauth_verifier|oauth_signature|x-amz-signature|'
+            r'x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential')
+_PWEAK = r'code|state|sig|key|auth'
+_UPW = r'[^\s@<>"\'/?#]'  # a character of a URL password
+# A value that is nothing but an earlier replacement ("<redacted>", \"<redacted>\", <redacted>), so a secret
+# assignment leaves it as it is; a quoted value that only starts with one ("<redacted> rest") goes whole.
+# Only the exact replacements this file writes count: a value that merely starts with '<redacted' is a value.
+_REPLACED = r'<redacted(?: private key| email| phone)?>'
+_ONLY_REDACTED = r'(?:\\*"' + _REPLACED + r'\\*"|\'' + _REPLACED + r"'|" + _REPLACED + ')'
+# What is glued to a quoted value's closing quote ("abc"REST) belongs to the value.
+_GLUED = r'[\w%#.~+/=-]*'
+_PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
+
+
+def _header_lines():
+    """Cookie / Set-Cookie with a name=value pair or a credential-like value, and Authorization with any
+    value, as a header line or inside a quoted argument (curl -H "Cookie: ..."): the value ends at that
+    quote. Also curl's own cookie option (-b / --cookie "name=value")."""
+    guards = (('cookie header', r'(?:set-)?cookie', r'(?=["\']?[^\s=;,"\']+=|' + _TOKENISH + ')'),
+              ('authorization header', r'(?:proxy-)?authorization', r'(?=\S)'))
+    for name, header, guard in guards:
+        head = r'(' + header + r'\s*:\s*)'
+        done = r'(?!(?:\\[nrt])*<redacted)'  # an escaped line break may sit before an earlier replacement
+        yield name, r'(?i:(?<=")' + head + r')' + done + guard + r'(?:\\.|[^"\\\r\n])+', r'\1<redacted>'
+        yield name, r"(?i:(?<=')" + head + r")" + done + guard + r"(?:\\.|[^'\\\r\n])+", r'\1<redacted>'
+        yield name, r'(?i:(?<![\w"\'-])' + head + r')(?!<redacted)' + guard + r'[^\r\n]+', r'\1<redacted>'
+    option = r'((?<![\w-])(?:-b|--cookie)(?:[ \t]+|=)'
+    for quote, body in _QUOTED[:2]:
+        yield 'curl cookie', option + quote + r')(?!<redacted)(?=[^\s=;' + quote + r']+=)' + body, r'\1<redacted>'
+    yield 'curl cookie', option + r')(?!<redacted)(?=[^\s=;"\']+=)[^\s"\']+', r'\1<redacted>'
+
+
+def _quoted_pairs():
+    """Headers and HAR pairs printed as data: {"Cookie": "..."}, ('cookie', '...') tuples (httpx,
+    requests), {"name": "Cookie", "value": "..."} in either order (at most 256 characters apart, so a long
+    text costs linear time), also inside escaped JSON. In a Python repr each string picks its own quotes (a
+    value holding an apostrophe is printed in double quotes), so there the name, the keys and the value
+    may each be quoted either way."""
+    def either(word):
+        return r'(?:"' + word + r'"|\'' + word + r"')"
+    def named(quote):
+        inner = r'(?:[^' + quote + r'\\\r\n]|\\.)*'
+        return quote + inner + _PAIR_WORDS + inner + quote
+    plain = r'(?:' + named('"') + '|' + named("'") + ')'
+    pairs = [(quote, body, either('name') + r'\s*:\s*' + plain, either('value') + r'\s*:\s*' + quote)
+             for quote, body in _QUOTED[:2]]
+    q, body = _QUOTED[2]
+    other = r'[^"\\\r\n]*'
+    pairs.append((q, body, q + r'name' + q + r'\s*:\s*' + q + other + _PAIR_WORDS + other + q,
+                  q + r'value' + q + r'\s*:\s*' + q))
+    for q, body, name, value in pairs:
+        yield 'header pair', r'(?i:(' + name + r'[^{}]{0,256}?' + value + r'))(?!<redacted)' + body, r'\1<redacted>'
+        yield ('header pair', r'(?i:(' + value + r'))(?!<redacted)' + body + r'(?=(?i:' + q + r'[^{}]{0,256}?' + name + r'))',
+               r'\1<redacted>')
+    # A quoted header name, then ':' (a dict) or ',' (a tuple), then the quoted value; a value followed by
+    # ':' is a key, as in {"name": "Cookie", "value": ...}, not a header value. A value cut off at the end
+    # of the line goes too, and so does a bytes value (b'...', as httpx prints raw headers).
+    for quote, body in _QUOTED:
+        yield ('quoted header', r'(?i:(\\?["\'](?:' + _HEADER + r')\\?["\']\s*[:,]\s*b?' + quote + r'))(?!<redacted)'
+               + body + r'(?:(?=' + quote + r')(?!' + quote + r'\s*:)|(?=[\r\n]|\Z))', r'\1<redacted>')
+
+
+SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    # A whole private key block, body included (also one that is cut off, even inside its BEGIN line).
+    # The BEGIN and END lines match in any case ('-----begin rsa private key-----').
+    ('private key', r'(?i:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)(?:-----)?(?s:.*?)'
+                    r'(?:(?i:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----|\Z)', '<redacted private key>'),
+    # The tail of one whose BEGIN line was cut off (a truncated log): base64 lines up to the END line.
+    # Bounded and possessive, so a long base64 text without an END line costs linear time.
+    ('private key', r'(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/=]{16,}+\s++){1,128}+(?:[A-Za-z0-9+/=]++\s++)?'
+                    r'(?i:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----', '<redacted private key>'),
+    # Authorization schemes wherever they appear, scheme and value on one line (before the header lines,
+    # so a Digest header loses its quoted parameters too).
+    # Bearer and any token after it, on the same line or the next, also URL-encoded (Bearer%20...).
+    ('bearer token', r'(?i:bearer)(?:\s+|%20|\+)(?!<redacted)[\w.~+/=-]+', '<redacted>'),
+    ('basic credentials', r'(?i:(?<![a-z])basic)[ \t]+' + _BASE64, '<redacted>'),
+    ('digest credentials', r'(?i:(?<![a-z])digest)[ \t]+(?=(?:' + _DIGEST_PARAM + r'\s*,\s*)*'
+                           r'(?i:username|response|nonce|cnonce|realm|opaque)=)(?:' + _DIGEST_PARAM + r'(?:\s*,\s*)?)+',
+     '<redacted>'),
+    *_quoted_pairs(),
+    *_header_lines(),
+    # Credentials in a URL: scheme://user:password@host keeps the user (which may be empty) and the host.
+    # The password runs to the last '@' and may hold a '/' before it; a port and a path
+    # (http://localhost:5173/@fs/..., http://localhost:3000?email=a@b.com) are not one unless the '@' is
+    # followed by a host name with a dot. JSON-escaped slashes (https:\/\/) count, and so does a
+    # percent-encoded URL inside a parameter (https%3A%2F%2Fuser%3Apassword%40host).
+    ('url password', r'(?i:\b([a-z][a-z0-9+.-]{0,31}:(?:\\?/){2}(?!\[)[^/\s:@<>"\']*:))(?!<redacted)'
+                     r'(?!\d{1,5}/(?!' + _UPW + r'*@[\w-]+\.))(?:' + _UPW + r'|@(?=' + _UPW + r'*@)|/(?=' + _UPW
+                     + r'*@))+@', r'\1<redacted>@'),
+    ('url password', r'(?i:\b([a-z][a-z0-9+.-]{0,31}%3A%2F%2F(?:(?!%3A|%40|%2F)[^\s&"\'<>@/])*%3A))(?!<redacted)'
+                     r'(?:(?!%40|%2F|%3F|%23)[^\s&"\'<>@/])+(?=%40)', r'\1<redacted>'),
+    # Secrets in a query string, fragment or form body: OAuth codes and state, signatures, tokens.
+    ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PSTRONG + r')' + _PEQ + r'))(?!<redacted)' + _PVAL_SECRET,
+     r'\1<redacted>'),
+    ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PWEAK + r')' + _PEQ + r'))(?!<redacted)' + _PCRED + _PVAL,
+     r'\1<redacted>'),
+    # A JSON Web Token: three base64url segments, the first a JSON header.
+    ('jwt', r'(?<![A-Za-z0-9])eyJ[\w-]{6,}\.[\w-]{2,}\.[\w-]*', '<redacted>'),
+    # Vendor key shapes: OpenAI/Anthropic, Stripe, Slack, GitHub, AWS. A key may be glued to a word by an
+    # underscore (key_sk_live_...), so only a letter or digit before it stops a match. `sk-`, the GitHub
+    # prefixes and AKIA match in any case and `sk-` with any 16 or more word characters or dashes (so
+    # the CSS class sk-spinner-double-bounce is redacted too).
+    ('vendor key', r'(?<![A-Za-z0-9])(?:(?i:sk-[\w-]{16,}|gh[pousr]_\w{20,}|AKIA[A-Z0-9]{16})|[sr]k_(?:live|test)_\w{8,}|'
+                   r'whsec_[A-Za-z0-9]{16,}|xox[abeposr]-[A-Za-z0-9-]{8,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{8,}|'
+                   r'github_pat_\w{20,}|ASIA[A-Z0-9]{16})(?![A-Za-z0-9])',
+     '<redacted>'),
+    # NAME: value and NAME=value where the name says it is a secret ("password": "...", token=...), also as
+    # escaped JSON inside a string (\"password\": \"...\").
+    ('secret assignment', r'''(?i:(\\"(?:password|passwd|secret|token|api[_-]?key)\\"\s*:\s*))(?!\\"<redacted)'''
+                          r'''\\"(?:[^"\\\r\n]|\\[^"\r\n])+\\"''', r'\1\\"<redacted>\\"'),
+    ('secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*))'''
+                          r'''(?!''' + _ONLY_REDACTED + r'''(?![^,\s}"'\\]))(?:(?:"[^"]+"|'[^']+')''' + _GLUED + r'''|[^\s"<>]+)''', r'\1"<redacted>"'),
+    ('secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=))(?!<redacted)[^&\s"<>]+', r'\1<redacted>'),
+    # The same where the name only holds the word as a part (AWS_SECRET_ACCESS_KEY=..., access_token = ...,
+    # "client_secret": ...), spaces allowed around the sign. A number alone (max_tokens=500) is not a secret,
+    # and neither is a name that describes one (token_type, token_count, token_url, secret_name, ...).
+    ('secret assignment', r'''(?i:((?<![\w.-])[\w.-]{0,64}(?<![A-Za-z0-9])(?:password|passwd|secret|token|api[_-]?key|'''
+                          r'''access[_-]?key|private[_-]?key|credentials?)(?![A-Za-z0-9])[\w.-]{0,64}'''
+                          r'''(?<![_.-]type)(?<![_.-]count)(?<![_.-]hint)(?<![_.-]url)(?<![_.-]uri)(?<![_.-]endpoint)'''
+                          r'''(?<![_.-]expires)(?<![_.-]expires_in)(?<![_.-]name)(?<![_.-]length)(?<![_.-]limit)'''
+                          r'''["']?[ \t]*[=:][ \t]*))'''
+                          r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:(?:"[^"\r\n]+"|'[^'\r\n]+')''' + _GLUED + r'''|[^&\s"<>]+)''',
+     r'\1<redacted>'),
+))
+# The rules of the first version (v1), kept word for word: redact() and the export check used V1_PATTERNS,
+# the review packet ran V1_STRICT_PATTERNS first. They run as well as the patterns above (redact_text,
+# _own_spans), and where both match the larger part goes, so nothing v1 hid can come through.
+V1_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    ('v1 secret shape', r'(?i:(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|'
+                        r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)', '<redacted>'),
+    ('v1 secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*)'''
+                             r'''(?:"[^"]*"|'[^']*'|[^,\s}]+))''', r'\1"<redacted>"'),
+    ('v1 secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=)[^&\s"<>]+)', r'\1<redacted>'),
+))
+V1_STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    ('v1 private key', r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)'
+                       r'(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', '<redacted private key>'),
+    ('v1 url password', r'(?i:\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+@)', r'\1<redacted>@'),
+    ('v1 any header value', r'''(?im:\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["'])?\s*:\s*)[^\r\n]+)''',
+     r'\1\2<redacted>'),
+    ('v1 secret name', r'''(?i:\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'''
+                       r'''credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+))''', r'\1<redacted>'),
+))
+# What counts as a secret left in text: SECRET_PATTERNS and v1's check (its first pattern).
+SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]))
+# Personal data, masked in what leaves the machine (ct.py export, ct-summary, the dashboard, the review
+# packet) and checked by ct-trace `personal: true`. Receipts and other local records keep it. A phone
+# number needs a shape a run of numbers does not have (a leading + with separated groups or 11 to 15
+# digits, an area code in brackets, 3-3-4 digits with dashes or dots) or a word that says it is one
+# (call, phone, tel:), so "ports 8080 3000 5000", "diff +1234 -5678", "1234-5678-9012" and
+# "build 2026.1211.0001" stay.
+_PHONE_END = r'(?![\w/:-]|\.\d)'
+PERSONAL_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    ('email', r'(?<![\w.+-])(?!git@)[\w.+-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*'
+              r'\.(?!(?i:png|jpe?g|gif|svg|webp|avif|ico|bmp|js|mjs|ts|css|json|txt|html?)(?![\w-]))[A-Za-z]{2,}(?![\w-])',
+     '<redacted email>'),
+    ('phone', r'(?i:(\b(?:call|phone|tel|telephone|mobile|cell|sms|fax|whatsapp)(?:\s+(?:me|us))?(?:\s+(?:at|on))?'
+              r'(?:\s*(?:no\.?|number|#))?[\s:.]*))\+?(?:\d[\s.-]?){6,14}\d' + _PHONE_END, r'\1<redacted phone>'),
+    ('phone', r'(?<![\w/.+-])\+\d{1,3}(?:[ .-]\(?\d{1,4}\)?|\(\d{1,4}\))(?:[ .-]?\d{2,4}){1,4}' + _PHONE_END
+              + r'|(?<![\w/.+-])\+\d{11,15}' + _PHONE_END
+              + r'|(?<![\w/.:-])(?:\+\d{1,3}[\s.-]?)?\(\d{2,4}\)[\s.-]?\d{3,4}[\s.-]\d{3,4}' + _PHONE_END
+              + r'|(?<![\w/.:-])\d{3}-\d{3}-\d{4}' + _PHONE_END
+              + r'|(?<![\w/.:-])\d{3}\.\d{3}\.\d{4}' + _PHONE_END, '<redacted phone>'),
+))
+PERSONAL_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in PERSONAL_PATTERNS))
+# The review packet's stricter pass (ct-review.py), because a packet leaves the builder's hands: any
+# Authorization or Cookie value whatever its shape (the rest of the line; the name may be quoted), and
+# NAME=value / NAME: value where the name says it is a secret (AWS_SECRET_ACCESS_KEY=...).
+STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    # scheme://user:password@host with any password up to the '@' (a '?', '#' or quote included), as the
+    # packet's own pass did before the shared patterns.
+    ('url password', r'(?i:\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:))(?!<redacted)[^/\s@]+@', r'\1<redacted>@'),
+    ('any header value', r'(?im:\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["\'])?\s*:\s*)[^\r\n]+)',
+     r'\1\2<redacted>'),
+    # The name is found by a lookahead from its start and then taken whole (possessive), so a long name costs
+    # linear time without a length cap.
+    ('secret name', r'(?i:(?<![\w.\-])((?=[\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'
+                    r'credential))[\w.\-]++["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;&"\'<>]+))', r'\1<redacted>'),
+))
+_PLAIN = re.compile(r'[\t\n\r\x20-\x7e]*')
+
+
+def plain_text(text):
+    """`text` as the patterns read it: format characters (zero-width, bidi), surrogates, private-use and
+    unassigned code points and control characters other than tab and newlines dropped, other spaces made
+    plain spaces and line or paragraph separators newlines. Printable ASCII comes back unchanged."""
+    return _plain_map(text)[0]
+
+
+def _plain_map(text):
+    """(plain_text(text), src): src[j] is the position in `text` of character j of the plain text, or None
+    when the text is plain already (each character its own)."""
+    if _PLAIN.fullmatch(text):
+        return text, None
+    out, src = [], []
+    for k, ch in enumerate(text):
+        cat = unicodedata.category(ch)
+        if ch in '\t\n\r' or cat[0] not in 'CZ':
+            out.append(ch)
+        elif cat == 'Zs':
+            out.append(' ')
+        elif cat in ('Zl', 'Zp'):
+            out.append('\n')
+        else:
+            continue
+        src.append(k)
+    return ''.join(out), src
+
+
+def _v1_hidden(text, plain, src, strict=False, extra=()):
+    """What v1's rules (V1_PATTERNS; with `strict` V1_STRICT_PATTERNS first) remove from `text`, read on the
+    raw text as v1 read it (a control or zero-width character before a token is a word boundary there, and
+    U+2028 is not a line end), as a bytearray over `plain` (_plain_map: 1 = hidden), or None when they remove
+    nothing. A part where v1 only took an earlier replacement does not count. `extra`: the caller's own rules
+    (_caller_rules), run after them on the raw text as v1's redact() ran them."""
+    _, v1_origin = _replace_tracked([(p, r) for _, p, r in (V1_STRICT_PATTERNS + V1_PATTERNS if strict
+                                                            else V1_PATTERNS)] + list(extra), text)
+    if v1_origin is None:
+        return None
+    raw = bytearray(b'\x01') * len(text)
+    for o in v1_origin:
+        if o >= 0:
+            raw[o] = 0
+    hidden = raw if src is None else bytearray(raw[k] for k in src)
+    for m in re.finditer(rb'\x01+', bytes(hidden)):
+        if not _REPLACEMENT.sub('', plain[m.start():m.end()]).strip('"\'\\ '):
+            hidden[m.start():m.end()] = bytes(m.end() - m.start())
+    return hidden
+
+
+def _v1_spans(text, strict=False, extra=()):
+    """_v1_hidden as (start, end) parts of plain_text(text)."""
+    plain, src = _plain_map(text)
+    hidden = _v1_hidden(text, plain, src, strict, extra)
+    return [m.span() for m in re.finditer(rb'\x01+', bytes(hidden))] if hidden else []
+
+
+def _replace_tracked(rules, text):
+    """(text with each (pattern, replacement) of `rules` replaced in turn, origin): origin[j] is the position
+    in `text` that character j of the result comes from, -1 for replacement text. The groups a replacement
+    keeps (\\1, \\2 at its start, such as a header name or `password=`) and the '@' a URL password's
+    replacement ends with keep their positions. origin is None when nothing matched."""
+    cur, origin = text, None
+    for pattern, replacement in rules:
+        if not pattern.search(cur):
+            continue
+        origin = list(range(len(text))) if origin is None else origin
+        keep = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
+        literal = re.sub(r'\A', re.sub(r'^(?:\\\d)*', '', replacement), '')  # escapes read as re.sub does
+        parts, where, end = [], [], 0
+        for m in pattern.finditer(cur):
+            parts.append(cur[end:m.start()])
+            where += origin[end:m.start()]
+            for g in keep:
+                if m.group(g) is not None:
+                    parts.append(m.group(g))
+                    where += origin[m.start(g):m.end(g)]
+            parts.append(literal)
+            where += [-1] * len(literal)
+            if literal.endswith('@') and m.group().endswith('@'):
+                where[-1] = origin[m.end() - 1]
+            end = m.end()
+        cur, origin = ''.join(parts) + cur[end:], where + origin[end:]
+    return cur, origin
+
+
+def _caller_rules(extra_keys=(), patterns=()):
+    """(compiled pattern, replacement) for redact()'s `extra_keys` (the caller's own field in plain text:
+    `key: value` or `key=value`, quoted or not; an unquoted value has no known end, so the rest of the line
+    goes, and after `=` it stops at `&` or at the next `name=`) and the caller's own `patterns` (replaced
+    whole), in that order."""
+    rules = [(re.compile(rf'''(?i)((?<![\w-]){re.escape(key)}(?![\w-])[\\"'`*]*\s*(?:(=)|:)\s*)'''
+                         r'''(?:(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?=[ \t]*(?:[,;&)}\]\r\n]|$))'''
+                         r'''|(?(2)(?:(?!&|[ \t]+[\w.-]+=)[^\r\n])+|[^\r\n]+))'''), r'\1<redacted>') for key in extra_keys]
+    return rules + [(re.compile(pattern), '<redacted>') for pattern in patterns]
+
+
+def redact_text(text, personal=False, strict=False, extra=()):
+    """`text` with every SECRET_PATTERNS match replaced (_redact_once), again until nothing changes (at most
+    four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret.
+    `extra`: the caller's own rules (_caller_rules), replaced after the others in the first round only (an
+    unquoted value runs to the end of the line, so read again it would take what follows a quoted value)."""
+    out = text
+    for n in range(4):
+        new = _redact_once(out, personal, strict, () if n else extra)
+        if new == out:
+            break
+        out = new
+    return out
+
+
+def _redact_once(text, personal=False, strict=False, extra=()):
+    """`text` with every SECRET_PATTERNS match replaced; also STRICT_PATTERNS and PERSONAL_PATTERNS when asked.
+    Text with nothing to replace comes back as it was; otherwise as plain_text() with the matches replaced.
+    The patterns replace in turn; then whatever is still there of
+    - a part of the text that any secret pattern matches on the text as it was (_own_spans), so an earlier
+      replacement cannot stop a later pattern short (password=<redacted> then the rest of the value) and
+      where two patterns overlap the larger part goes, and
+    - a part v1's rules remove (V1_PATTERNS in turn, with `strict` V1_STRICT_PATTERNS before them, as the
+      first version's redact() and review packet did, then the caller's `extra` rules, read on the raw text
+      as v1 read them: there U+2028 or a no-break space does not end a value), so nothing the first version
+      hid comes through,
+    goes as well: next to a replacement it joins it, anywhere else it becomes <redacted>."""
+    plain, src = _plain_map(text)
+    cur, origin = _replace_tracked([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+                                    + (PERSONAL_PATTERNS if personal else ())] + list(extra), plain)
+    v1_hidden = _v1_hidden(text, plain, src, strict, extra)
+    if origin is None and v1_hidden is None:
+        return text
+    hidden = bytearray(len(plain)) if v1_hidden is None else v1_hidden
+    # Secrets only: an email address read on the text as it was can take a URL password's tail.
+    for a, b in _own_spans(plain, strict=strict) if origin is not None else ():
+        hidden[a:b] = b'\x01' * (b - a)
+    origin = list(range(len(plain))) if origin is None else origin
+    cur = plain if cur is None else cur
+    if not any(o >= 0 and hidden[o] for o in origin):
+        return text if cur == plain else cur
+    out, j, n = [], 0, len(cur)
+    while j < n:
+        if origin[j] < 0 or not hidden[origin[j]]:
+            out.append(cur[j])
+            j += 1
+            continue
+        k = j
+        while k < n and origin[k] >= 0 and hidden[origin[k]]:
+            k += 1
+        if not ((j and origin[j - 1] < 0) or (k < n and origin[k] < 0)):
+            out.append('<redacted>')
+        j = k
+    return ''.join(out)
+
+
+def secret_found(text):
+    """Whether `text` holds a SECRET_PATTERNS shape (read as plain_text), or v1's shape read on the raw text
+    as v1's check read it."""
+    return bool(SECRET_TEXT.search(plain_text(text)) or V1_PATTERNS[0][1].search(text))
+
+
+def personal_found(text):
+    """Whether `text` holds an email address or phone number (read as plain_text)."""
+    return bool(PERSONAL_TEXT.search(plain_text(text)))
+
+
+def unredacted(text, personal=False):
+    """Whether `text` still holds a secret shape (or, with `personal`, an email address or phone number)."""
+    return secret_found(text) or (personal and personal_found(text))
+
+
+def text_leaves(value):
+    """The strings inside `value` (dict values and list items, not dict keys), in document order."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from text_leaves(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from text_leaves(v)
+
+
+def _put_leaves(value, new):
+    if isinstance(value, str):
+        return next(new)
+    if isinstance(value, dict):
+        return {k: _put_leaves(v, new) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_put_leaves(v, new) for v in value]
+    return value
+
+
+def _patterns(personal=False, strict=False, patterns=()):
+    """(compiled pattern, replacement) for SECRET_PATTERNS and V1_PATTERNS, then STRICT_PATTERNS and
+    V1_STRICT_PATTERNS and PERSONAL_PATTERNS when asked, then the caller's own `patterns` (replaced whole)."""
+    return ([(p, r) for _, p, r in SECRET_PATTERNS + V1_PATTERNS
+             + (STRICT_PATTERNS + V1_STRICT_PATTERNS if strict else ())
+             + (PERSONAL_PATTERNS if personal else ())] + [(re.compile(p), '<redacted>') for p in patterns])
+
+
+_PIECE_WINDOW = 4096
+_REPLACEMENT = re.compile(_REPLACED)
+
+
+def _piece_heads(joined, starts, ends):
+    """[(start, run end, head)] for each piece of `joined` (pieces read with nothing between them) that follows
+    a piece ending in a character other than whitespace: the run end is where the whitespace-free text from the
+    piece's start ends, and the head is that text, cut at _PIECE_WINDOW characters."""
+    spaces = [m.start() for m in re.finditer(r'\s', joined)]
+    heads = []
+    for i, a in enumerate(starts):
+        if i and a == ends[i - 1] and a > 0 and not joined[a - 1].isspace():
+            k = bisect.bisect_left(spaces, a)
+            end = spaces[k] if k < len(spaces) else len(joined)
+            heads.append((a, end, joined[a:min(end, a + _PIECE_WINDOW)]))
+    return heads
+
+
+def _piece_starts(pattern, joined, heads):
+    """Matches of `pattern` that begin where a piece of `joined` begins (_piece_heads), read from the piece's
+    start on, so a lookbehind does not see the end of the piece before ('build ok' then 'ghp_...'); the
+    search of the whole text finds the others. Only the text up to the next whitespace is read (a token whose
+    start is glued to the piece before): a phrase such as a header line would otherwise run on through every
+    piece that follows. A match that reaches the end of a head cut at _PIECE_WINDOW takes the rest of that
+    whitespace-free run, so a long run is read once per piece at most _PIECE_WINDOW characters deep (linear
+    time). Each as (start, end) in `joined`."""
+    for a, end, head in heads:
+        m = pattern.match(head)
+        if m and m.end() > 0:
+            yield a, (end if m.end() == len(head) else a + m.end())
+
+
+def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
+    """(plain texts, {string index: [(start, end), ...]}): the parts of each string covered by a match that
+    crosses from one string into another, the strings read joined by `joiner`."""
+    plains = [plain_text(s) for s in strings]
+    found = {}
+    if len(plains) < 2:
+        return plains, found
+    starts, pos = [], 0
+    for text in plains:
+        starts.append(pos)
+        pos += len(text) + len(joiner)
+    joined = joiner.join(plains)
+    heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
+    crossing = []
+    for pattern, _ in _patterns(personal, strict, patterns):
+        for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
+            if bisect.bisect_right(starts, start) < bisect.bisect_right(starts, max(start, end - 1)):
+                crossing.append((start, end))
+    # Overlapping matches as one part first, so a long run matched from every piece's start is split once.
+    merged = []
+    for start, end in sorted(crossing):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    for start, end in merged:
+        first = bisect.bisect_right(starts, start) - 1
+        last = bisect.bisect_right(starts, max(start, end - 1)) - 1
+        for i in range(first, last + 1):
+            a, b = max(start - starts[i], 0), min(end - starts[i], len(plains[i]))
+            if a < b:
+                found.setdefault(i, []).append((a, b))
+    return plains, found
+
+
+def stream_secret_found(strings):
+    """Whether `strings`, pieces of one text cut anywhere, read with nothing between them, hold a secret shape:
+    in the joined text, or starting where a piece starts (_piece_starts)."""
+    plains = [plain_text(s) for s in strings]
+    joined = ''.join(plains)
+    if SECRET_TEXT.search(joined) or V1_PATTERNS[0][1].search(''.join(strings)):
+        return True
+    starts, pos = [], 0
+    for text in plains:
+        starts.append(pos)
+        pos += len(text)
+    heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
+    return any(True for _ in _piece_starts(SECRET_TEXT, joined, heads))
+
+
+def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False):
+    """The parts of `text` (plain) that redact_text() and the caller's `patterns` replace, each match read
+    on the text as it is: what a replacement keeps (a header name, `password=`) is left out. `v1_only`: only
+    V1_PATTERNS (and V1_STRICT_PATTERNS)."""
+    spans = []
+    rules = ([(p, r) for _, p, r in V1_PATTERNS + (V1_STRICT_PATTERNS if strict else ())] if v1_only
+             else _patterns(personal, strict, patterns))
+    for pattern, replacement in rules:
+        groups = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
+        for m in pattern.finditer(text):
+            a, b = m.span()
+            ends = [m.end(g) for g in groups if m.group(g) is not None]
+            if ends:
+                a = max(ends)
+            if replacement.endswith('@'):
+                b -= 1
+            if a < b and _REPLACEMENT.sub('', text[a:b]).strip('"\'\\ '):  # not an earlier replacement alone
+                spans.append((a, b))
+    return spans
+
+
+def _masked(text, spans):
+    """`text` with each of `spans` replaced by <redacted> (overlapping or touching spans as one)."""
+    out, end = [], 0
+    for a, b in sorted(spans):
+        if a > end:
+            out.append(text[end:a])
+        if b > end:
+            if not out or out[-1] != '<redacted>':
+                out.append('<redacted>')
+            end = b
+    return ''.join(out) + text[end:]
+
+
+def _masked_raw(text, spans):
+    """`text` with each of `spans` (parts of plain_text(text)) replaced by <redacted> where they lie in `text`,
+    so what is left keeps its own characters (a U+2028 that the caller's own key reads as part of a value)."""
+    plain, src = _plain_map(text)
+    if src is None:
+        return _masked(text, spans)
+    return _masked(text, [(src[a], src[b - 1] + 1) for a, b in spans if a < b])
+
+
+def _lines_spans(strings, joiner='\n', personal=False, strict=False, patterns=()):
+    """{string index: spans} for redact_across."""
+    plains, found = _across_spans(strings, joiner, personal, strict, patterns)
+    return {i: spans + _v1_spans(strings[i], strict) for i, spans in found.items()}
+
+
+def _stream_spans(strings, personal=False, strict=False, patterns=()):
+    """{string index: spans} for redact_stream."""
+    plains, found = _across_spans(strings, '', False, strict, patterns)
+    return {i: spans + _own_spans(plains[i], personal, strict, patterns) + _v1_spans(strings[i], strict)
+            for i, spans in found.items()}
+
+
+def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=()):
+    """`strings` with every secret that spans two or more of them replaced: a private key printed one line
+    per JSON value, a token split between two terminal output events. The strings are read joined by
+    `joiner` ('\n' for lines, '' for a stream cut into chunks); in each string a match crosses, the part it
+    covers becomes <redacted>. A match inside one string is left to redact(). A key whose BEGIN line has no
+    END line after it takes everything after it, as in one text."""
+    strings = list(strings)
+    for i, spans in _lines_spans(strings, joiner, personal, strict, patterns).items():
+        strings[i] = _masked_raw(strings[i], spans)
+    return strings
+
+
+def redact_stream(strings, personal=False, strict=False, patterns=()):
+    """`strings`, pieces of one text cut anywhere (terminal output events, JSON Lines records), read raw
+    with nothing between them: a string a match crosses into has the part the match covers replaced, and
+    also, read on its own text as it was, every secret of its own, so a match that runs on from the string
+    before and takes the start of the string's own secret (the word Bearer) cannot leave that secret's rest.
+    Personal data is not looked for across them (a file name ending one string and a word starting the next
+    read as an email address), only in each string's own text."""
+    strings = list(strings)
+    for i, spans in _stream_spans(strings, personal, strict, patterns).items():
+        strings[i] = _masked_raw(strings[i], spans)
+    return strings
+
+
+def _leaf_paths(value, path=()):
+    """(path, string) for each string in `value`, as text_leaves() orders them. The path is the dict keys on
+    the way down; a list position counts only in a list that mixes strings with other scalars (a record
+    such as an asciinema event [time, code, data]), so the items of a list of strings or of records share
+    a path."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _leaf_paths(v, path + (k,))
+    elif isinstance(value, list):
+        scalars = [v for v in value if not isinstance(v, (dict, list))]
+        mixed = any(isinstance(v, str) for v in scalars) and not all(isinstance(v, str) for v in scalars)
+        for i, v in enumerate(value):
+            yield from _leaf_paths(v, path + ((i,) if mixed else ('[]',)))
+
+
+def leaf_streams(value):
+    """The strings of `value` grouped by _leaf_paths() path: [[index into text_leaves(value), ...], ...].
+    Strings under one path, such as the `text` of every JSON Lines record or the items of one list, may be
+    one text cut into pieces anywhere."""
+    groups = {}
+    for i, (path, _) in enumerate(_leaf_paths(value)):
+        groups.setdefault(json.dumps(path, default=str), []).append(i)
+    return [g for g in groups.values() if len(g) > 1]
+
+
+def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
+    """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret
+    split across its strings (redact_across): all of them read as lines, and the strings under one path
+    (leaf_streams) read as one text cut anywhere and as lines on their own, so a token cut mid-token between
+    two records or two list items is caught, and so is a header whose value is in the next record."""
+    # The streams are read twice. Raw first (redact_stream), so a token whose first piece is long enough to
+    # match by itself is masked in every piece; and again once each string's own secrets are replaced, so a
+    # piece that ends next to a replacement (a Bearer token cut after the word Bearer) is read with it.
+    # The strings under one path are also read as lines on their own: read with the other fields' strings
+    # between them ({"type": "log", "text": "Cookie: "}), a header name and its value in the next record are
+    # apart. Both readings are of the strings as they were, and so is what the caller's own keys and patterns
+    # take of each string as v1 read it (a part masked first could hold the key's name); every part any of
+    # them finds goes.
+    # What each string's own rules (redact_text's patterns, v1's, the caller's) take of it read alone, as it
+    # was, is masked together with the joined readings, so a joined match that starts in the string before
+    # and takes the start of this string's own secret (a header name after a string that ends in Bearer or
+    # in password:) cannot leave that secret's rest.
+    original = value
+    leaves = list(text_leaves(value))
+    found = {}
+    rules = _caller_rules(extra_keys, patterns)
+    for i, text in enumerate(leaves):
+        found[i] = _v1_spans(text, strict, rules) + _own_spans(plain_text(text), personal, strict, patterns)
+    for group in leaf_streams(value):
+        texts = [leaves[i] for i in group]
+        for spans in (_stream_spans(texts, personal, strict, patterns),
+                      _lines_spans(texts, joiner, personal, strict, patterns)):
+            for k, parts in spans.items():
+                found.setdefault(group[k], []).extend(parts)
+    for i, spans in found.items():
+        if spans:
+            leaves[i] = _masked_raw(leaves[i], spans)
+    value = _put_leaves(value, iter(leaves))
+    value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
+    value = redact(value, extra_keys, patterns, personal, strict)
+    # Personal data is not looked for across the streams: read with nothing between, a file name ending one
+    # string and a word starting the next look like an email address (icon@3x.avif + http...).
+    leaves = list(text_leaves(value))
+    for group in leaf_streams(value):
+        for i, text in zip(group, redact_across([leaves[i] for i in group], '', False, strict, patterns)):
+            leaves[i] = text
+    # Last, the rules that read a string as a name (a {name, value} pair, a header name followed by its value
+    # in a list) are read on the document as it was: a joined match may have masked the name itself.
+    return _keyed_hidden(original, _put_leaves(value, iter(leaves)))
+
+
+def _keyed_hidden(original, value):
+    """`value` (redact() of `original` after masking) with '<redacted>' wherever redact() hides a value
+    because of a name read on `original`: the value of a {name, value} pair whose name names a secret, and
+    the item after a header name in a list. `value` has `original`'s shape, item for item."""
+    if isinstance(original, dict) and isinstance(value, dict) and len(original) == len(value):
+        pair = isinstance(original.get('name'), str) and SECRET_KEY.search(original['name'])
+        return {k: '<redacted>' if pair and ok == 'value' else _keyed_hidden(ov, v)
+                for (ok, ov), (k, v) in zip(original.items(), value.items())}
+    if isinstance(original, list) and isinstance(value, list) and len(original) == len(value):
+        out = [_keyed_hidden(o, v) for o, v in zip(original, value)]
+        for i in range(len(original) - 1):
+            if isinstance(original[i], str) and _HEADER_NAME.fullmatch(original[i].strip()) \
+                    and isinstance(original[i + 1], str):
+                out[i + 1] = '<redacted>'
+        return out
+    return value
+
+
+def document_unredacted(value, personal=False):
+    """Whether a redacted document still holds a secret: in a string, across its strings read as lines,
+    the strings under one path (leaf_streams) read as lines or (secrets only) as streams, or a private key whose lines are dict keys (as base did, the key block read
+    with the keys in place)."""
+    leaves = list(text_leaves(value))
+    if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal):
+        return True
+    for group in leaf_streams(value):
+        texts = [leaves[i] for i in group]
+        if stream_secret_found(texts) or unredacted('\n'.join(texts), personal):
+            return True
+    keyed = '\n'.join(_all_strings(value))
+    return any(name == 'private key' and pattern.search(plain_text(keyed)) for name, pattern, _ in SECRET_PATTERNS)
+
+
+def _all_strings(value):
+    """Every string in `value`, dict keys included, in document order."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _all_strings(k)
+            yield from _all_strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _all_strings(v)
 
 
 def atomic_json(path, data):
@@ -1028,24 +1719,34 @@ def support_digest_at(root, registry, commit):
     return h.hexdigest()
 
 
-def redact(value, extra_keys=(), patterns=()):
+def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
+    """`value` with secrets replaced: keys that name a secret, the value of a {name, value} pair whose name
+    does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]), and
+    SECRET_PATTERNS in text, dict keys included; `personal` and `strict` add PERSONAL_PATTERNS and
+    STRICT_PATTERNS (redact_text). A secret split across several strings is redact_document's job."""
     if isinstance(value, dict):
-        return {k: '<redacted>' if SECRET_KEY.search(str(k)) or str(k).lower() in extra_keys
-                else redact(v, extra_keys, patterns) for k, v in value.items()}
+        pair = isinstance(value.get('name'), str) and SECRET_KEY.search(value['name'])
+        out = {}
+        for k, v in value.items():
+            hidden = SECRET_KEY.search(str(k)) or str(k).lower() in extra_keys or (pair and k == 'value')
+            key = redact(k, extra_keys, patterns, personal, strict) if isinstance(k, str) else k
+            n, unique = 1, key
+            while unique in out:  # two keys redacted to the same text both stay
+                n += 1
+                unique = f'{key} ({n})'
+            out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict)
+        return out
     if isinstance(value, list):
-        return [redact(v, extra_keys, patterns) for v in value]
+        out = [redact(v, extra_keys, patterns, personal, strict) for v in value]
+        # A header name followed by its value as the next item: Node's rawHeaders, [["Authorization", "..."]].
+        for i in range(len(value) - 1):
+            if isinstance(value[i], str) and _HEADER_NAME.fullmatch(value[i].strip()) and isinstance(value[i + 1], str):
+                out[i + 1] = '<redacted>'
+        return out
     if isinstance(value, str):
-        value = SECRET_TEXT.sub('<redacted>', value)
-        value = re.sub(r'''(?i)((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*)(?:"[^"]*"|'[^']*'|[^,\s}]+)''', r'\1"<redacted>"', value)
-        value = re.sub(r'(?i)((?:password|secret|token|api[_-]?key)=)[^&\s"<>]+', r'\1<redacted>', value)
-        for key in extra_keys:
-            # The caller's own field in plain text: `key: value` or `key=value`, quoted or not. An unquoted value
-            # has no known end, so the rest of the line goes; after `=` it stops at `&` or at the next `name=`.
-            value = re.sub(rf'''(?i)((?<![\w-]){re.escape(key)}(?![\w-])[\\"'`*]*\s*(?:(=)|:)\s*)'''
-                           r'''(?:(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?=[ \t]*(?:[,;&)}\]\r\n]|$))'''
-                           r'''|(?(2)(?:(?!&|[ \t]+[\w.-]+=)[^\r\n])+|[^\r\n]+))''', r'\1<redacted>', value)
-        for pattern in patterns:
-            value = re.sub(pattern, '<redacted>', value)
+        # The caller's own keys and patterns run with the others (redact_text), on the raw text as well as on
+        # the plain text, so a value that runs on past U+2028 or a no-break space is hidden as v1 hid it.
+        value = redact_text(value, personal, strict, _caller_rules(extra_keys, patterns))
     return value
 
 
@@ -1073,34 +1774,241 @@ def trace_rules_problem(flow):
     name = spec.get('file') if isinstance(spec, dict) else None
     if not isinstance(spec, dict) or set(spec) - {'rules', 'file'} or not isinstance(spec.get('rules'), str) \
             or not spec['rules'].strip() or not isinstance(name, str) or not name.strip() \
-            or '/' in name or '\\' in name or name in ('.', '..'):
+            or '/' in name or '\\' in name or name in ('.', '..', TRACE_RULES_COPY):
         return (f"flow {flow.get('id')}: trace_rules must be {{rules: <ct-trace rules file in the project>, "
-                "file: <name of the trace file the test writes in CT_EVIDENCE_DIR>}")
+                f"file: <name of the trace file the test writes in CT_EVIDENCE_DIR, not {TRACE_RULES_COPY}>}}")
     return None
 
 
-def run_trace_rules(root, spec, evidence_dir, rules_sha256):
+# ct.py run keeps the rules file it checked in the attempt folder under this name (a .txt, so hashed among the
+# artifacts), and a receipt's trace-rule results are recomputed from that copy: editing or deleting the rules file
+# in the project afterwards does not stop the comparison.
+TRACE_RULES_COPY = 'runner-trace-rules.txt'
+
+
+def run_trace_rules(root, spec, evidence_dir, rules_sha256, rules_path=None, keep_copy=True):
     """Check a flow's trace rules against the trace its test wrote. Returns (assertions, trace_checks).
 
     The assertions carry source "runner". A missing or invalid trace or rules file, or a rules file
-    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion."""
+    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion.
+    With keep_copy, the rules checked are kept as evidence_dir/TRACE_RULES_COPY (removed when they cannot be
+    read). rules_path, when given, is read instead of the project's rules file (a kept copy).
+
+    The trace is read once (read_trace_file): the rules are checked against exactly the bytes whose sha256
+    trace_checks records as trace_sha256 (None when there was no regular file to read), so a process that swaps
+    the file during the check cannot leave one trace checked and another hashed. trace_checks.checked records
+    whether the rules were checked at all: when not, the one failed assertion is all there is."""
     import importlib.util
     spec_ = importlib.util.spec_from_file_location('ct_trace', Path(__file__).resolve().parent / 'ct-trace.py')
     tool = importlib.util.module_from_spec(spec_)
     spec_.loader.exec_module(tool)
     expected = (f"[trace rules {spec['rules']}] the test writes the trace {spec['file']} to CT_EVIDENCE_DIR "
                 'and every rule is checked')
+    copy = Path(evidence_dir) / TRACE_RULES_COPY
+    data_, trace_error = read_trace_file(Path(evidence_dir) / spec['file'])
+    trace_sha256 = hashlib.sha256(data_).hexdigest() if data_ is not None else None
+    checked = False
     try:
-        rules_path = local_file(root, spec['rules'])
-        if digest(rules_path) != rules_sha256:
+        if keep_copy and os.path.lexists(copy):
+            copy.unlink()  # a file of this name the test wrote is not the runner's copy
+        source = Path(rules_path) if rules_path is not None else local_file(root, spec['rules'])
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != rules_sha256:
             raise tool.InputError('the rules file changed while the test ran')
-        results = tool.evaluate(tool.load_rules(str(rules_path)), tool.load_trace(str(Path(evidence_dir) / spec['file'])))
+        if data_ is None:
+            raise tool.InputError(trace_error)
+        if keep_copy:
+            copy.write_bytes(data)
+        results = tool.evaluate(tool.load_rules(str(copy if keep_copy else source)), tool.parse_trace(data_))
+        checked = True
     except (tool.InputError, ValueError, OSError) as exc:
         results = [{'expected': expected, 'observed': f'{exc}; no trace rule was checked', 'passed': False}]
     assertions = [{**r, 'source': 'runner'} for r in results]
     return assertions, {'checked_by': 'runner', 'rules': spec['rules'], 'rules_sha256': rules_sha256,
                         'file': spec['file'], 'rules_checked': sum(1 for r in results if 'rule' in r),
-                        'passed': all(a['passed'] for a in assertions)}
+                        'passed': all(a['passed'] for a in assertions), 'checked': checked,
+                        'trace_sha256': trace_sha256}
+
+
+def read_trace_file(path):
+    """(bytes, None) for the regular file at path, read once and not through a link; else (None, why not)."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as exc:
+        return None, f'cannot read trace: {exc.strerror}'
+    if stat.S_ISLNK(mode):
+        return None, f'the trace {os.path.basename(path)} is a link, not a file the test wrote'
+    if not stat.S_ISREG(mode):
+        return None, 'cannot read trace: not a regular file'
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except OSError as exc:
+        return None, f'cannot read trace: {exc.strerror}'
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, 'cannot read trace: not a regular file'
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b''.join(chunks), None
+    except OSError as exc:
+        return None, f'cannot read trace: {exc.strerror}'
+    finally:
+        os.close(fd)
+
+
+# ct.py run writes what it checks itself after the test into output.txt, right after the Command line and before
+# the test writes anything: the trace rules with the hash of the rules file, and whether probes run. output.txt is
+# hashed among the artifacts, so a receipt cannot drop these results, or claim another rules hash, by editing
+# result.json alone (recorded_assertions_problem), nor add runner results the runner never recorded checking.
+# Receipts recorded before this have no such lines, so runner results in them are not taken as evidence.
+TRACE_HEADER = 'Clickthrough: the runner checks trace rules '
+PROBES_HEADER = 'Clickthrough: the runner checks probes and keeps their results in probes.json'
+# Always the last runner line, even when the runner checks nothing itself: the test's output starts after it, so a
+# test that prints TRACE_HEADER or PROBES_HEADER cannot pass its line off as the runner's (runner_checks_declared).
+RUNNER_END = 'Clickthrough: the test output follows'
+# The test's stdout is output.txt, which it can also open by path or seek back in: ct.py run compares the file's
+# start with what it wrote once the test is done and, when the test rewrote it, writes its own lines again with this
+# one before RUNNER_END, keeps what the file held after them, and records REWRITTEN_ASSERTION as a failure.
+RUNNER_LINES_REWRITTEN = 'Clickthrough: the test rewrote the runner lines above; ct.py run wrote them again'
+# The failure ct.py run appends first among its own when it stopped the command at --timeout (exit code 124).
+TIMEOUT_ASSERTION = re.compile(r'test command completes within --timeout \S+ s')
+TIMEOUT_OBSERVED = 'timed out; the command was stopped'
+
+
+def timeout_assertion(assertion):
+    """Whether this is exactly the failure ct.py run records when it stopped the command at --timeout."""
+    return isinstance(assertion, dict) and TIMEOUT_ASSERTION.fullmatch(str(assertion.get('expected'))) is not None \
+        and assertion == {'expected': assertion['expected'], 'observed': TIMEOUT_OBSERVED, 'passed': False,
+                          'source': 'runner'}
+
+
+REWRITTEN_ASSERTION = {'expected': 'the runner lines in output.txt stay as ct.py run wrote them',
+                       'observed': 'the test rewrote them', 'passed': False}
+
+
+# After the test and the trace-rule check, ct.py run ends output.txt with the hash of the trace bytes it checked the
+# rules against (null when there was no regular file to read: none written, a folder, a link) and whether it checked
+# the rules at all, and keeps the same in trace_checks (trace_sha256, checked). The gate requires the receipt folder's
+# trace file to still have that hash (or still be no regular file): a trace written, removed or swapped after the run
+# cannot back a recomputed pass. This also covers a trace file whose extension is not hashed among the artifacts
+# (.ndjson). Where the rules were not checked (no trace, the rules file changed, missing or refused), the runner's one
+# 'no trace rule was checked' failure is the only trace result the gate accepts, even if what stopped the check was
+# undone afterwards.
+TRACE_READ = 'Clickthrough: the runner checked the trace file '
+
+
+def trace_file_sha256(path):
+    """The sha256 of the regular file at path (not followed through a link), or None when there is none to read."""
+    data, _ = read_trace_file(path)
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def trace_read_line(name, sha256, checked):
+    return TRACE_READ + json.dumps({'checked': checked, 'file': name, 'sha256': sha256}, sort_keys=True) + '\n'
+
+
+def runner_trace_read(text):
+    """The {file, sha256} ct.py run recorded on the last line of output.txt for the trace it checked, or None."""
+    last = text.rstrip('\n').rsplit('\n', 1)[-1]
+    if not last.startswith(TRACE_READ):
+        return None
+    try:
+        record = json.loads(last[len(TRACE_READ):])
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or set(record) != {'checked', 'file', 'sha256'} or not isinstance(record['file'], str) \
+            or not isinstance(record['checked'], bool) or (record['checked'] and record['sha256'] is None) \
+            or not (record['sha256'] is None or (isinstance(record['sha256'], str)
+                                                 and re.fullmatch(r'[0-9a-f]{64}', record['sha256']))):
+        return None
+    return record
+
+
+def runner_probes_planned(probes):
+    return bool(probes and (probes['probes'] or probes['claims']))
+
+
+def runner_checks_header(trace_spec, rules_sha256, probes, rewritten=False):
+    lines = ''
+    if trace_spec is not None:
+        lines += TRACE_HEADER + json.dumps({'rules': trace_spec['rules'], 'file': trace_spec['file'],
+                                            'rules_sha256': rules_sha256}, sort_keys=True) + '\n'
+    if runner_probes_planned(probes):
+        lines += PROBES_HEADER + '\n'
+    if rewritten:
+        lines += RUNNER_LINES_REWRITTEN + '\n'
+    return lines + RUNNER_END + '\n'
+
+
+def runner_checks_declared(text):
+    """(trace, probes, rewritten) from the lines ct.py run wrote after the Command line of output.txt: trace is the
+    {rules, file, rules_sha256} it checked (None when none), probes whether it ran probes, rewritten whether the
+    test rewrote those lines (RUNNER_LINES_REWRITTEN). Those lines count only when RUNNER_END follows them: without
+    it (a receipt from before it, or lines the test printed itself) the runner recorded no checks, so
+    (None, False, False)."""
+    lines = text.split('\n')[1:5]
+    trace = None
+    if lines and lines[0].startswith(TRACE_HEADER):
+        try:
+            trace = json.loads(lines.pop(0)[len(TRACE_HEADER):])
+        except ValueError:
+            trace = {}
+        if not isinstance(trace, dict):
+            trace = {}
+    probes = bool(lines) and lines[0] == PROBES_HEADER
+    if probes:
+        lines.pop(0)
+    rewritten = bool(lines) and lines[0] == RUNNER_LINES_REWRITTEN
+    if rewritten:
+        lines.pop(0)
+    if not lines or lines[0] != RUNNER_END:
+        return None, False, False
+    return trace, probes, rewritten
+
+
+def keep_runner_lines(path, runner_lines, rewritten_lines):
+    """After the test: the runner lines (`runner_lines`, the Command line and runner_checks_header) that output.txt
+    at `path` must still start with. When the test rewrote them (its stdout is that file, which it can seek in or
+    open by path), output.txt is replaced by `rewritten_lines` (the same with RUNNER_LINES_REWRITTEN) followed by
+    everything the file held. Returns (rewritten, the bytes output.txt must now start with)."""
+    data = Path(path).read_bytes()
+    if data.startswith(runner_lines.encode('utf-8')):
+        return False, runner_lines.encode('utf-8')
+    # A new file in place of the old one: a process still holding the old one open cannot write into it.
+    temporary = Path(str(path) + '.runner')
+    temporary.write_bytes(rewritten_lines.encode('utf-8') + data)
+    os.replace(temporary, path)
+    return True, rewritten_lines.encode('utf-8')
+
+
+def runner_results_flow_problem(flow, receipt):
+    """Why an executed receipt's runner results are not ones its flow makes ct.py run check, or None.
+
+    The gate has already pinned the flow as the run saw it (flow_sha256 covers trace_rules, probes, persisted and
+    side_effects). ct.py run checks trace rules only for a flow that declares trace_rules, with that rules file and
+    trace file, and runs probes only for a flow with probes or claims, so runner results of a kind the flow does not
+    declare were added after the run."""
+    if not isinstance(receipt, dict) or receipt.get('evidence_source') != EXECUTED:
+        return None
+    assertions = receipt.get('assertions') if isinstance(receipt.get('assertions'), list) else []
+    # The timeout failure is the runner's for every flow (it is no trace-rule or probe result).
+    runner = [a for a in assertions if isinstance(a, dict) and a.get('source') == 'runner' and not timeout_assertion(a)]
+    spec = flow.get(TRACE_RULES)
+    if any('probe_id' not in a for a in runner) or receipt.get('trace_checks') is not None:
+        if not isinstance(spec, dict):
+            return 'it has runner trace-rule results, but the flow declares no trace_rules for ct.py run to check'
+        checks = receipt.get('trace_checks')
+        if not isinstance(checks, dict) or (checks.get('rules'), checks.get('file')) != (spec.get('rules'), spec.get('file')):
+            return "its trace_checks are not the flow's trace_rules (rules file and trace file)"
+    if any('probe_id' in a for a in runner) or receipt.get('outcome_checks') is not None:
+        # ct_probe.plan: the flow's probes, and its persisted and side_effects claims.
+        if not any(flow.get(k) for k in ('probes', 'persisted', 'side_effects')):
+            return 'it has runner probe results, but the flow declares no probes or claims for ct.py run to check'
+    return None
 
 
 def trace_rules_outcome(root, flow, receipt):
@@ -1112,7 +2020,9 @@ def trace_rules_outcome(root, flow, receipt):
         return trace_rules_problem(flow)
     if not isinstance(receipt, dict):
         return 'its receipt cannot be read'
-    if receipt.get('evidence_source', EXECUTED) != EXECUTED:
+    if 'evidence_source' not in receipt:
+        return MISSING_SOURCE
+    if receipt.get('evidence_source') != EXECUTED:
         return 'agent-reported pass: the runner did not check its trace rules'
     checks = receipt.get('trace_checks')
     if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' or checks.get('passed') is not True:
@@ -2183,7 +3093,7 @@ def not_checked_reasons(receipt):
     and only the quick check's own report of a step that could not run (kept by ct.py run) says nothing
     was observed."""
     assertions = receipt.get('assertions') if isinstance(receipt, dict) else None
-    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED:
+    if not isinstance(receipt, dict) or receipt.get('evidence_source') != EXECUTED:
         return None
     if not isinstance(assertions, list) or any(not isinstance(a, dict) for a in assertions):
         return None
@@ -2197,6 +3107,7 @@ def not_checked_reasons(receipt):
 ASSERTIONS_FILE = 'assertions.json'
 NO_ASSERTIONS = 'test records its observed assertions'
 EXIT_ASSERTION = 'test command completes successfully'
+NO_ASSERTIONS_FILE = 'test wrote no observed assertions to CT_ASSERTIONS_FILE'
 EXIT_LINE = re.compile(r'^Clickthrough: the command exited with code (-?\d+)$', re.M)
 
 
@@ -2207,63 +3118,257 @@ def _listed(receipt, relative):
 
 
 def recorded_assertions_problem(root, receipt, result_path):
-    """Why an executed receipt disagrees with what its own run wrote next to it, or None.
+    """Why a receipt disagrees with what its own run wrote next to it, or None.
 
     ct.py run keeps the test's assertions.json (hashed among the artifacts) and copies it into result.json: it
     may drop an outcome "not_checked" the quick check did not report, replaces an unusable file with one failed
-    assertion, and appends only assertions with source "runner" and the failed exit-code assertion. Any other
-    difference in count, expectation, observation, outcome or pass, or an exit code other than the one output.txt
-    records, means result.json was changed after the run: the receipt is invalid, never a pass. A receipt folder
-    with no assertions.json (receipts written by other tools) is not compared. An agent-reported receipt is
+    assertion, and appends only assertions with source "runner" (compared with probes.json and the trace rules by
+    runner_assertions_problem) and the failed exit-code assertion. Any other difference in count or in any field
+    (case_ids, check_ids and flag included), a status the exit code and assertions do not give, or an exit code
+    other than the one output.txt records, means result.json was changed after the run: the receipt is invalid,
+    never a pass. Every receipt that
+    is not agent-reported is compared this way: ct.py run always hashes output.txt, and always keeps assertions.json
+    unless the test wrote none, which it records as one failed assertion. A missing or unlisted assertions.json or
+    output.txt is therefore an invalid receipt, not a receipt that cannot be compared. An agent-reported receipt is
     compared with its observations.json instead (recorded_observations_problem)."""
-    if isinstance(receipt, dict) and receipt.get('evidence_source') == AGENT_REPORTED \
-            and isinstance(result_path, str) and result_path:
-        return recorded_observations_problem(root, receipt, result_path)
-    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED \
-            or not isinstance(result_path, str) or not result_path:
+    if not isinstance(receipt, dict) or not isinstance(result_path, str) or not result_path:
         return None
+    if receipt.get('evidence_source') == AGENT_REPORTED:
+        return recorded_observations_problem(root, receipt, result_path)
     folder = os.path.dirname(os.path.normpath(result_path))
+    # The exit code first, so no later return can skip it. ct.py run records a whole number: 0.0 or false equal 0
+    # in Python and would pass the comparison with output.txt, so any other type is an edited receipt.
+    code = receipt.get('exit_code')
+    if type(code) is not int:
+        return f'its exit_code {code!r} is not the whole number ct.py run records'
+    output = os.path.join(folder, 'output.txt')
+    if not _listed(receipt, output):
+        return f'{output} (the command transcript ct.py run hashes with every receipt) is not among its artifacts'
+    try:
+        transcript = local_file(root, output, nonempty=False).read_text(encoding='utf-8', errors='replace')
+    except (OSError, ValueError):
+        return 'output.txt is listed among the artifacts but cannot be read'
+    found = EXIT_LINE.findall(transcript)
+    if found and code != int(found[-1]):
+        return f'result.json records exit code {code!r}, output.txt records {found[-1]}'
     relative = os.path.join(folder, ASSERTIONS_FILE)
     path = Path(root) / relative
     listed = _listed(receipt, relative)
-    if not os.path.lexists(path):
-        return f'{ASSERTIONS_FILE} is listed among the artifacts but is gone' if listed else None
-    if not listed:
-        return f'{relative} is in the receipt folder but not among its hashed artifacts'
     result = receipt.get('assertions')
     if not isinstance(result, list) or any(not isinstance(a, dict) for a in result):
         return None  # reported by the shape checks
-    try:
-        written = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        written = None
-    if assertion_problem(written) or any(a.get('source') == 'runner' for a in written):
-        # The runner recorded one failed assertion in place of an unusable file.
-        if not result or result[0].get('passed') is not False or result[0].get('expected') != NO_ASSERTIONS:
-            return f'the test wrote no usable {ASSERTIONS_FILE}, but result.json does not record that as a failure'
+    if receipt.get('status') != ('pass' if code == 0 and all(a.get('passed') is True for a in result) else 'fail'):
+        return f'its status {receipt.get("status")!r} is not what its exit code and assertions make it'
+    if not os.path.lexists(path):
+        if listed:
+            return f'{ASSERTIONS_FILE} is listed among the artifacts but is gone'
+        # ct.py run keeps no assertions.json only when the test wrote none, and records exactly that, with no
+        # other field (an added outcome "not_checked" would turn the failure into "nothing observed").
+        if not result or result[0] != {'expected': NO_ASSERTIONS, 'observed': f'{NO_ASSERTIONS_FILE}; exit {code}',
+                                       'passed': False}:
+            return (f'{ASSERTIONS_FILE} is missing from the receipt folder, and result.json does not record that the '
+                    'test wrote none (ct.py run keeps the file the test wrote, hashed among the artifacts)')
         extra = result[1:]
+    elif not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
     else:
-        if len(result) < len(written):
-            return f'result.json lists {len(result)} assertion(s), the test wrote {len(written)} in {ASSERTIONS_FILE}'
-        for number, (mine, kept) in enumerate(zip(written, result), 1):
-            if any(kept.get(k) != mine.get(k) for k in ('expected', 'observed', 'passed')):
-                return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
-            if kept.get('outcome') != mine.get('outcome') and not (mine.get('outcome') == NOT_CHECKED
-                                                                   and 'outcome' not in kept):
-                return f'assertion {number} in result.json has another outcome than in {ASSERTIONS_FILE}'
-        extra = result[len(written):]
-    if any(a.get('source') != 'runner' and not (a.get('expected') == EXIT_ASSERTION and a.get('passed') is False)
-           for a in extra):
-        return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
-    output = os.path.join(folder, 'output.txt')
-    if _listed(receipt, output):
         try:
-            found = EXIT_LINE.findall(local_file(root, output, nonempty=False).read_text(encoding='utf-8',
-                                                                                         errors='replace'))
+            written = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            found = []
-        if found and receipt.get('exit_code') != int(found[-1]):
-            return f'result.json records exit code {receipt.get("exit_code")!r}, output.txt records {found[-1]}'
+            written = None
+        if assertion_problem(written) or any(a.get('source') == 'runner' for a in written):
+            # The runner recorded one failed assertion in place of an unusable file, with no other field.
+            first = result[0] if result else {}
+            if set(first) != {'expected', 'observed', 'passed'} or first.get('passed') is not False \
+                    or first.get('expected') != NO_ASSERTIONS or not str(first.get('observed')).endswith(f'; exit {code}'):
+                return f'the test wrote no usable {ASSERTIONS_FILE}, but result.json does not record that as a failure'
+            extra = result[1:]
+        else:
+            if len(result) < len(written):
+                return f'result.json lists {len(result)} assertion(s), the test wrote {len(written)} in {ASSERTIONS_FILE}'
+            for number, (mine, kept) in enumerate(zip(written, result), 1):
+                # Every field, not only expected/observed/passed: the gate also reads case_ids, check_ids, flag
+                # and outcome. ct.py run copies the test's assertion unchanged, but may drop outcome "not_checked".
+                if kept != mine and kept != {k: v for k, v in mine.items()
+                                             if not (k == 'outcome' and v == NOT_CHECKED)}:
+                    return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
+            extra = result[len(written):]
+    return runner_assertions_problem(root, receipt, folder, result, extra, runner_checks_declared(transcript),
+                                     runner_trace_read(transcript))
+
+
+def runner_assertions_problem(root, receipt, folder, result, extra, declared=(None, False, False), trace_read=None):
+    """Why the assertions ct.py run appended after the test's own disagree with what it recorded, or None.
+
+    In order: the timeout failure when ct.py run stopped the command at --timeout (exit code 124), the trace-rule
+    results (source "runner", recomputed from the trace file in the receipt folder and the
+    rules file, and summed up in trace_checks), the probe results (source "runner" with a probe_id, one per probe
+    in probes.json that ran, which must equal outcome_checks), and, only when every assertion passed but the command
+    did not exit 0, the failed exit-code assertion with nothing but expected, observed and passed. declared is what
+    output.txt says the runner checked (runner_checks_declared): those results must be there, with the rules hash
+    it names, and no runner result (trace_checks, outcome_checks, a runner probes.json) it does not name. When it
+    says the test rewrote the runner lines, REWRITTEN_ASSERTION takes the exit-code assertion's place, and must be
+    there. trace_read is what the last line of output.txt records about the trace file the runner checked
+    (runner_trace_read): when trace rules were checked it must be there, trace_checks must name the same hash, and the
+    trace file in the receipt folder must still have it."""
+    code = receipt.get('exit_code')
+    declared_trace, declared_probes, rewritten = (tuple(declared) + (False,))[:3]
+    trace, probes, rest = [], [], list(extra)
+    if rest and timeout_assertion(rest[0]):
+        # ct.py run stopped the command at --timeout and recorded that first, before any trace or probe result; it
+        # is a failure, so it cannot make anything pass, but it must agree with the exit code the runner gives it.
+        if code != 124:
+            return f'it records that the command timed out, but its exit code is {code!r}, not 124'
+        rest.pop(0)
+    while rest and rest[0].get('source') == 'runner' and 'probe_id' not in rest[0]:
+        trace.append(rest.pop(0))
+    while rest and rest[0].get('source') == 'runner' and 'probe_id' in rest[0]:
+        probes.append(rest.pop(0))
+    if rewritten:
+        if rest != [REWRITTEN_ASSERTION]:
+            return ('output.txt records that the test rewrote the runner lines, but result.json does not record that '
+                    'as the failure ct.py run records')
+    elif rest and (rest != [{'expected': EXIT_ASSERTION, 'observed': f'exit {code}', 'passed': False}] or code == 0
+                   or not all(a.get('passed') is True for a in result[:-1])):
+        return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
+    # Runner results exist only where output.txt (hashed) records, from before the test started, that the runner
+    # checks them. Without that line nothing the receipt folder holds can back them: a rules file, trace or
+    # probes.json added afterwards (or a runner result appended in result.json) would add coverage nobody observed.
+    if declared_trace is None and (trace or receipt.get('trace_checks') is not None):
+        return ('it has runner trace-rule results, but output.txt records no trace rules the runner checked (ct.py '
+                'run records them before the test starts)')
+    if not declared_probes and (probes or receipt.get('outcome_checks') is not None
+                                or _runner_probes_kept(root, receipt, folder)):
+        return ('it has runner probe results, but output.txt records no probes the runner ran (ct.py run records '
+                'them before the test starts)')
+    if declared_trace is not None:
+        checks = receipt.get('trace_checks')
+        if not isinstance(checks, dict) or {k: checks.get(k) for k in ('rules', 'file', 'rules_sha256')} != declared_trace:
+            return ('its trace_checks are not the trace rules output.txt records the runner checked (rules file, trace '
+                    'file and rules hash)')
+    if declared_trace is not None:
+        name = declared_trace.get('file')
+        if not isinstance(name, str) or not isinstance(trace_read, dict) or trace_read.get('file') != name:
+            return ('output.txt does not end with the record of the trace file the runner checked its trace rules '
+                    'against (ct.py run writes it after the check)')
+        if not isinstance(checks.get('trace_sha256', ''), (str, type(None))) \
+                or checks.get('trace_sha256', '') != trace_read['sha256']:
+            return 'its trace_checks do not name the trace file hash output.txt records the runner checked'
+        if checks.get('checked') is not trace_read['checked']:
+            return 'its trace_checks do not say what output.txt records about whether the runner checked the rules'
+        trace_file = os.path.join(folder, name)
+        if '/' in name or '\\' in name or name in ('', '.', '..') \
+                or trace_file_sha256(Path(root) / trace_file) != trace_read['sha256']:
+            return (f'{trace_file} is not the trace file the runner checked (output.txt records '
+                    + (f'sha256 {trace_read["sha256"]}' if trace_read['sha256'] else 'that there was none')
+                    + '): it was written, removed or changed after the run')
+        problem = _trace_checks_problem(root, receipt, folder, trace, trace_read['sha256'], trace_read['checked'])
+        if problem:
+            return problem
+    # output.txt saying the runner ran probes means the run had probe results, even with probes.json gone from the
+    # folder and the list.
+    if declared_probes:
+        return _probe_checks_problem(root, receipt, folder, probes)
+    return None
+
+
+PROBES_FILE = 'probes.json'
+UNCHECKED_TRACE = '; no trace rule was checked'
+
+
+def _trace_checks_problem(root, receipt, folder, trace, trace_sha256=None, checked=False):
+    checks = receipt.get('trace_checks')
+    if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' \
+            or not all(isinstance(checks.get(k), str) and checks[k] for k in ('rules', 'file', 'rules_sha256')) \
+            or '/' in checks['file'] or '\\' in checks['file'] or checks['file'] in ('.', '..'):
+        return 'its runner trace-rule results have no trace_checks record as ct.py run writes it'
+    if checks.get('passed') is not all(a.get('passed') is True for a in trace) \
+            or checks.get('rules_checked') != sum(1 for a in trace if 'rule' in a):
+        return 'its trace_checks do not sum up its runner trace-rule results'
+    trace_file = os.path.join(folder, checks['file'])
+    exists = os.path.lexists(Path(root) / trace_file)
+    if exists and os.path.isdir(Path(root) / trace_file) and not os.path.islink(Path(root) / trace_file):
+        exists = False  # a folder in its place: nothing was read, and nothing to hash
+    if exists and Path(trace_file).suffix.lower() in ARTIFACT_TYPES and not _listed(receipt, trace_file):
+        return f'{trace_file} (the trace its rules were checked against) is not among its hashed artifacts'
+    # A failure the runner recorded because it could not check (no trace, or the rules file changed during the
+    # run) cannot make anything pass; and where output.txt records that it did not check, it is all there can be,
+    # whatever the trace hash and even if what stopped the check was undone since.
+    unchecked = len(trace) == 1 and set(trace[0]) == {'expected', 'observed', 'passed', 'source'} \
+        and trace[0]['passed'] is False and str(trace[0]['observed']).endswith(UNCHECKED_TRACE)
+    if not checked or trace_sha256 is None:
+        if unchecked:
+            return None
+        return (f'output.txt records that the runner did not check the trace rules against {trace_file}, but '
+                'result.json has trace-rule results other than its one failure saying so')
+    if unchecked:
+        return ('output.txt records that the runner checked the trace rules, but result.json has its failure saying '
+                'no trace rule was checked')
+    # Recomputed from the copy of the rules ct.py run kept in the receipt folder, whatever happened to the project's
+    # rules file since; the copy must have the hash trace_checks names, which is the one output.txt records when it
+    # records one (checked above). Receipts recorded before the copy was kept fall back to the project's rules file.
+    rules_path = None
+    for candidate in (os.path.join(folder, TRACE_RULES_COPY), checks['rules']):
+        try:
+            path = local_file(root, candidate)
+            if digest(path) == checks['rules_sha256']:
+                rules_path = path
+                break
+        except (OSError, ValueError):
+            continue
+    if rules_path is None:
+        # Nothing to recompute from. Failed results cannot make anything pass, but a passing result is not taken
+        # on result.json's word: the receipt is invalid (it is stale for its trace rules anyway).
+        if checks['passed'] is not False:  # it equals whether every trace result passed (checked above)
+            return (f'its runner trace-rule results cannot be recomputed: neither {TRACE_RULES_COPY} in the receipt '
+                    f'folder nor {checks["rules"]} has the rules hash they were checked with')
+        return None
+    recomputed, again = run_trace_rules(root, {'rules': checks['rules'], 'file': checks['file']}, Path(root) / folder,
+                                        checks['rules_sha256'], rules_path=rules_path, keep_copy=False)
+    if recomputed != trace or again['trace_sha256'] != trace_sha256:
+        return (f'its runner trace-rule results are not what the rules in {checks["rules"]} give for the trace '
+                f'{trace_file}')
+    return None
+
+
+def _runner_probes_kept(root, receipt, folder):
+    relative = os.path.join(folder, PROBES_FILE)
+    if not os.path.lexists(Path(root) / relative):
+        return _listed(receipt, relative)
+    try:
+        kept = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return _listed(receipt, relative)
+    return isinstance(kept, dict) and kept.get('checked_by') == 'runner'
+
+
+def _probe_checks_problem(root, receipt, folder, probes):
+    relative = os.path.join(folder, PROBES_FILE)
+    listed = _listed(receipt, relative)
+    if not os.path.lexists(Path(root) / relative):
+        return (f'{PROBES_FILE} is listed among the artifacts but is gone' if listed else
+                f'{PROBES_FILE} is missing from the receipt folder (ct.py run keeps the probe results, hashed among '
+                'the artifacts, with every receipt that has runner probe results)')
+    if not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
+    try:
+        kept = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        kept = None
+    if not isinstance(kept, dict) or not isinstance(kept.get('probes'), list) \
+            or any(not isinstance(r, dict) for r in kept['probes']):
+        return f'{PROBES_FILE} cannot be read as the probe results the run recorded'
+    if receipt.get('outcome_checks') != kept:
+        return f'its outcome_checks are not the probe results recorded in {PROBES_FILE}'
+    ran = [r for r in kept['probes'] if r.get('verdict') != 'skipped']
+    if len(ran) != len(probes):
+        return f'result.json lists {len(probes)} runner probe assertion(s), {PROBES_FILE} records {len(ran)} probe(s) run'
+    for r, a in zip(ran, probes):
+        if set(a) != {'expected', 'observed', 'passed', 'source', 'probe_id'} or a['probe_id'] != r.get('id') \
+                or a['passed'] is not (r.get('verdict') == 'pass') \
+                or not str(a['observed']).startswith(f'{r.get("verdict")}: ') \
+                or not str(a['expected']).startswith(f'runner probe {r.get("id")} ({r.get("kind")}) backs: '):
+            return f'its runner probe assertion for {a.get("probe_id")!r} is not the result recorded in {PROBES_FILE}'
     return None
 
 
@@ -2275,14 +3380,17 @@ def recorded_observations_problem(root, receipt, result_path):
 
     ct.py record copies the (redacted) observations into observations.json, hashed among the artifacts, and writes
     their steps and assertions into result.json unchanged, with status fail when an assertion did not pass. Any
-    other difference means result.json was changed after it was recorded: the receipt is invalid, never a pass. A
-    receipt folder with no observations.json (receipts written by other tools) is not compared."""
+    other difference means result.json was changed after it was recorded: the receipt is invalid, never a pass. An
+    agent-reported receipt is only ever written by ct.py record, so one whose folder has no observations.json, or
+    whose artifacts do not list it, is invalid as well: deleting the copy must not make an edited walk pass."""
     folder = os.path.dirname(os.path.normpath(result_path))
     relative = os.path.join(folder, OBSERVATIONS_FILE)
     path = Path(root) / relative
     listed = _listed(receipt, relative)
     if not os.path.lexists(path):
-        return f'{OBSERVATIONS_FILE} is listed among the artifacts but is gone' if listed else None
+        return (f'{OBSERVATIONS_FILE} is listed among the artifacts but is gone' if listed else
+                f'{OBSERVATIONS_FILE} is missing from the receipt folder (ct.py record keeps a hashed copy of the '
+                'observations with every agent-reported receipt)')
     if not listed:
         return f'{relative} is in the receipt folder but not among its hashed artifacts'
     try:
@@ -2851,7 +3959,7 @@ def receipt_source(root, flow):
         receipt = json.loads(local_file(root, (flow.get('last_run') or {}).get('result')).read_text())
     except (OSError, ValueError, TypeError, AttributeError):
         return None
-    return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
+    return receipt.get('evidence_source') if isinstance(receipt, dict) else None
 
 
 def _reads_as_executed_failure(receipt, root=None, path=None):
@@ -2973,7 +4081,9 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         receipt = json.loads(local_file(root, last.get('result')).read_text())
         if not isinstance(receipt, dict) or receipt.get('version') != 1:
             raise ValueError('result must be a version 1 execution receipt')
-        source = receipt.get('evidence_source', EXECUTED)
+        if 'evidence_source' not in receipt:
+            raise ValueError(MISSING_SOURCE)
+        source = receipt.get('evidence_source')
         if source not in (EXECUTED, AGENT_REPORTED):
             raise ValueError(f'unknown evidence_source {source!r}')
         executed = source == EXECUTED
@@ -3002,6 +4112,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if executed:
             if not receipt.get('command') or not receipt.get('recorded_at'):
                 errors.append(f'{fid}: result needs command and recorded_at')
+            if type(receipt.get('exit_code')) is not int:
+                errors.append(f'{fid}: result needs the exit_code ct.py run records, a whole number')
             if receipt.get('test_sha256') not in content_digests(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
             # ct.py run records the helpers next to the tests; a receipt without them cannot show
@@ -3026,7 +4138,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: passing result contains failed assertions or command')
         if flow['status'] == 'fail' and all(a['passed'] for a in assertions):
             errors.append(f'{fid}: failed result needs a failed assertion')
-        changed = recorded_assertions_problem(root, receipt, last.get('result'))
+        changed = recorded_assertions_problem(root, receipt, last.get('result')) \
+            or runner_results_flow_problem(flow, receipt)
         if changed:
             errors.append(f'{fid}: result.json does not match what its run recorded ({changed}); a receipt edited after '
                           'the run is invalid evidence, rerun the flow')

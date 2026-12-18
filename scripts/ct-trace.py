@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ct_core import SECRET_TEXT, atomic_json, assertion_problem  # noqa: E402
+from ct_core import SECRET_KEY, atomic_json, assertion_problem, personal_found, secret_found  # noqa: E402
 
 EVENT_FIELDS = {
     'tool_call': {'name': str},
@@ -41,7 +41,7 @@ RULE_FIELDS = {
     'max_calls': ({'max'}, {'tool', 'arguments'}),
     'order': ({'tools'}, set()),
     'no_tool_after_refusal': (set(), set()),
-    'arguments_exclude': (set(), {'tools', 'secrets', 'values', 'patterns'}),
+    'arguments_exclude': (set(), {'tools', 'secrets', 'personal', 'values', 'patterns'}),
     'memory_isolation': ({'write_scope', 'read_scope'}, set()),
     'handoff_reaches': ({'agent'}, {'from'}),
     'errors_recovered': (set(), set()),
@@ -58,11 +58,18 @@ class AssertionsFileError(InputError):
 
 
 def load_trace(path):
-    events = []
     try:
-        lines = Path(path).read_text(encoding='utf-8').splitlines()
+        data = Path(path).read_bytes()
     except OSError as exc:
         raise InputError(f'cannot read trace: {exc.strerror}')
+    return parse_trace(data)
+
+
+def parse_trace(data):
+    """The events of a trace given as its bytes (so a caller can check exactly the bytes it hashed)."""
+    events = []
+    try:
+        lines = data.decode('utf-8').splitlines()
     except UnicodeDecodeError:
         raise InputError('trace is not UTF-8 text')
     for number, line in enumerate(lines, 1):
@@ -152,8 +159,10 @@ def check_rule_values(rid, rule):
         need(isinstance(rule['tools'], list) and len(rule['tools']) >= 2 and all(isinstance(t, str) and t for t in rule['tools'])
              and len(set(rule['tools'])) == len(rule['tools']), 'tools must list at least two distinct tool names')
     if rule['kind'] == 'arguments_exclude':
-        need(rule.get('secrets') is True or rule.get('values') or rule.get('patterns'), 'set secrets: true, values or patterns')
+        need(rule.get('secrets') is True or rule.get('personal') is True or rule.get('values') or rule.get('patterns'),
+             'set secrets: true, personal: true, values or patterns')
         need(rule.get('secrets', True) in (True, False), 'secrets must be true or false')
+        need(rule.get('personal', True) in (True, False), 'personal must be true or false')
         for field in ('tools', 'values', 'patterns'):
             if field in rule:
                 need(isinstance(rule[field], list) and all(isinstance(v, str) and v for v in rule[field]),
@@ -318,6 +327,34 @@ def rule_no_tool_after_refusal(rule, events, calls):
     return 'pass', expected, f'{refusals} refusal(s), no tool call followed'
 
 
+def keys(value):
+    """Every dict key in `value`, at any depth: a key can carry a secret too ({"https://x/cb?code=...": 1})."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key)
+            yield from keys(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from keys(item)
+
+
+def secret_named(value):
+    """Whether `value` holds text under a key that names a secret ({"password": "..."}), or as the value of
+    a {name, value} pair whose name does (a HAR header): what ct_core.redact replaces whatever it looks
+    like. Numbers, booleans, empty text and digits alone ("max_tokens": 500) are not counted."""
+    if isinstance(value, dict):
+        pair = isinstance(value.get('name'), str) and SECRET_KEY.search(value['name'])
+        for key, item in value.items():
+            if (SECRET_KEY.search(str(key)) or (pair and key == 'value')) and isinstance(item, str) \
+                    and item.strip() and not item.strip().isdigit():
+                return True
+            if secret_named(item):
+                return True
+    elif isinstance(value, list):
+        return any(secret_named(item) for item in value)
+    return False
+
+
 def rule_arguments_exclude(rule, events, calls):
     tools = rule.get('tools')
     folded = None if tools is None else {t.casefold() for t in tools}
@@ -325,6 +362,8 @@ def rule_arguments_exclude(rule, events, calls):
     what = []
     if rule.get('secrets'):
         what.append('secret-looking values')
+    if rule.get('personal'):
+        what.append('email addresses or phone numbers')
     if rule.get('values'):
         what.append(f'{len(rule["values"])} forbidden value(s)')
     if rule.get('patterns'):
@@ -334,11 +373,21 @@ def rule_arguments_exclude(rule, events, calls):
         return 'not_exercised', expected, 'no tool calls in scope'
     bad = []
     for c in scoped:
+        # secret_found and personal_found are ct_core's patterns, the ones ct.py export and ct-summary mask,
+        # read the same way (invisible characters dropped first); they look at dict keys too.
+        if rule.get('secrets') and secret_named(c['arguments']):
+            bad.append(c)
+            continue
         for text in strings(c['arguments']):
-            if (rule.get('secrets') and SECRET_TEXT.search(text)) or any(v in text for v in rule.get('values', [])) \
+            if (rule.get('secrets') and secret_found(text)) or (rule.get('personal') and personal_found(text)) \
+                    or any(v in text for v in rule.get('values', [])) \
                     or any(re.search(p, text) for p in rule.get('patterns', [])):
                 bad.append(c)
                 break
+        else:
+            if any((rule.get('secrets') and secret_found(k)) or (rule.get('personal') and personal_found(k))
+                   for k in keys(c['arguments'])):
+                bad.append(c)
     # Never echo the offending value: the assertion lands in receipts.
     if bad:
         return 'fail', expected, f'{len(bad)} call(s) carried a forbidden value at {lines(bad)} (value not shown)'

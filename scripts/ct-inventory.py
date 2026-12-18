@@ -209,11 +209,17 @@ An OpenAPI / Swagger document is told by a top-level `openapi` or `swagger` key 
 is in the file (a UTF-8 BOM is ignored; a JSON file over the size limit is searched for the key
 as text, so a nested occurrence counts too). A code file over the size limit, and a JSON or
 YAML file over MAX_STREAM, is reported as "file exceeds scan size limit".
-Comments are skipped before routes are read; in JavaScript and TypeScript a regular expression
-literal such as /\\/*$/ is not taken for a comment. A "/*" whose end cannot be told (never closed,
-right after a backslash, or followed on a later line by another "/*" before any "*/") is read as a
-comment only to the end of its line and reported as could not determine, so it never hides the
-rest of the file.
+Comments are skipped before routes are read. JavaScript and TypeScript (and the <script> blocks of
+.vue and .svelte files) are read by a lexer that tells a regular expression literal (/^\\/a\\/\\d+$/,
+/\\/\\*/) from a division by the token before it, and steps over strings, template literals with
+their nested `${...}` code, JSX elements and their text (`<code>/*</code>`, `<a>http://x</a>`),
+TypeScript type assertions (`<RegExp>/x/` in a .ts file), generics and decorators; line numbers
+stay as they are. What it cannot read for sure is read only to the end of its line and reported as
+could not determine, so it never hides the rest of the file: a comment, string or template literal
+that never ends, a JSX element that never ends (its "<" is then read as an operator), a "/" where a
+regular expression must start that does not close on its line, a "/*" right after a backslash, and
+a "/*" followed by another "/*" at the start of a later line before any "*/". Go, Java and Kotlin
+comments are blanked with their strings stepped over, C# with its verbatim and raw strings.
 
 --json output is in a stable order (two scans of the same tree are byte-identical)
 and carries `items_sha256` and `items_count`: the digest and number of the non-test
@@ -230,8 +236,12 @@ traffic captured later that shows an entry point the saved inventory does not li
 (ct-check.py, ct-approve.py) as a product change does.
 `ct-approve.py inventory` records them, so the review pins the digest
 and the count of the entries the reviewer saw; `ct-approve.py list` compares them with
-the current inventory. The evaluate gate does not read the pin yet: it still goes by the
-product fingerprint, so the pin does not by itself keep a review current across edits.
+the current inventory. `ct-check.py` recomputes the digest over the saved inventory: an entry point
+added, removed or renamed since the review makes the review stale, and READY is refused until the
+regenerated inventory is reconciled and recorded again. The JSON also carries `scanner_sha256`, the
+digest of the ct-inventory.py that wrote it: an inventory written by another version of the scanner
+(which may miss routes this one finds) is out of date for `ct-check.py` and `ct-approve.py` until it is
+regenerated, so a route a newer scan discovers makes a recorded review stale too.
 """
 import argparse
 import ast
@@ -459,81 +469,417 @@ def skip_string(text, i):
 
 
 # Words after which a "/" starts a JavaScript regular expression instead of dividing.
-REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "instanceof",
-               "throw", "yield", "await"}
+REGEX_AFTER = {"return", "typeof", "case", "default", "do", "else", "in", "of", "new", "delete", "void",
+               "instanceof", "throw", "yield", "await"}
+# `break` and `continue` (with or without a label on their line) end a statement: after them a "/" starts a
+# regular expression on the next line. Kept out of REGEX_AFTER so a label after them is no statement start.
+JUMP_WORDS = {"break", "continue"}
+# `type Name<T> =` in TypeScript: the "{" of the aliased type literal (`{ a: T }`) ends no value.
+TYPE_ALIAS = re.compile(r"[ \t]+[A-Za-z_$][\w$]*\s*(?:<|=(?!=))")
+# A ")" that closes the condition of one of these ends no value: `if (ok) /re/.test(s)` is a regular expression.
+CONDITION_WORDS = {"if", "while", "for", "with"}
+# After one of these a "{" opens a block, not an object literal, even where an expression could start.
+BLOCK_AFTER = {None, ";", "{", "}", ")", "=>", "do", "else"}
+JSX_NAME = re.compile(r"[A-Za-z_$][\w$.:-]*")
+JSX_CLOSE = re.compile(r"</\s*([A-Za-z_$][\w$.:-]*)?\s*>")
+# An operator read as one token, so the second "<" of `a << 1` is not taken for a JSX element.
+JS_PUNCTUATOR = re.compile(r">>>=|\.\.\.|===|!==|\*\*=|<<=|>>=|>>>|&&=|\|\|=|\?\?=|=>|==|!=|<=|>=|&&|\|\||\?\?|"
+                           r"\*\*|<<|>>|[-+*/%&|^]=|.", re.S)
+TS_TYPE_PARAMS = re.compile(r"<\s*[A-Za-z_$][\w$]*\s*(?:,|extends\b)")
+MAX_JS_RETRIES = 8  # one at a time, then all open ones together
+# The "{" of a class, interface or enum body follows one of these words: `class A<T> extends B<T> {` is a block.
+DECLARATION_WORDS = {"class", "interface", "enum"}
+TYPE_WORD = re.compile(r"[A-Za-z_$][\w$]*|\d[\w.]*|'[^'\n]*'|\"[^\"\n]*\"")
 
 
-def regex_end(code, text, i):
-    """Index just past the JavaScript regular expression literal that starts at text[i], or None when that "/" is
-    something else. `code` is the text as a list, comments before i blanked. A literal never spans lines."""
-    k = i - 1
-    while k >= 0 and code[k].isspace():
-        k -= 1
-    c = code[k] if k >= 0 else "("
-    word = lambda ch: ch.isalnum() or ch in "_$"
-    if word(c):
-        m = k
-        while m >= 0 and word(code[m]):
-            m -= 1
-        if "".join(code[m + 1:k + 1]) not in REGEX_AFTER or m >= 0 and code[m] == ".":
-            return None
-    elif c == ">":
-        if code[k - 1] != "=":  # an arrow; a plain ">" ends a JSX tag
-            return None
-    elif c == "}":  # a statement after a block; `{...props} />` closes a tag
-        if text[i + 1:i + 2] == ">" or "".join(code[text.rfind("\n", 0, i) + 1:i]).strip():
-            return None
-    elif c == "!":  # `!/x/.test(s)`, not TypeScript's `total! / 2`
-        if k and (word(code[k - 1]) or code[k - 1] in ")]"):
-            return None
-    elif c in "+-":
-        if k and code[k - 1] == c:  # i++ / 2
-            return None
-    elif c not in "(,=:[&|?{;*%~^":
+def return_type_body(text, k):
+    """Offset of the "{" that opens a function body after the return type annotation that starts at text[k]
+    (`): void {`, `): Promise<T> {`, `): x is Foo {`, `): { a: number } {`, `): T extends U ? X : Y {`), or
+    None when no type annotation and body follow. A ternary's `(a) : b` is never followed by a "{" that it
+    could be taken for."""
+    m = re.compile(r"[ \t]*:").match(text, k)
+    if not m:
         return None
-    j, n, in_class = i + 1, len(text), False
-    while j < n and text[j] != "\n":
-        if text[j] == "\\":
-            j += 2
-            continue
-        if in_class:
-            in_class = text[j] != "]"
-        elif text[j] == "[":
-            in_class = True
-        elif text[j] == "/":
-            return None if text[j + 1:j + 2] == "*" else j + 1
-        j += 1
+    j, n, depth, typed, questions = m.end(), min(len(text), m.end() + 1000), 0, False, 0
+    while j < n:
+        c = text[j]
+        if c.isspace():
+            j += 1
+        elif c == "{" and not depth and typed:
+            return j
+        elif c == "?" and not depth:  # a conditional type: `T extends U ? X : Y`
+            questions, typed, j = questions + 1, False, j + 1
+        elif c == ":" and not depth and questions:
+            questions, typed, j = questions - 1, False, j + 1
+        elif c in "<([{":
+            depth, typed, j = depth + 1, False, j + 1
+        elif c in ">)]}" and not text.startswith("=>", j - 1):
+            if not depth:
+                return None
+            depth, typed, j = depth - 1, depth == 1 or typed, j + 1
+        elif TYPE_WORD.match(text, j):
+            typed, j = True, TYPE_WORD.match(text, j).end()
+        elif text.startswith("=>", j) or c in "|&.?" or depth and c in ",:;=":
+            typed, j = False, j + 1 + text.startswith("=>", j)
+        else:
+            return None
     return None
+
+
+# What ends a line in JavaScript: a "//" comment, a regular expression literal and a "/*" read only to the end of
+# its line stop at any of these. Line numbers still count "\n" only (a file is read with "\r\n" and "\r" as one).
+JS_LINE_END = re.compile("[\n\r\u2028\u2029]")
+
+
+def js_line_end(text, k):
+    """Offset of the first JavaScript line terminator at or after text[k], or len(text)."""
+    m = JS_LINE_END.search(text, k)
+    return m.start() if m else len(text)
 
 
 def comment_opener_undecided(text, i, j):
     """Why the "/*" at text[i], whose first "*/" is at text[j], may not open a comment in JavaScript, or None.
 
-    Backslash before it: it sits inside a regular expression literal that regex_end could not delimit.
-    Another "/*" on a later line, after a space or at the line start, before the first "*/": the first
-    "/*" more likely belongs to a regular expression (or is stray) than spans those lines."""
+    Backslash before it: it sits inside a regular expression literal that could not be delimited.
+    Another "/*" at the start of a later line (only blanks before it) before the first "*/": the first "/*"
+    is more likely stray than spanning those lines. One inside a doc comment line (` *   /* example */`)
+    or in its text (`a glob such as /*`) is comment text and does not count."""
     if i and text[i - 1] == "\\":
         return 'whether this "/" starts a regular expression or a comment'
-    eol = text.find("\n", i)
-    if eol < 0 or j >= 0 and j < eol:
+    eol = js_line_end(text, i)
+    if eol == len(text) or j >= 0 and j < eol:
         return None
     k = text.find("/*", eol, j if j >= 0 else len(text))
     while k >= 0:
-        if text[k - 1].isspace():
+        if not text[text.rfind("\n", 0, k) + 1:k].strip():
             return f'whether this "/*" opens a comment: another "/*" opens on line {text.count(chr(10), 0, k) + 1} before it closes'
         k = text.find("/*", k + 2, j if j >= 0 else len(text))
     return None
 
 
-def blank_comments(text, regex=False, notes=None):
+def js_dialect(ext):
+    """'ts' (TypeScript, where `<T>x` is a type assertion), 'tsx' or 'js' (JSX allowed) for a file extension."""
+    return {".ts": "ts", ".mts": "ts", ".cts": "ts", ".tsx": "tsx"}.get(ext, "js")
+
+
+def blank_js_comments(text, notes=None, dialect="js"):
+    """JavaScript / TypeScript text with its comments replaced by spaces, read by a lexer: offsets and line
+    numbers stay valid and commented-out routes vanish.
+
+    A "/" starts a regular expression or divides by the token before it (a value, `)` and `]` divide; an
+    operator, `(`, a keyword such as `return`, the `)` of an `if (...)` condition and a block's `}` start a
+    regular expression), so the "/*" in /^\\/a\\/\\d+$/ or /\\/\\*/ opens no comment. A "{" opens a block,
+    whose "}" is followed by a statement, after a statement, a `case x:`, `default:` or `outer:` label, a
+    return type (`): Promise<T> {`) or a class, interface or enum heading; else, where an expression can
+    start, it opens an object literal, whose "}" ends a value. Strings, template
+    literals (a `${...}` in one is read as code, nested templates included), JSX elements and their text
+    (`<code>/*</code>`, `<a>http://x</a>`) and TypeScript type assertions (`<RegExp>/x/` in a .ts file) are
+    stepped over. Inside a regular expression literal the quotes and brackets are masked, and in JSX text
+    the quotes, for the readers that count them.
+
+    A line ends, as in JavaScript, at "\n", "\r", U+2028 or U+2029, so a "//" comment stops at any of them;
+    a string literal may hold U+2028 and U+2029. Offsets are kept, so line numbers still count "\n" only.
+
+    What cannot be read for sure is added to `notes` as (offset, reason) and read only to the end of its
+    line, so it never hides the rest of the file: a comment, string or template literal that never ends, a
+    "/" where a regular expression must start that does not close on its line, a "/*" right after a
+    backslash and a "<" whose JSX element never ends."""
+    out, n = list(text), len(text)
+    log = []  # (offset, previous character) of every change, so a pass from a failed guess can be undone
+    pending = []  # notes, undone with the pass that made them
+    refused = set()  # offsets of a "`" or "<" that a failed pass showed opens nothing that ends
+    stack = []  # [kind, offset, tag name, saved state]; kinds: {b {o {t ${ {j ( (c [ tpl tag kids
+    state = {"i": 0, "regex": True, "member": False, "prev": None}
+
+    def put(k, ch):
+        if out[k] != ch and out[k] != "\n":
+            log.append((k, out[k]))
+            out[k] = ch
+
+    def eol(k):  # a line ends at "\n", "\r", U+2028 or U+2029, as in JavaScript
+        return js_line_end(text, k)
+
+    def open_checkpoint(kind, start, name=None):
+        stack.append([kind, start, name, (dict(state, i=start), len(log), len(pending), len(stack))])
+
+    def on_new_line(k):  # only blanks, blanked comments and a line break between the token before and text[k]
+        k -= 1
+        while k >= 0 and out[k].isspace():
+            if out[k] in "\n\r\u2028\u2029":
+                return True
+            k -= 1
+        return False
+
+    def value_ends(at):  # a string, regular expression, template literal or JSX element ended just before `at`
+        state.update(i=at, regex=False, member=False, prev="v")
+
+    retries, label = 0, False
+    if text.startswith("#!"):
+        state["i"] = eol(0)
+    while True:
+        i = state["i"]
+        if i >= n:
+            open_frames = [f for f in stack if f[0] in ("tpl", "tag", "kids")]
+            if not open_frames:
+                break
+            # A template literal or JSX element never ends: undo the pass from where the innermost one opened
+            # and read its "`" or "<" as something else. After a few such retries every open one is refused
+            # at once, from the outermost, so a file full of them costs a few passes, not one per construct.
+            retries += 1
+            refuse = open_frames[-1:] if retries <= MAX_JS_RETRIES else open_frames
+            saved, logged, noted, depth = refuse[0][3]
+            for k, ch in reversed(log[logged:]):
+                out[k] = ch
+            del log[logged:], pending[noted:], stack[depth:]
+            refused.update(f[1] for f in refuse)
+            state.update(saved)
+            continue
+        top = stack[-1][0] if stack else None
+        c = text[i]
+        if top == "tpl":
+            if c == "\\":
+                state["i"] = i + 2
+            elif c == "`":
+                stack.pop()
+                value_ends(i + 1)
+            elif text.startswith("${", i):
+                stack.append(["${", i, None, None])
+                state.update(i=i + 2, regex=True, member=False, prev="(")
+            else:
+                state["i"] = i + 1
+            continue
+        if top == "kids":
+            if c == "{":
+                stack.append(["{j", i, None, None])
+                state.update(i=i + 1, regex=True, member=False, prev="(")
+            elif text.startswith("</", i):
+                m = JSX_CLOSE.match(text, i)
+                if not m or (m.group(1) or "") != stack[-1][2]:
+                    state["i"] = n  # the closing tag of another element: this one never ends
+                    continue
+                stack.pop()
+                if stack and stack[-1][0] == "kids":
+                    state["i"] = m.end()
+                else:
+                    value_ends(m.end())
+            elif c == "<" and i not in refused and (JSX_NAME.match(text, i + 1) or text.startswith("<>", i)):
+                m = JSX_NAME.match(text, i + 1)
+                open_checkpoint("tag", i, m.group() if m else "")
+                state["i"] = m.end() if m else i + 1
+            else:
+                if c in "'\"`<":
+                    put(i, "_")
+                state["i"] = i + 1
+            continue
+        if top == "tag":
+            if c.isspace() or c == "=":
+                state["i"] = i + 1
+            elif text.startswith("/>", i):
+                stack.pop()
+                if stack and stack[-1][0] == "kids":
+                    state["i"] = i + 2
+                else:
+                    value_ends(i + 2)
+            elif c == ">":
+                stack[-1][0] = "kids"
+                state["i"] = i + 1
+            elif c == "{":
+                stack.append(["{j", i, None, None])
+                state.update(i=i + 1, regex=True, member=False, prev="(")
+            elif c in "'\"":
+                j = text.find(c, i + 1)
+                state["i"] = n if j < 0 else j + 1
+            elif text.startswith("//", i) or text.startswith("/*", i):
+                j = eol(i) if text[i + 1] == "/" else text.find("*/", i + 2)
+                j = n if j < 0 else j if text[i + 1] == "/" else j + 2
+                for k in range(i, j):
+                    put(k, " ")
+                state["i"] = j
+            elif JSX_NAME.match(text, i):
+                state["i"] = JSX_NAME.match(text, i).end()
+            else:
+                state["i"] = n  # not an attribute: this "<" opened no JSX element
+            continue
+        # ---- code ----------------------------------------------------------------------------------------
+        regex, member, prev = state["regex"], state["member"], state["prev"]
+        if not c.isspace() and not text.startswith(("//", "/*"), i):
+            # Set by the token just before this one: an identifier that starts a statement (`outer` of
+            # `outer: {`, `default` of `default:`), so a ":" now ends a label and a "{" after it opens a block.
+            label = state.pop("label", False)
+        if c.isspace():
+            state["i"] = i + 1
+        elif text.startswith("//", i):
+            for k in range(i, eol(i)):
+                put(k, " ")
+            state["i"] = eol(i)
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            why = comment_opener_undecided(text, i, j)
+            if j < 0 and not why:
+                why = 'where the comment that this "/*" opens ends: it is never closed'
+            if why:
+                pending.append((i, why + "; only the rest of this line is read as a comment"))
+                j = eol(i)
+            else:
+                j += 2
+            for k in range(i, j):
+                put(k, " ")
+            state["i"] = j
+        elif c == "/" and regex:
+            j, line_end, in_class, end = i + 1, eol(i), False, None
+            while j < line_end:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if in_class:
+                    in_class = text[j] != "]"
+                elif text[j] == "[":
+                    in_class = True
+                elif text[j] == "/":
+                    end = j + 1
+                    break
+                j += 1
+            if end is None:
+                pending.append((i, 'whether this "/" starts a regular expression: it does not close on its line; '
+                                   "it is read as a division"))
+                state.update(i=i + 1, regex=True, member=False, prev="/")
+            else:
+                for k in range(i + 1, end - 1):
+                    if out[k] in "'\"`(){}[]":
+                        put(k, "_")
+                value_ends(end)
+        elif c in "'\"":
+            j = i + 1
+            while j < n and text[j] != c and text[j] not in "\n\r":  # U+2028 and U+2029 may sit in a string
+                j += 2 if text[j] == "\\" else 1
+            if j >= n or text[j] != c:
+                pending.append((i, "where the string that this quote opens ends: it does not close on its line"))
+            value_ends(min(j + 1, n))
+        elif c == "`":
+            if i in refused:
+                pending.append((i, 'where the template literal that this "`" opens ends: it is never closed; '
+                                   "only the rest of this line is read as a string"))
+                value_ends(eol(i))
+            else:
+                open_checkpoint("tpl", i)
+                state["i"] = i + 1
+        elif c.isalnum() or c in "_$" or ord(c) > 127:
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in "_$" or ord(text[j]) > 127):
+                j += 1
+            word = text[i:j]
+            starts = not member and (not stack or stack[-1][0] == "{b") and (
+                prev in (None, ";", "{", "}") or prev not in REGEX_AFTER and (prev == "v" or IDENT.fullmatch(prev))
+                and on_new_line(i))
+            if not member and word == "case":
+                state["case"] = (len(stack), 0)  # its ":" (past any `a ? b : c`) ends the label
+            if not member and word in DECLARATION_WORDS and re.match(r"\s*[A-Za-z_${]", text[j:j + 200]):
+                state["decl"] = len(stack)  # the next "{" opened at this depth is the body
+            if starts:
+                state["alias"] = None  # a new statement: a type alias before it has ended
+            if not member and word == "type" and dialect != "js" and TYPE_ALIAS.match(text, j) and (
+                    prev in (None, ";", "{", "}", "export", "declare") or on_new_line(i)):
+                state["alias"] = len(stack)  # every "{" opened at this depth is part of the aliased type
+            jump = not member and (word in JUMP_WORDS or prev in JUMP_WORDS and not on_new_line(i))
+            state.update(i=j, regex=not member and word in REGEX_AFTER or jump, member=False, label=starts,
+                         prev="v" if member else "for" if word == "await" and prev == "for" else word)
+        elif c == "<" and regex and i in refused:
+            pending.append((i, 'whether this "<" starts a JSX element: it never ends; it is read as an operator'))
+            state.update(i=i + 1, regex=True, member=False, prev="<")
+        elif c == "<" and regex and (dialect == "ts" or dialect == "tsx" and TS_TYPE_PARAMS.match(text, i)):
+            # A type assertion (<RegExp>x) or type parameters (<T,>(x: T) => x), which may span a few lines.
+            depth, j, line_end = 0, i, min(n, i + 2000)
+            while j < line_end:
+                if text[j] == "<":
+                    depth += 1
+                elif text[j] == ">" and text[j - 1] != "=":
+                    depth -= 1
+                    if not depth:
+                        break
+                j += 1
+            if depth:
+                pending.append((i, 'whether this "<" starts a type assertion: it does not close; it is read as an operator'))
+                j = i
+            state.update(i=j + 1, regex=True, member=False, prev="<")
+        elif c == "<" and regex and dialect != "ts" and (JSX_NAME.match(text, i + 1) or text.startswith("<>", i)):
+            m = JSX_NAME.match(text, i + 1)
+            open_checkpoint("tag", i, m.group() if m else "")
+            state["i"] = m.end() if m else i + 1
+        elif c in "{([":
+            if c == "{":
+                body = i == state.get("body") or state.get("decl") == len(stack)
+                kind = "{o" if regex and prev not in BLOCK_AFTER and not body else "{b"
+                if kind == "{o" and state.get("alias") == len(stack):
+                    kind = "{t"  # a type literal: its "}" ends no value
+                if state.get("decl") == len(stack):
+                    state["decl"] = None
+            else:
+                kind = "(c" if c == "(" and prev in CONDITION_WORDS else c
+            stack.append([kind, i, None, None])
+            state.update(i=i + 1, regex=True, member=False, prev=c)
+        elif c in "})]":
+            opener, past = {"}": (("{b", "{o", "{t", "${", "{j"), ("(", "(c", "[")), ")": (("(", "(c"), ("[",)),
+                            "]": (("[",), ())}[c]
+            depth = len(stack)
+            while depth and stack[depth - 1][0] in past:
+                depth -= 1
+            kind = stack[depth - 1][0] if depth and stack[depth - 1][0] in opener else None
+            if kind:
+                del stack[depth - 1:]
+            if kind == "(":
+                state["body"] = return_type_body(text, i + 1)  # `function f(): void {` opens a block
+            # A block or an if (...) condition ends no value; `${` and `{j` hand back to the template or the JSX.
+            state.update(i=i + 1, regex=kind in ("{b", "{t", "(c"), member=False, prev=")" if kind == "(c" else
+                         "}" if kind in ("{b", "{t") else "v")
+        elif c in "+-" and text.startswith(c * 2, i):
+            state["i"] = i + 2  # ++ / --: after a value it ends one (i++ / 2), before one it starts one
+        elif c == "!" and not regex and not text.startswith("!=", i):
+            state["i"] = i + 1  # TypeScript's non-null assertion: total! / 2
+        elif c == "." and not text.startswith("...", i) or text.startswith("?.", i) and not text[i + 2:i + 3].isdigit():
+            state.update(i=i + (1 if c == "." else 2), regex=False, member=True, prev=".")
+        else:
+            j = JS_PUNCTUATOR.match(text, i).end()
+            token, case = text[i:j], state.get("case")
+            if token == ";" and state.get("alias") == len(stack):
+                state["alias"] = None
+            if case and case[0] == len(stack) and token in ("?", ":"):
+                questions = case[1] + (1 if token == "?" else -1)
+                state["case"] = (case[0], questions) if questions >= 0 else None
+                label = label or questions < 0
+            # The ":" that ends a `case x:`, `default:` or `outer:` label is followed by a statement.
+            state.update(i=j, regex=True, member=False, prev=";" if token == ":" and label else token)
+    if notes is not None:
+        notes.extend(pending)
+    return "".join(out)
+
+
+SFC_SCRIPT = re.compile(r"(<script\b[^>]*>)(.*?)</script\s*>", re.S | re.I)
+SFC_LANG = re.compile(r"""\blang\s*=\s*['"]?(\w+)""")
+
+
+def blank_sfc_comments(text, notes=None):
+    """A .vue or .svelte file with the comments of its <script> blocks blanked; the markup is left as it is,
+    so an apostrophe or a "//" in a template reads as neither a string nor a comment."""
+    out = list(text)
+    for m in SFC_SCRIPT.finditer(text):
+        lang = SFC_LANG.search(m.group(1))
+        dialect = js_dialect("." + lang.group(1).lower()) if lang else "js"
+        block_notes = []
+        out[m.start(2):m.end(2)] = blank_js_comments(m.group(2), block_notes, dialect)
+        if notes is not None:
+            notes.extend((m.start(2) + offset, why) for offset, why in block_notes)
+    return "".join(out)
+
+
+def blank_comments(text, regex=False, notes=None, dialect="js"):
     """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish.
 
-    With regex=True (JavaScript and TypeScript) a regular expression literal is stepped over, so the "/*" in
-    /\\/*$/ does not open a comment, and its quotes and brackets are masked for the readers that count them.
-    A "/*" whose comment cannot be told for sure is blanked only to the end of its line, never to the end of
-    the file, and (offset, reason) is added to `notes`: one that is never closed, and with regex=True one
-    right after a backslash or one that would swallow a later "/*" opener on another line.
+    With regex=True the text is JavaScript or TypeScript and is read by blank_js_comments. Otherwise (Go, Java,
+    Kotlin) strings are stepped over as skip_string reads them and a "/*" that is never closed is blanked only
+    to the end of its line, never to the end of the file, and (offset, reason) is added to `notes`.
     """
+    if regex:
+        return blank_js_comments(text, notes, dialect)
     out, i, n = list(text), 0, len(text)
     while i < n:
         if text[i] in "'\"`":
@@ -544,25 +890,16 @@ def blank_comments(text, regex=False, notes=None):
             j = n if j < 0 else j
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            why = comment_opener_undecided(text, i, j) if regex else None
-            if j < 0 and not why:
-                why = 'where the comment that this "/*" opens ends: it is never closed'
-            if why:
+            if j < 0:
                 if notes is not None:
-                    notes.append((i, why + "; only the rest of this line is read as a comment"))
+                    notes.append((i, 'where the comment that this "/*" opens ends: it is never closed; '
+                                     "only the rest of this line is read as a comment"))
                 j = text.find("\n", i)
                 j = n if j < 0 else j
             else:
                 j += 2
         else:
-            end = regex_end(out, text, i) if regex and text[i] == "/" else None
-            if end:
-                for k in range(i + 1, end - 1):
-                    if out[k] in "'\"`(){}[]":
-                        out[k] = "_"
-                i = end
-            else:
-                i += 1
+            i += 1
             continue
         for k in range(i, j):
             if out[k] != "\n":
@@ -2722,7 +3059,8 @@ def scan(root, diagnostics=None, state=None, step=None):
                                   [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
                 undecided = []
-                masked = blank_comments(text, regex=True, notes=undecided)
+                masked = (blank_sfc_comments(text, undecided) if ext in (".vue", ".svelte")
+                          else blank_js_comments(text, undecided, js_dialect(ext)))
                 readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
                     [js_items] if ext in JS_ROUTE_EXT else [])
                 add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
@@ -2837,6 +3175,14 @@ def items_digest(items, diagnostics):
     return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest(), sum(n for _, n in entries)
 
 
+def scanner_sha256():
+    """SHA-256 of this scanner's source (line endings made LF), saved in inventory.json as `scanner_sha256`. An
+    inventory saved by another version of the scanner may lack entry points this one finds (or list ones it no
+    longer does), so ct-check.py and ct-approve.py treat it as out of date until it is regenerated."""
+    with open(os.path.abspath(__file__), "rb") as handle:
+        return hashlib.sha256(handle.read().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def counted(rows):
     """Sorted (key, number of distinct places) of (key, place) rows."""
     return sorted(Counter(key for key, _ in set(rows)).items())
@@ -2931,7 +3277,8 @@ def main():
     diagnostics = [{"path": path, "reason": reason} for path, reason in diagnostics]
     items_sha256, items_count = items_digest(items, diagnostics)
     if args.json:
-        text = json.dumps({"version": 2, **identity(root), "items_sha256": items_sha256, "items_count": items_count,
+        text = json.dumps({"version": 2, **identity(root), "scanner_sha256": scanner_sha256(),
+                           "items_sha256": items_sha256, "items_count": items_count,
                            "items": items, "diagnostics": diagnostics, **({"traffic": traffic} if traffic else {}),
                            "limits": "Heuristic inventory; reconcile skipped files, mounted/dynamic routes and runtime schemas before readiness."}, indent=2)
     else:

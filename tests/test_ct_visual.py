@@ -1,8 +1,12 @@
 """Tests for scripts/ct-visual.py: approved visual baselines and pixel comparison of journey screenshots."""
+import contextlib
+import errno
 import importlib.util
+import io
 import json
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -434,8 +438,11 @@ class CompareTests(Project):
         os.environ["CT_ASSERTIONS_FILE"] = str(target)
         self.addCleanup(lambda: os.environ.pop("CT_ASSERTIONS_FILE") if old is None
                         else os.environ.__setitem__("CT_ASSERTIONS_FILE", old))
-        with self.assertRaises(RuntimeError):
-            visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):   # a clean error and exit 1, never a traceback or a pass
+            code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        self.assertEqual(code, 1)
+        self.assertIn("RuntimeError: boom", json.loads(err.getvalue().strip().splitlines()[-1])["error"])
         data = json.loads(target.read_text())
         self.assertEqual((data[0]["passed"], data[0]["outcome"]), (False, "error"))
         self.assertIn("RuntimeError: boom", data[0]["observed"])
@@ -471,14 +478,16 @@ class LoosenedAndUnwritableTests(Project):
         self.assertNotIn("flag", recorded[0])
 
     def test_a_pass_only_because_max_ignored_was_raised_is_loosened(self):
+        # Half the image ignored: above the 25% default, at the 50% ceiling --max-ignored can be raised to.
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
-                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
-        self.shot(1, [bytes(64 * 4)] * 48)   # a completely different page
+                     "--ignore", "0,0,64,24 top half", "--max-ignored", "0.5")
+        self.shot(1, [bytes(64 * 4)] * 24 + page(64, 48)[24:])   # the ignored half is a different page
         code, report, _ = self.compare()
         self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
-        code, report, err, recorded = self.recorded("--max-ignored", "1")
+        code, report, err, recorded = self.recorded("--max-ignored", "0.5")
         step = report["steps"][0]
-        self.assertEqual((code, step["verdict"], step["loosened"], step["compared_pixels"]), (0, "same", True, 0))
+        self.assertEqual((code, step["verdict"], step["loosened"], step["compared_pixels"]),
+                         (0, "same", True, 64 * 24))
         self.assertEqual(step["loosened_by"], ["--max-ignored"])
         self.assertEqual(recorded[0]["flag"], "loosened settings")
         self.assertTrue(recorded[0]["observed"].startswith("SAME ONLY WITH LOOSENED SETTINGS"), recorded[0]["observed"])
@@ -500,13 +509,22 @@ class LoosenedAndUnwritableTests(Project):
 
     def test_a_size_change_whose_shared_area_is_all_ignored_says_so(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
-                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
-        self.shot(1, page(64, 60), height=60)
-        code, report, _ = self.compare("--max-ignored", "1")
+                     "--ignore", "0,0,64,24 top half", "--max-ignored", "0.5")
+        self.shot(1, page(64, 24), height=24)   # only the ignored half is in both images
+        code, report, _ = self.compare("--max-ignored", "0.5")
         step = report["steps"][0]
         self.assertEqual((code, step["verdict"]), (4, "changed"))
         self.assertNotIn("is the same", step["reason"])
-        self.assertIn("nothing in the 64x48 area both cover was compared", step["reason"])
+        self.assertIn("nothing in the 64x24 area both cover was compared", step["reason"])
+
+    def test_a_baseline_spelled_in_another_letter_case_is_still_refused(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        other = Path(self.root, ".clickthrough/Baselines/checkout/1-1280x800.png")
+        if not other.is_file():
+            self.skipTest("this filesystem is case-sensitive: that spelling names no file")
+        code, report, err = self.compare("--image", f"1={other}")
+        self.assertEqual((code, report), (1, None), err)
+        self.assertIn("approved baseline", json.loads(err)["error"])
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
     def test_an_unwritable_run_folder_still_records_the_failure(self):
@@ -813,6 +831,30 @@ class BaselineTests(Project):
         self.assertEqual(Path(self.root, ".clickthrough/baselines/checkout/1-alice-1280x800.png").read_bytes(),
                          Path(first).read_bytes())
 
+    def test_a_hand_damaged_index_is_invalid_input_with_a_failing_assertion(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        good = yaml.safe_load(index.read_text())["baselines"][0]
+        today = good["approved_on"]
+        cases = {"entry is a number": "version: 1\nbaselines: [5]\n",
+                 "impossible date": index.read_text().replace(f"'{today}'", "2026-13-45"),
+                 "width is a date": index.read_text().replace("width: 64", "width: 2026-01-01"),
+                 "height is a string": index.read_text().replace("height: 48", "height: '48'")}
+        target = Path(self.root, "assertions.json")
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, index.read_text())
+                index.with_suffix(".good").write_bytes(index.read_bytes())
+                index.write_text(text)
+                target.unlink(missing_ok=True)
+                code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(target)})
+                index.write_bytes(index.with_suffix(".good").read_bytes())
+                self.assertEqual((code, report), (1, None), err)
+                self.assertIn("baseline index", json.loads(err)["error"])
+                recorded = json.loads(target.read_text())
+                self.assertEqual((recorded[0]["passed"], recorded[0]["outcome"]), (False, "invalid_input"))
+
     def test_undecodable_image_cannot_be_approved(self):
         bad = self.write("shots/bad.png", encode(3, 3, [bytes(9)] * 3, color=2, interlace=1))
         code, _, err = self.approve(1, bad)
@@ -862,6 +904,653 @@ class AssertionFileTests(Project):
         self.assertEqual((data[0]["passed"], data[0]["outcome"]), (False, "invalid_input"))
 
 
+class BaselineEntryValidationTests(Project):
+    """Every index entry is validated field by field before anything is compared against it: malformed
+    baseline data is invalid input (exit 1, a failing invalid_input assertion), never a pass, a
+    traceback, or a comparison against an image nobody approved."""
+    INDEX = ".clickthrough/baselines/index.yaml"
+
+    def setUp(self):
+        super().setUp()
+        self.approve(1, self.shot(1, page(64, 48)))
+        self.index = Path(self.root, self.INDEX)
+        self.good = yaml.safe_load(self.index.read_text())
+        self.target = Path(self.root, "assertions.json")
+
+    def entry(self, **changes):
+        e = dict(self.good["baselines"][0], **changes)
+        for k in [k for k, v in changes.items() if v is self]:
+            del e[k]
+        return e
+
+    def write_index(self, entries, rehash=True, version=1):
+        # rehash: a hand edit that also recomputes record_sha256, so only validation can refuse the entry
+        out = []
+        for e in entries:
+            e = dict(e)
+            if rehash:
+                try:
+                    e["record_sha256"] = visual.record_hash(e)
+                except (KeyError, TypeError):
+                    pass
+            out.append(e)
+        self.index.write_text(yaml.safe_dump({"version": version, "baselines": out}))
+
+    def assert_invalid(self, text_in_error="baseline index"):
+        self.target.unlink(missing_ok=True)
+        code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(self.target)})
+        self.assertEqual((code, report), (1, None), err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn(text_in_error, json.loads(err.strip().splitlines()[-1])["error"])
+        recorded = json.loads(self.target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+
+    def test_each_field_of_an_entry_is_validated_before_comparison(self):
+        bad = {
+            "flow with a slash": dict(flow="a/b"),
+            "flow with ..": dict(flow="a..b", file="a..b/1-1280x800.png"),
+            "step not a number": dict(step="one"),
+            "viewport": dict(viewport="0x800"),
+            "file outside the folder": dict(file="../../outside.png"),
+            "sha256 not hex": dict(sha256="not-a-hash"),
+            "sha256 upper case": dict(sha256="A" * 64),
+            "record_sha256 short": "record",
+            "width a bool": dict(width=True),
+            "width a float": dict(width=64.0),
+            "width negative": dict(width=-64),
+            "width above the side limit": dict(width=visual.MAX_SIDE + 1),
+            "pixels above the total limit": dict(width=visual.MAX_SIDE, height=visual.MAX_PIXELS // visual.MAX_SIDE + 1),
+            "date impossible": dict(approved_on="2026-02-30"),
+            "date not ISO": dict(approved_on="16/12/2026"),
+            "date unpadded": dict(approved_on="2026-1-5"),
+            "date in the future": dict(approved_on="2999-01-01"),
+            "approver empty": dict(approved_by=""),
+            "approver blank": dict(approved_by="   "),
+            "approver padded": dict(approved_by=" owner "),
+            "approver two lines": dict(approved_by="owner\nreviewed: yes"),
+            "approver control char": dict(approved_by="owner\x1b[2J"),
+            "approver too long": dict(approved_by="x" * 201),
+            "ignore outside the image": dict(ignore=[{"x": 60, "y": 0, "width": 10, "height": 4, "reason": "r"}]),
+            "ignore below the image": dict(ignore=[{"x": 0, "y": 40, "width": 4, "height": 9, "reason": "r"}]),
+            "ignore negative": dict(ignore=[{"x": -1, "y": 0, "width": 4, "height": 4, "reason": "r"}]),
+            "ignore empty": dict(ignore=[{"x": 0, "y": 0, "width": 0, "height": 4, "reason": "r"}]),
+            "ignore without reason": dict(ignore=[{"x": 0, "y": 0, "width": 4, "height": 4, "reason": " "}]),
+            "ignore not a list": dict(ignore={"x": 0}),
+            "unknown field": dict(tolerance=255),
+            "non-string field name": {1: "x"},
+            "source escapes": dict(source="../elsewhere/step-1.png"),
+            "source absolute": dict(source="/etc/passwd"),
+            "missing approver": dict(approved_by=self),
+        }
+        for name, change in bad.items():
+            with self.subTest(name):
+                if change == "record":
+                    e = self.entry()
+                    self.write_index([dict(e, record_sha256="abc")], rehash=False)
+                else:
+                    self.write_index([{**self.entry(), **change} if 1 in change else self.entry(**change)])
+                self.assert_invalid("baseline index entry 1")
+        self.index.write_text(yaml.safe_dump(self.good))
+        self.assertEqual(self.compare()[0], 0)   # the untouched entry still compares
+
+    def test_an_entry_in_another_flow_is_validated_too(self):
+        other = self.entry(flow="signup", file="signup/1-1280x800.png", approved_on="2026-02-30")
+        self.write_index([self.entry(), other])
+        self.assert_invalid("baseline index entry 2")
+
+    def test_duplicates_and_version_are_checked(self):
+        cases = {"exact duplicate": ([self.entry(), self.entry()], 1, "duplicate"),
+                 "letter-case duplicate": ([self.entry(), self.entry(flow="Checkout", file="Checkout/1-1280x800.png")],
+                                           1, "letter case"),
+                 "version true": ([self.entry()], True, "version: 1"),
+                 "version 1.0": ([self.entry()], 1.0, "version: 1")}
+        for name, (entries, version, text) in cases.items():
+            with self.subTest(name):
+                self.write_index(entries, version=version)
+                self.assert_invalid(text)
+
+    def test_unparseable_yaml_values_are_invalid_input_not_a_crash(self):
+        text = self.index.read_text()
+        today = self.good["baselines"][0]["approved_on"]
+        for name, bad in {"impossible unquoted date": text.replace(f"'{today}'", "2026-13-45"),
+                          "year zero": text.replace(f"'{today}'", "0000-01-01"),
+                          "deep nesting": "version: 1\nbaselines: " + "[" * 5000 + "]" * 5000 + "\n"}.items():
+            with self.subTest(name):
+                self.assertNotEqual(bad, text)
+                self.index.write_text(bad)
+                self.assert_invalid()
+
+    def test_an_unknown_field_cannot_ride_along_with_an_intact_record_hash(self):
+        # record_sha256 does not cover fields it does not know, so the hash stays intact: only validation refuses it.
+        self.write_index([self.entry(note="approved by nobody")], rehash=False)
+        self.assert_invalid("unknown fields")
+
+    def test_a_baseline_image_linked_out_of_the_folder_is_not_compared(self):
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        outside = Path(self.root, "outside")
+        outside.mkdir()
+        copy = outside / "1-1280x800.png"
+        copy.write_bytes(baseline.read_bytes())   # same bytes: the SHA-256 alone would accept it
+        for how in ("image", "flow folder"):
+            with self.subTest(how):
+                if how == "image":
+                    baseline.unlink()
+                    baseline.symlink_to(copy)
+                else:
+                    baseline.unlink()
+                    baseline.parent.rmdir()
+                    baseline.parent.symlink_to(outside, target_is_directory=True)
+                code, report, _ = self.compare()
+                step = report["steps"][0]
+                self.assertEqual((code, step["verdict"]), (4, "cannot compare"))
+                self.assertIn("is a link", step["reason"])
+
+    def test_approve_does_not_write_through_a_linked_flow_folder(self):
+        folder = Path(self.root, ".clickthrough/baselines/signup")
+        outside = Path(self.root, "outside")
+        outside.mkdir()
+        folder.symlink_to(outside, target_is_directory=True)
+        code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image",
+                            self.write("shots/s.png", encode(64, 48, page(64, 48))), "--by", "owner"], self.root)
+        self.assertEqual(code, 1, err)
+        self.assertIn("link", err)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_baseline_that_is_not_a_regular_file_does_not_hang(self):
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        baseline.unlink()
+        os.mkfifo(baseline)
+        full = dict(os.environ)
+        full.pop("CT_ASSERTIONS_FILE", None)
+        p = subprocess.run([sys.executable, SCRIPT, "--root", self.root, "compare", "--flow", "checkout",
+                            "--run", "browser-1"], capture_output=True, text=True, env=full, timeout=60)
+        step = json.loads(p.stdout)["steps"][0]
+        self.assertEqual((p.returncode, step["verdict"]), (4, "cannot compare"))
+        self.assertIn("not a regular file", step["reason"])
+
+    def test_approver_must_be_one_short_line(self):
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        for by in ("owner\nreviewed: yes", "x" * 201):
+            with self.subTest(by=by[:20]):
+                code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image", image,
+                                    "--by", by], self.root)
+                self.assertEqual(code, 1, err)
+                self.assertIn("--by", err)
+
+
+    def test_a_value_that_does_not_match_its_yaml_tag_is_invalid_input_not_a_crash(self):
+        # PyYAML's constructors raise AttributeError (!!timestamp yesterday), KeyError (!!bool x), IndexError
+        # (!!int '') or ValueError for these, not YAMLError: each was an uncaught traceback, outcome "error".
+        text = self.index.read_text()
+        today = self.good["baselines"][0]["approved_on"]
+        for tagged in ("!!timestamp yesterday", "!!timestamp ''", "!!timestamp 2026-13-45", "!!bool x",
+                       "!!int ''", "!!float ''", "!!int x"):
+            with self.subTest(tagged):
+                bad = text.replace(f"'{today}'", tagged)
+                self.assertNotEqual(bad, text)
+                self.index.write_text(bad)
+                self.assert_invalid("cannot be read as YAML")
+                self.assertNotIn("Traceback", self.compare()[2])
+
+    def test_a_trailing_newline_does_not_make_an_id_or_hash_valid(self):
+        # re.match with "$" accepts a match before a final newline.
+        e = self.entry()
+        for name, change in {"flow": dict(flow="checkout\n", file="checkout\n/1-1280x800.png"),
+                             "step": dict(step="1\n", file="checkout/1\n-1280x800.png"),
+                             "viewport": dict(viewport="1280x800\n", file="checkout/1-1280x800\n.png"),
+                             "sha256": dict(sha256=e["sha256"] + "\n"),
+                             "date": dict(approved_on=e["approved_on"] + "\n")}.items():
+            with self.subTest(name):
+                self.write_index([self.entry(**change)])
+                self.assert_invalid("baseline index entry 1")
+
+    def test_approver_reason_and_date_are_visible_text_and_a_plausible_date(self):
+        for name, change in {"zero-width approver": dict(approved_by="​"),
+                             "approver with a line separator": dict(approved_by="a b"),
+                             "approver with a paragraph separator": dict(approved_by="a b"),
+                             "approver with a bidi override": dict(approved_by="‮evil"),
+                             "approver with a zero-width joiner": dict(approved_by="own‍er"),
+                             "reason with NUL": dict(ignore=[{"x": 0, "y": 0, "width": 4, "height": 4,
+                                                              "reason": "clock\x00"}]),
+                             "reason on two lines": dict(ignore=[{"x": 0, "y": 0, "width": 4, "height": 4,
+                                                                  "reason": "clock ok"}]),
+                             "date in year 1": dict(approved_on="0001-01-01"),
+                             "date before 2000": dict(approved_on="1999-12-31")}.items():
+            with self.subTest(name):
+                self.write_index([self.entry(**change)])
+                self.assert_invalid("baseline index entry 1")
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        for by in ("a b", "​", "‮evil"):
+            with self.subTest(by=repr(by)):
+                code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image", image,
+                                    "--by", by], self.root)
+                self.assertEqual(code, 1, err)
+                self.assertIn("--by", err)
+        code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image", image,
+                            "--by", "owner", "--ignore", "0,0,4,4 clock\x7fnow"], self.root)
+        self.assertEqual(code, 1, err)
+        self.assertIn("reason", err)
+        self.assertFalse(Path(self.root, ".clickthrough/baselines/signup").exists())
+
+    def test_the_index_must_be_a_regular_file_inside_the_project(self):
+        full = dict(os.environ)
+        full["CT_ASSERTIONS_FILE"] = str(self.target)
+
+        def compare():
+            self.target.unlink(missing_ok=True)
+            p = subprocess.run([sys.executable, SCRIPT, "--root", self.root, "compare", "--flow", "checkout",
+                                "--run", "browser-1"], capture_output=True, text=True, env=full, timeout=60)
+            self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
+            recorded = json.loads(self.target.read_text())
+            self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+            return json.loads(p.stderr.strip().splitlines()[-1])["error"]
+
+        good = self.index.read_bytes()
+        outside = Path(self.root, "outside.yaml")
+        outside.write_bytes(good)
+        with self.subTest("FIFO"):   # used to block in read_text forever
+            self.index.unlink()
+            os.mkfifo(self.index)
+            self.assertIn("not a regular file", compare())
+        with self.subTest("link out of the folder"):
+            self.index.unlink()
+            self.index.symlink_to(outside)
+            self.assertIn("is a link", compare())
+        with self.subTest("dangling link"):   # was read as "no index": every step "no baseline"
+            self.index.unlink()
+            self.index.symlink_to(Path(self.root, "missing.yaml"))
+            self.assertIn("is a link", compare())
+        with self.subTest("too large"):
+            self.index.unlink()
+            self.index.write_bytes(good + b"#" * (visual.MAX_INDEX_BYTES + 1) + b"\n")
+            self.assertIn("byte limit", compare())
+        with self.subTest("baselines folder linked out of the project"):
+            self.index.write_bytes(good)
+            elsewhere = tempfile.TemporaryDirectory()
+            self.addCleanup(elsewhere.cleanup)
+            folder = Path(self.root, ".clickthrough/baselines")
+            moved = Path(elsewhere.name, "baselines")
+            folder.rename(moved)
+            folder.symlink_to(moved, target_is_directory=True)
+            self.assertIn("link out of the project", compare())
+
+    def test_approve_refuses_a_dangling_link_as_the_flow_folder_without_a_traceback(self):
+        folder = Path(self.root, ".clickthrough/baselines/signup")
+        folder.symlink_to(Path(self.root, "nowhere"), target_is_directory=True)
+        code, out, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image",
+                              self.write("shots/s.png", encode(64, 48, page(64, 48))), "--by", "owner"], self.root)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("is a link out of", json.loads(err.strip().splitlines()[-1])["error"])
+        self.assertFalse(Path(self.root, "nowhere").exists())
+
+
+class IgnoredAreaCeilingTests(Project):
+    def test_max_ignored_above_the_ceiling_is_refused(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        target = Path(self.root, "assertions.json")
+        for value in ("0.51", "1", "nan"):
+            with self.subTest(value=value):
+                target.unlink(missing_ok=True)
+                code, report, err = self.compare("--max-ignored", value, env={"CT_ASSERTIONS_FILE": str(target)})
+                self.assertEqual((code, report), (1, None), err)
+                self.assertIn("--max-ignored", err)
+                self.assertEqual(json.loads(target.read_text())[0]["outcome"], "invalid_input")
+                code, _, err = self.approve(2, self.shot(2, page(64, 48)), "--ignore", "0,0,64,48 all",
+                                            "--max-ignored", value)
+                self.assertEqual(code, 1, err)
+                self.assertIn("--max-ignored", err)
+
+    def test_an_entry_ignoring_everything_cannot_be_compared_with_any_setting(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        data = yaml.safe_load(index.read_text())
+        e = data["baselines"][0]
+        e["ignore"] = [{"x": 0, "y": 0, "width": 64, "height": 48, "reason": "everything"}]
+        e["record_sha256"] = visual.record_hash(e)
+        index.write_text(yaml.safe_dump(data))
+        self.shot(1, [bytes(64 * 4)] * 48)   # a completely different page
+        for extra in ((), ("--max-ignored", "0.5")):
+            with self.subTest(extra=extra):
+                code, report, _ = self.compare(*extra)
+                self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+                self.assertIn("nothing meaningful would be compared", report["steps"][0]["reason"])
+
+
+class AcceptanceTests(Project):
+    """The owner's acceptance list, each end to end through the command line."""
+
+    def test_identical_passes_and_a_meaningful_change_fails_with_evidence(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        self.shot(1, page(64, 48, block=(10, 10, 8, 8)))
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["changed_pixels"]), (4, "changed", 64))
+        self.assertEqual(step["regions"][0], {"x": 10, "y": 10, "width": 8, "height": 8})
+        self.assertTrue(Path(self.root, step["diff"]).is_file())
+        self.assertIn("CHANGED: 64 of 3072", report["assertions"][0]["observed"])
+
+    def test_missing_baseline_is_explicitly_unavailable(self):
+        self.shot(1, page(64, 48))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"], report["assertions"][0]["passed"]),
+                         (4, "no baseline", False))
+        self.assertTrue(report["assertions"][0]["observed"].startswith("NO BASELINE"))
+
+    def test_a_corrupted_baseline_image_is_a_structured_refusal(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        data = yaml.safe_load(index.read_text())
+        image = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        image.write_bytes(image.read_bytes()[:60])   # truncated; hashes recomputed so only decoding can catch it
+        e = data["baselines"][0]
+        e["sha256"] = visual.sha256(image.read_bytes())
+        e["record_sha256"] = visual.record_hash(e)
+        index.write_text(yaml.safe_dump(data))
+        code, report, err = self.compare()
+        self.assertNotIn("Traceback", err)
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertEqual(report["assertions"][0]["outcome"], "cannot_compare")
+
+    def test_a_modified_approved_image_needs_renewed_approval(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        changed = encode(64, 48, page(64, 48, block=(0, 0, 4, 4)))
+        self.write(".clickthrough/baselines/checkout/1-1280x800.png", changed)
+        self.write(".clickthrough/runs/browser-1/checkout/step-1.png", changed)
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertIn("re-approve with --replace", report["steps"][0]["reason"])
+        self.assertEqual(self.approve(1, self.shot(1, page(64, 48, block=(0, 0, 4, 4))), "--replace")[0], 0)
+        self.assertEqual(self.compare()[0], 0)
+
+    def test_a_baseline_compared_with_itself_is_refused_by_any_path(self):
+        # Another letter case on a case-insensitive filesystem cannot be made here (Linux is case-sensitive;
+        # test_a_baseline_spelled_in_another_letter_case_is_still_refused runs where it can). The check is by
+        # file identity, which a hard link exercises the same way.
+        self.approve(1, self.shot(1, page(64, 48)))
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        Path(self.root, "linked").symlink_to(baseline.parent.parent, target_is_directory=True)
+        Path(self.root, "alias.png").symlink_to(baseline)
+        os.link(baseline, Path(self.root, "hard.png"))
+        for path in (baseline, Path(self.root, ".clickthrough/runs/../baselines/checkout/1-1280x800.png"),
+                     Path(self.root, "linked/checkout/1-1280x800.png"), Path(self.root, "alias.png"),
+                     Path(self.root, "hard.png")):
+            with self.subTest(path=str(path)):
+                code, out, err = run(["compare", "--flow", "checkout", "--run", "browser-1", "--image",
+                                      f"1={path}"], self.root)
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn("approved baseline", err)
+
+
+class RunScreenshotIsTheBaselineTests(Project):
+    """The run's own step-N.png gets the --image check too: a link to the approved image is not a screenshot."""
+
+    def setUp(self):
+        super().setUp()
+        self.approve(1, self.shot(1, page(64, 48)))
+        self.baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        self.step = self.run_dir / "step-1.png"
+        self.step.unlink()
+        self.target = Path(self.root, "assertions.json")
+
+    def assert_refused(self):
+        code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(self.target)})
+        self.assertEqual((code, report), (1, None), err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("approved baseline", json.loads(err.strip().splitlines()[-1])["error"])
+        recorded = json.loads(self.target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+
+    def test_a_symbolic_link_to_the_baseline_is_refused(self):
+        self.step.symlink_to(self.baseline)
+        self.assert_refused()
+
+    def test_a_hard_link_to_the_baseline_is_refused(self):
+        os.link(self.baseline, self.step)
+        self.assert_refused()
+
+    def test_a_run_flow_folder_linked_to_the_baselines_is_refused(self):
+        self.run_dir.rmdir()
+        self.run_dir.symlink_to(self.baseline.parent, target_is_directory=True)
+        os.link(self.baseline, self.baseline.parent / "step-1.png")
+        self.assert_refused()
+
+    def test_a_copy_of_the_baseline_is_still_a_screenshot_and_passes(self):
+        self.step.write_bytes(self.baseline.read_bytes())
+        self.assertEqual(self.compare()[0], 0)
+
+
+class IndexFuzzTests(Project):
+    """No index content, however malformed, ends in a traceback or a pass it did not earn."""
+
+    def test_random_index_shapes(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        good_text = index.read_text()
+        good = yaml.safe_load(good_text)
+        rng = random.Random(20261216)
+        fields = list(good["baselines"][0]) + ["source", "extra"]
+
+        def value(depth=0):
+            kind = rng.randrange(12 if depth < 3 else 9)
+            if kind == 9:
+                return [value(depth + 1) for _ in range(rng.randrange(4))]
+            if kind == 10:
+                return {rng.choice(fields + [1, None]): value(depth + 1) for _ in range(rng.randrange(5))}
+            if kind == 11:
+                return dict(good["baselines"][0], **{rng.choice(fields): value(depth + 1)})
+            return [None, True, 0, -1, 2 ** 70, 1.5, float("nan"), "",
+                    rng.choice(["x", "../x", "2026-13-45", "a" * 300, "9" * 5000, "9" * 5000 + "-a"])][kind]
+
+        def make():
+            shape = rng.randrange(6)
+            if shape == 0:
+                return yaml.safe_dump(value())
+            if shape == 1:
+                return json.dumps({"version": value(), "baselines": value()}, default=str)
+            if shape == 2:
+                e = dict(good["baselines"][0])
+                for _ in range(rng.randrange(1, 4)):
+                    k = rng.choice(fields)
+                    if rng.random() < 0.3:
+                        e.pop(k, None)
+                    else:
+                        e[k] = value(1)
+                if k == "step" and isinstance(e.get("step"), str) and isinstance(e.get("viewport"), str):
+                    # A step the file name agrees with, so the step itself is what is checked
+                    # (a 5000-digit one once crashed the sort of steps).
+                    e["file"] = f'{e.get("flow")}/{e["step"]}-{e["viewport"]}.png'
+                return yaml.safe_dump({"version": 1, "baselines": [e]})
+            if shape == 3:
+                text = list(good_text)
+                for _ in range(rng.randrange(1, 6)):
+                    text[rng.randrange(len(text))] = rng.choice(":-[]{}'\"!&*#%@`|>\n\t 0a")
+                return "".join(text)
+            if shape == 4:
+                return bytes(rng.randrange(256) for _ in range(rng.randrange(1, 200))).decode("latin-1")
+            if shape == 5 and rng.random() < 0.5:
+                # A value under an explicit YAML tag it does not match: PyYAML raises AttributeError, KeyError,
+                # IndexError or ValueError from its constructors, not YAMLError.
+                tag = rng.choice(["!!timestamp", "!!int", "!!float", "!!bool", "!!binary", "!!set", "!!omap"])
+                val = rng.choice(["yesterday", "x", "''", "1.5", "2026-13-45", "~", "[1]", "{a: 1}"])
+                return good_text.replace("width: 64", f"width: {tag} {val}")
+            return yaml.safe_dump({"version": 1, "baselines": [value(1) for _ in range(rng.randrange(3))]})
+
+        target = Path(self.root, "assertions.json")
+        old = os.environ.get("CT_ASSERTIONS_FILE")
+        os.environ["CT_ASSERTIONS_FILE"] = str(target)
+        self.addCleanup(lambda: os.environ.pop("CT_ASSERTIONS_FILE") if old is None
+                        else os.environ.__setitem__("CT_ASSERTIONS_FILE", old))
+        import contextlib
+        import io
+        codes = {}
+        texts = [make() for _ in range(400)]
+        for step in ("9" * 5000, "9" * 5000 + "-alice", "9" * 10, "0" * 4400 + "1"):
+            # Long digit strings the step pattern once accepted: int() refuses more than 4300 digits.
+            long = dict(good["baselines"][0], step=step, file=f"checkout/{step}-1280x800.png")
+            texts += [yaml.safe_dump({"version": 1, "baselines": [long]}),
+                      yaml.safe_dump({"version": 1, "baselines": [good["baselines"][0], long]})]
+        for n, text in enumerate(texts):
+            index.write_text(text, encoding="utf-8", errors="surrogateescape")
+            target.unlink(missing_ok=True)
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(n=n, text=text[:200]):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+                self.assertIn(code, (0, 1, 4))
+                codes[code] = codes.get(code, 0) + 1
+                recorded = json.loads(target.read_text())
+                if code == 1:
+                    self.assertIn("error", json.loads(err.getvalue().strip().splitlines()[-1]))
+                    self.assertEqual(recorded[-1]["outcome"], "invalid_input")
+                if code == 0:
+                    self.assertEqual(yaml.safe_load(text), good)   # only the approved entry itself passes
+                else:
+                    self.assertFalse(any(r["passed"] for r in recorded))
+        self.assertGreater(codes.get(1, 0), 200, codes)   # most shapes are refused as invalid input
+        self.assertGreater(codes.get(4, 0), 0, codes)     # and some kept their shape but broke the record hash
+
+
+class DamagedInputLayoutTests(Project):
+    """Repair round 2: overlong step numbers, a damaged baselines folder and a run shot swapped after its check
+    are structured refusals, never a traceback or a pass."""
+
+    LONG = "9" * 5000   # int() refuses a string of more than 4300 digits with ValueError
+
+    def setUp(self):
+        super().setUp()
+        self.image = self.shot(1, page(64, 48))
+        self.approve(1, self.image)
+        self.index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        self.target = Path(self.root, "assertions.json")
+
+    def refused(self, *extra, words=None):
+        self.target.unlink(missing_ok=True)
+        code, report, err = self.compare(*extra, env={"CT_ASSERTIONS_FILE": str(self.target)})
+        self.assertEqual((code, report), (1, None), err)
+        self.assertNotIn("Traceback", err)
+        message = json.loads(err.strip().splitlines()[-1])["error"]
+        if words:
+            self.assertIn(words, message)
+        recorded = json.loads(self.target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+        return message
+
+    def test_an_index_entry_with_a_step_number_too_long_for_int_is_invalid_input(self):
+        data = yaml.safe_load(self.index.read_text())
+        entry = dict(data["baselines"][0], step=self.LONG, file=f"checkout/{self.LONG}-1280x800.png")
+        data["baselines"].append(entry)
+        self.index.write_text(yaml.safe_dump(data, sort_keys=False))
+        self.refused(words="baseline index entry 2")
+
+    def test_a_step_number_too_long_for_int_on_the_command_line_is_invalid_input(self):
+        self.assertIn("at most 9 digits", self.refused("--step", self.LONG))
+        self.assertIn("at most 9 digits", self.refused("--image", f"{self.LONG}={self.image}"))
+        code, out, err = run(["baseline", "approve", "--flow", "checkout", "--step", self.LONG, "--image",
+                              self.image, "--by", "owner"], self.root)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn("at most 9 digits", json.loads(err.strip().splitlines()[-1])["error"])
+
+    def test_a_nine_digit_step_still_works(self):
+        self.approve(123456789, self.shot(123456789, page(64, 48)))
+        code, report, err = self.compare("--step", "123456789")
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"), err)
+
+    def damage(self, how, place):
+        if how == "file":
+            place.write_text("not a folder")
+        elif how == "dangling link":
+            place.symlink_to(Path(self.root, "nowhere"), target_is_directory=True)
+        else:   # a link to itself
+            place.symlink_to(place.name)
+
+    def fresh_baselines(self, how):
+        folder = Path(self.root, ".clickthrough/baselines")
+        if folder.is_dir() and not folder.is_symlink():
+            for p in sorted(folder.rglob("*"), reverse=True):
+                p.unlink() if not p.is_dir() else p.rmdir()
+            folder.rmdir()
+        self.damage(how, folder)
+
+    def test_compare_refuses_a_damaged_baselines_folder(self):
+        for how in ("file", "dangling link", "link loop"):
+            with self.subTest(how):
+                self.fresh_baselines(how)
+                self.refused(words=".clickthrough/baselines")
+                Path(self.root, ".clickthrough/baselines").unlink()
+                self.approve(1, self.image)
+
+    def test_approve_refuses_a_damaged_baselines_or_runs_folder_without_a_traceback(self):
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))   # outside the runs folder
+
+        def approve():
+            code, out, err = self.approve(2, image)
+            self.assertEqual((code, out), (1, ""), err)
+            self.assertNotIn("Traceback", err)
+            return json.loads(err.strip().splitlines()[-1])["error"]
+        for how in ("file", "dangling link", "link loop"):
+            with self.subTest(baselines=how):
+                self.fresh_baselines(how)
+                self.assertIn(".clickthrough/baselines", approve())
+                Path(self.root, ".clickthrough/baselines").unlink()
+        runs = Path(self.root, ".clickthrough/runs")
+        for p in sorted(runs.rglob("*"), reverse=True):
+            p.unlink() if not p.is_dir() else p.rmdir()
+        runs.rmdir()
+        for how in ("file", "dangling link"):
+            with self.subTest(runs=how):
+                self.damage(how, runs)
+                self.assertIn(".clickthrough/runs", approve())
+                runs.unlink()
+        self.assertFalse(Path(self.root, "nowhere").exists())
+
+    def test_an_approved_image_or_flow_folder_that_is_a_link_loop_is_named_a_link(self):
+        image = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        image.unlink()
+        image.symlink_to(image.name)
+        code, report, err = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "cannot compare"), err)
+        self.assertIn("is a link", step["reason"])
+        image.unlink()
+        flow = image.parent
+        flow.rmdir()
+        flow.symlink_to(flow.name)
+        code, report, err = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "cannot compare"), err)
+        self.assertIn("is a link", step["reason"])
+
+    def test_a_run_shot_swapped_for_the_baseline_after_its_check_is_refused(self):
+        import contextlib
+        import io
+        from unittest import mock
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        step = self.run_dir / "step-1.png"
+        step.write_bytes(encode(64, 48, [bytes(64 * 4)] * 48))   # a black page: changed
+        checked = visual.is_baseline
+
+        def then_swap(root, shot, index):
+            answer = checked(root, shot, index)
+            if Path(shot).name == "step-1.png" and not step.is_symlink():
+                step.unlink()
+                step.symlink_to(baseline)   # a concurrent writer, after the check
+            return answer
+        self.target.unlink(missing_ok=True)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"CT_ASSERTIONS_FILE": str(self.target)}), \
+                mock.patch.object(visual, "is_baseline", then_swap), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        self.assertTrue(step.is_symlink())
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("approved baseline", json.loads(err.getvalue().strip().splitlines()[-1])["error"])
+        self.assertFalse(any(r["passed"] for r in json.loads(self.target.read_text())))
+
+
 class LargePageTests(unittest.TestCase):
     def test_1280x720_compare_only_scans_rows_that_differ(self):
         """Work is bounded by what changed, checked by counting row scans rather than timing the machine."""
@@ -890,6 +1579,236 @@ class LargePageTests(unittest.TestCase):
         self.assertEqual(result["changed_pixels"], 2 * 30 * 200)
         self.assertEqual(one.rows[410], text[10])
         self.assertEqual(len(scanned), 200)   # only the rows the block covers, not all 720
+
+
+# Python 3.11 and 3.12 raise RuntimeError("Symlink loop from ...") from a non-strict Path.resolve() of a link
+# loop; 3.13 returns the path. This wrapper gives the script the 3.11 behaviour on any Python.
+OLD_RESOLVE = r"""
+import errno, os, pathlib, runpy, sys
+real = pathlib.Path.resolve
+def resolve(self, strict=False):
+    p = real(self, strict=strict)
+    try:
+        os.stat(p)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise RuntimeError("Symlink loop from %r" % str(p))
+    return p
+pathlib.Path.resolve = resolve
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def old_resolve(path, strict=False):
+    """In-process twin of OLD_RESOLVE, for patching pathlib.Path.resolve."""
+    p = REAL_RESOLVE(path, strict=strict)
+    try:
+        os.stat(p)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise RuntimeError("Symlink loop from %r" % str(p))
+    return p
+
+
+REAL_RESOLVE = Path.resolve
+
+
+class NoTracebackTests(Project):
+    """Last round: every listed input is a clean error with exit 1, on Python 3.11/3.12 as on 3.13."""
+
+    def interpreters(self):
+        found = [("simulated 3.11", [sys.executable, "-c", OLD_RESOLVE]), ("this python", [sys.executable])]
+        for name in ("python3.11", "python3.12"):
+            exe = shutil.which(name)
+            if exe and subprocess.run([exe, "-c", "import yaml"], capture_output=True).returncode == 0:
+                found.append((name, [exe]))
+        return found
+
+    def cli(self, prefix, args, root=None):
+        target = Path(self.root, "assertions.json")
+        target.unlink(missing_ok=True)
+        env = dict(os.environ, CT_ASSERTIONS_FILE=str(target))
+        p = subprocess.run(prefix + [SCRIPT, "--root", root or self.root] + args, capture_output=True, text=True,
+                           env=env, timeout=120)
+        recorded = json.loads(target.read_text()) if target.exists() else None
+        return p, recorded
+
+    def assert_clean(self, p, recorded, text, compare):
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+        error = json.loads(p.stderr.strip().splitlines()[-1])["error"]
+        self.assertTrue(any(t in error for t in ((text,) if isinstance(text, str) else text)), error)
+        if compare:   # a test that ignores the exit code still sees a failure
+            self.assertEqual(recorded[-1]["passed"], False)
+        else:
+            self.assertIsNone(recorded)
+
+    def test_a_looped_index_is_a_clean_error(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        index.unlink()
+        index.symlink_to(index)
+        for name, prefix in self.interpreters():
+            with self.subTest(name):
+                p, recorded = self.cli(prefix, ["compare", "--flow", "checkout", "--run", "browser-1"])
+                self.assert_clean(p, recorded, "index.yaml", True)
+
+    def test_a_looped_root_or_image_is_never_a_traceback(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        loop = Path(self.root, "loop.png")
+        loop.symlink_to(loop)
+        rootloop = Path(self.root, "rootloop")
+        rootloop.symlink_to(rootloop)
+        for name, prefix in self.interpreters():
+            with self.subTest(name, case="--root"):
+                p, recorded = self.cli(prefix, ["compare", "--flow", "checkout", "--run", "browser-1"],
+                                       root=str(rootloop))
+                # Python 3.13 resolves the loop to itself, and the folders under it are then not found.
+                self.assert_clean(p, recorded, ("--root", "run folder not found"), True)
+                p, recorded = self.cli(prefix, ["baseline", "approve", "--flow", "f", "--step", "1", "--image",
+                                                str(loop), "--by", "me"], root=str(rootloop))
+                self.assert_clean(p, recorded, ("--root", "--image"), False)
+            with self.subTest(name, case="--image"):
+                # An unreadable supplied screenshot is a step that cannot be compared (exit 4), as a missing one
+                # is: a recorded failure, never a pass or a traceback.
+                p, recorded = self.cli(prefix, ["compare", "--flow", "checkout", "--run", "browser-1",
+                                                "--image", f"1={loop}"])
+                self.assertNotIn("Traceback", p.stderr)
+                self.assertEqual(p.returncode, 4, p.stderr)
+                self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "cannot_compare"))
+
+    def test_approve_through_a_looped_flow_folder_is_refused(self):
+        folder = Path(self.root, ".clickthrough/baselines/f1")
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(folder)
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        for name, prefix in self.interpreters():
+            with self.subTest(name):
+                p, recorded = self.cli(prefix, ["baseline", "approve", "--flow", "f1", "--step", "1", "--image",
+                                                image, "--by", "owner"])
+                self.assert_clean(p, recorded, "is a link out of", False)
+                self.assertTrue(folder.is_symlink())
+
+    def test_long_numbers_and_names_are_invalid_input(self):
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        approve = ["baseline", "approve", "--image", image, "--by", "me"]
+        cases = [
+            (approve + ["--flow", "f", "--step", "1", "--ignore", "9" * 5000 + ",0,1,1 clock"], "--ignore", False),
+            (approve + ["--flow", "f", "--step", "1", "--ignore", "0,0,1," + "9" * 10 + " clock"], "--ignore", False),
+            (approve + ["--flow", "a" * 300, "--step", "1"], "--flow", False),
+            (approve + ["--flow", "f", "--step", "1-" + "a" * 300], "--step", False),
+            (["compare", "--flow", "a" * 300, "--run", "browser-1"], "--flow", True),
+            (["compare", "--flow", "checkout", "--run", "r" * 300], "--run", True),
+            (["compare", "--flow", "checkout", "--run", "browser-1", "--step", "1-" + "a" * 300], "--step", True),
+            (["compare", "--flow", "checkout", "--run", "browser-1", "--image", "1-" + "a" * 300 + "=x.png"],
+             "--image", True),
+        ]
+        for args, text, compare in cases:
+            with self.subTest(args=[a[:20] for a in args]):
+                p, recorded = self.cli([sys.executable], args)
+                self.assert_clean(p, recorded, text, compare)
+        self.assertFalse(Path(self.root, ".clickthrough/baselines/index.yaml").exists())
+
+    def test_an_id_at_the_length_limit_is_still_accepted(self):
+        flow = "f" * visual.MAX_ID
+        step = "1-" + "a" * (visual.MAX_ID - 2)
+        code, out, err = run(["baseline", "approve", "--flow", flow, "--step", step, "--image",
+                              self.write("shots/s.png", encode(64, 48, page(64, 48))), "--by", "me",
+                              "--ignore", "0,0,1,1 clock"], self.root)
+        self.assertEqual(code, 0, err)
+
+    def test_any_unexpected_error_in_approve_is_a_clean_exit_one(self):
+        real = visual.approve
+        def boom(root, args):
+            raise ValueError("boom")
+        visual.approve = boom
+        self.addCleanup(setattr, visual, "approve", real)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = visual.main(["--root", self.root, "baseline", "approve", "--flow", "f", "--step", "1",
+                                "--image", "x.png", "--by", "me"])
+        self.assertEqual(code, 1)
+        self.assertIn("ValueError: boom", json.loads(err.getvalue().strip())["error"])
+
+    def test_an_error_after_the_comparison_is_never_a_pass(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        target = Path(self.root, "assertions.json")
+        real = visual.append_assertions
+        calls = []
+        def boom(path, items):
+            calls.append(items)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return real(path, items)
+        visual.append_assertions = boom
+        self.addCleanup(setattr, visual, "append_assertions", real)
+        os.environ["CT_ASSERTIONS_FILE"] = str(target)
+        self.addCleanup(os.environ.pop, "CT_ASSERTIONS_FILE", None)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        self.assertEqual(code, 1, err.getvalue())
+        recorded = json.loads(target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "error"))
+        self.assertIn("RuntimeError: boom", recorded[-1]["observed"])
+
+
+class FuzzTests(Project):
+    """No command line, however odd, ends in an uncaught exception: main returns 0, 1 or 4, and a compare
+    that is not a pass leaves a failing assertion."""
+
+    def test_random_command_lines_never_raise(self):
+        image = self.shot(1, page(64, 48))
+        self.assertEqual(self.approve(1, image)[0], 0)
+        base = Path(self.root, ".clickthrough/baselines")
+        for name in ("loopflow", "loop.png"):
+            Path(self.root, name).symlink_to(Path(self.root, name))
+        Path(self.root, "dangling").symlink_to(Path(self.root, "nowhere"))
+        rng = random.Random(20261217)
+        long = lambda c, n: c * n
+        values = ["", "1", "0", "-1", "1-a", "..", "../x", "a/b", "checkout", "browser-1", "1280x800", "0x0",
+                  "nan", "inf", "1e999", "9" * 5000, long("a", 300), long("9", 20), "1-" + long("a", 300),
+                  str(Path(self.root, "loopflow")), str(Path(self.root, "loop.png")), str(Path(self.root, "dangling")),
+                  image, "1=" + str(Path(self.root, "loop.png")), "1=" + image, "x\nchk", "é", "\u202e",
+                  "0,0,1,1 clock", "9" * 5000 + ",0,1,1 c", "0,0,1,1", "a\x00b", str(base), str(base / "index.yaml"),
+                  "--help", "-x"]
+        options = {"compare": ["--flow", "--run", "--step", "--image", "--viewport", "--tolerance", "--max-changed",
+                               "--max-ignored", "--max-regions"],
+                   "approve": ["--flow", "--step", "--image", "--by", "--viewport", "--ignore", "--max-ignored",
+                               "--replace"]}
+        target = Path(self.root, "assertions.json")
+        os.environ["CT_ASSERTIONS_FILE"] = str(target)
+        self.addCleanup(os.environ.pop, "CT_ASSERTIONS_FILE", None)
+        for n in range(400):
+            command = rng.choice(["compare", "approve"])
+            argv = ["--root", rng.choice([self.root, self.root, str(Path(self.root, "loopflow")), "a\x00b"])]
+            argv += ["compare"] if command == "compare" else ["baseline", "approve"]
+            required = (["--flow", "--run"] if command == "compare" else ["--flow", "--step", "--image", "--by"])
+            for opt in required + rng.sample(options[command], rng.randint(0, 4)):
+                if rng.random() < 0.05:
+                    continue   # a missing required option is a usage error
+                argv.append(opt)
+                if opt != "--replace":
+                    argv.append(rng.choice(values))
+            target.unlink(missing_ok=True)
+            patch = n % 2 == 0   # every other run with the Python 3.11/3.12 resolve()
+            if patch:
+                Path.resolve = old_resolve
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        code = visual.main(argv)
+                    except SystemExit as exc:   # --help
+                        code = exc.code
+            except BaseException as exc:
+                self.fail(f"{argv!r} raised {type(exc).__name__}: {exc}")
+            finally:
+                Path.resolve = REAL_RESOLVE
+            self.assertIn(code, (0, 1, 4), argv)
+            if command == "compare" and code not in (0, None) and "--help" not in argv:
+                recorded = json.loads(target.read_text())
+                self.assertFalse(all(r["passed"] for r in recorded), argv)
 
 if __name__ == "__main__":
     unittest.main()

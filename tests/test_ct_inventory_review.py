@@ -195,5 +195,122 @@ class InventoryReviewGateTest(unittest.TestCase):
         self.assertNotIn("inventory needs an independent reconciliation", out)
 
 
+class NewlyFoundRoutesGateTest(unittest.TestCase):
+    """A route the scan finds for the first time (here one that JSX text used to hide: owner report on the
+    JavaScript lexer) changes the inventory, so a review recorded before it is stale and READY is refused
+    until the regenerated inventory is reconciled and recorded again."""
+    APP = ("import { Hono } from 'hono'\nconst app = new Hono()\n"
+           "app.get('/home', (c) => c.html(<p>Match every path with /*</p>))\n")
+    ADDED = "app.get('/admin/export', (c) => c.text('csv'))\napp.get('/docs', (c) => c.html(<p>end */</p>))\n"
+
+    def scan(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "index.tsx").write_text(text)
+            data = json.loads(subprocess.run([sys.executable, str(INVENTORY), tmp, "--json"],
+                                             capture_output=True, text=True, check=True).stdout)
+        return data["items"], data["diagnostics"], data["items_sha256"], data["items_count"]
+
+    def gate(self, items, reviewed, saved=None):
+        """ct-check over `items` with a review pinning `reviewed`. `saved` (keys of a ct-inventory.py --json
+        document) is merged into the saved inventory, as the scanner that wrote it would have."""
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_ct_check
+
+        def mutate(root):
+            path = root / ".clickthrough" / "flows.yaml"
+            data = yaml.safe_load(path.read_text())
+            data["inventory_review"] = {"reviewer": "r", "notes": "reconciled", "items_sha256": reviewed[0],
+                                        "items_count": reviewed[1], "product_sha256": "0" * 64}
+            path.write_text(yaml.safe_dump(data))
+            if saved is not None:
+                inventory = root / ".clickthrough" / "inventory.json"
+                inventory.write_text(json.dumps({**json.loads(inventory.read_text()), **saved}))
+        registry = json.loads(json.dumps(test_ct_check.BASE))
+        registry["surfaces"][0]["covers"] = ["GET /home", "GET /admin/*", "GET /docs"]
+        case = test_ct_check.CheckTest()
+        code, out = case.run_check(registry, inventory=items, mutate=mutate)
+        return code, out, case.verdict(out)
+
+    def test_a_newly_found_route_makes_the_review_stale_until_it_is_recorded_again(self):
+        before = self.scan(self.APP)
+        after = self.scan(self.APP + self.ADDED)
+        self.assertEqual(sorted(i["what"] for i in after[0] if i["kind"] == "route"),
+                         ["GET /admin/export", "GET /docs", "GET /home"])
+        self.assertEqual(after[1], [])
+        self.assertNotEqual(before[2], after[2])
+        code, out, verdict = self.gate(after[0], before[2:])
+        self.assertIn(f"inventory review is stale: entry points changed since the review ({after[3]} now, "
+                      f"{before[3]} reviewed)", out)
+        self.assertNotEqual(verdict, "READY", out)
+        self.assertNotEqual(code, 0, out)
+        code, out, verdict = self.gate(after[0], after[2:])  # reconciled and recorded again
+        self.assertNotIn("inventory review is stale", out)
+        self.assertEqual((code, verdict), (0, "READY"), out)
+
+    def full_scan(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "index.tsx").write_text(text)
+            return json.loads(subprocess.run([sys.executable, str(INVENTORY), tmp, "--json"],
+                                             capture_output=True, text=True, check=True).stdout)
+
+    def test_an_inventory_from_another_scanner_version_is_out_of_date_until_regenerated(self):
+        # Review round 2: an inventory and review recorded with an older scanner (which missed /admin/export and
+        # /docs) stayed READY after the scanner was upgraded, because nothing pinned the scanner. ct-check does
+        # not rescan, so the inventory carries the scanner's digest and another digest (or none) is out of date.
+        now = self.full_scan(self.APP + self.ADDED)
+        self.assertRegex(now.get("scanner_sha256", ""), "^[0-9a-f]{64}$")
+        old_items = [i for i in now["items"] if i["what"] == "GET /home"]  # what the older scanner listed
+        # The product fingerprint is the fixture's own (run_check writes it); the rest is as a scanner wrote it.
+        old = {k: v for k, v in now.items() if k not in ("scanner_sha256", "items", "product_sha256", "commit")}
+        old["items_sha256"], old["items_count"] = self.scan_digest(old_items)
+        for name, saved in {"no scanner digest": old, "another scanner digest": {**old, "scanner_sha256": "f" * 64}}.items():
+            with self.subTest(saved=name):
+                code, out, verdict = self.gate(old_items, (old["items_sha256"], old["items_count"]), saved)
+                self.assertIn("inventory was generated by another version of ct-inventory.py", out)
+                self.assertNotEqual(verdict, "READY", out)
+                self.assertNotEqual(code, 0, out)
+        # Regenerated: the review of the older list is stale until the new entry points are reconciled.
+        code, out, verdict = self.gate(now["items"], (old["items_sha256"], old["items_count"]),
+                                       {k: v for k, v in now.items() if k not in ("items", "product_sha256", "commit")})
+        self.assertNotIn("another version of ct-inventory.py", out)
+        self.assertIn("inventory review is stale", out)
+        self.assertNotEqual((code, verdict), (0, "READY"), out)
+        code, out, verdict = self.gate(now["items"], (now["items_sha256"], now["items_count"]),
+                                       {k: v for k, v in now.items() if k not in ("items", "product_sha256", "commit")})
+        self.assertEqual((code, verdict), (0, "READY"), out)
+
+    def scan_digest(self, items):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ct_inventory", str(INVENTORY))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.items_digest(items, [])
+
+
+class ScannerVersionApproveTest(unittest.TestCase):
+    """ct-approve.py inventory and list treat an inventory from another scanner version as out of date."""
+    setUp, save_inventory, approve = InventoryReviewTest.setUp, InventoryReviewTest.save_inventory, InventoryReviewTest.approve
+
+    def test_approve_and_list_refuse_an_inventory_from_another_scanner(self):
+        self.save_inventory()
+        path = self.root / ".clickthrough" / "inventory.json"
+        doc = json.loads(path.read_text())
+        path.write_text(json.dumps({k: v for k, v in doc.items() if k != "scanner_sha256"}))
+        result = self.approve("--notes", "reviewed")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("another version of ct-inventory.py", result.stderr)
+        self.assertEqual((self.root / ".clickthrough" / "flows.yaml").read_text(), REGISTRY)
+        self.save_inventory()
+        self.assertEqual(self.approve("--notes", "reviewed").returncode, 0)
+        listed = subprocess.run([sys.executable, str(APPROVE), "list", "--json"], cwd=self.root,
+                                capture_output=True, text=True)
+        self.assertEqual(json.loads(listed.stdout)["inventory_review"]["status"], "current", listed.stdout + listed.stderr)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "scanner_sha256": "f" * 64}))
+        listed = subprocess.run([sys.executable, str(APPROVE), "list", "--json"], cwd=self.root,
+                                capture_output=True, text=True)
+        self.assertEqual(json.loads(listed.stdout)["inventory_review"]["status"], "inventory_out_of_date")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -110,9 +110,13 @@ Per flow (a `<details>` under its goal), the receipt that `flows.yaml` points to
   shown. Findings that target something other than a flow are listed after the
   flows.
 
-Text from receipts and review records is redacted with `ct_core.redact`, the
-helper `ct.py export` uses, before it is escaped. That is pattern-based and can
-miss a secret; the page is private data, not a sanitised export.
+Text from receipts and review records, and free text from the registry (flow
+findings and titles, goal titles, bug titles and places, coverage reasons and
+expectations) and the checker's verdict, errors and warnings, is redacted with
+`ct_core.redact`, the helper `ct.py export` uses, before it is escaped: the secret shapes listed in
+[retention.md](retention.md#redaction-of-shared-text), and email addresses and
+phone numbers. That is pattern-based and can miss a secret; the page is private
+data, not a sanitised export.
 
 ## History
 

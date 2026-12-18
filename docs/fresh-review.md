@@ -52,15 +52,28 @@ Text artifacts (`.txt`, `.log`, `.json`, `.jsonl`, `.har`, `.cast`, `.md`,
 `.yaml`, `.csv`, `.html`) are copied through the `ct_core` redaction, plus
 header-style `{name, value}` pairs such as HAR cookies, plus a stricter pass
 for packets: whole private key blocks, passwords in URLs
-(`postgres://user:<redacted>@host`), the full value of `Authorization`,
+(`postgres://user:<redacted>@host`, any password up to the `@`, a `?`, `#` or
+quote included), the full value of `Authorization`,
 `Cookie` and `Set-Cookie` headers (any scheme, `Basic` included; also when
 printed as JSON or a dict, and the rest of that line goes), and
 `NAME=value` / `NAME: value` where the name contains secret, token,
 password, api key, access key, private key or credential
-(`AWS_SECRET_ACCESS_KEY=...`). Binary artifacts are
+(`AWS_SECRET_ACCESS_KEY=...`). JSON, JSON Lines and `.har` files are also
+read as a whole, so a secret split across their strings (also a token cut
+mid-token between two records or list items) is masked, and the
+output events of a `.cast` recording are read as one stream (a token the
+terminal cut into two events is still one token). An event is a list whose
+first item is a number and whose second is an asciinema code (`o`, `i`, `m`,
+`r`, `x`); any other list in a `.cast` file is scrubbed as data, item by item. Binary artifacts are
 listed by path and hash, and copied unredacted only with `--include-binaries`
 (a screenshot can show a secret; look before sharing). Redaction is
 pattern-based; it can miss a secret it has no pattern for.
+
+All of these patterns live in `ct_core` and are the ones `ct.py export`,
+`ct-summary.py`, the dashboard and the ct-trace `secrets` rule use (see
+[retention.md](retention.md#redaction-of-shared-text) for the list); the
+packet adds only the stricter pass. Email addresses and phone numbers in
+packet text are masked too (`<redacted email>`, `<redacted phone>`).
 
 Every copy is placed by the source file's real project-relative path under
 `sources/` or `artifacts/`, never by the path text in the registry, so a path
