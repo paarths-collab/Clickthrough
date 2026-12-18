@@ -147,6 +147,8 @@ When the registry already exists and the product has changed: compare the
 current commit with `last_run.commit` on the flows, read what changed,
 re-walk the navigation, and add, change or retire surfaces. Mark flows that
 touch changed surfaces `untested`. Do not rebuild the registry from zero.
+Ask the graph before reading files (MCP `graph`, or `python3 .clickthrough/bin/ct-graph.py ask`): `changes`
+says what moved since the last build, `untested` which surfaces no flow reaches.
 
 Let the tools narrow the work, never the verdict. `ct-intent.py` reports intent
 files that changed since their hashes were recorded, and its `decision_context`

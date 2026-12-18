@@ -178,7 +178,9 @@ the first unchecked line.
    - `medium` and `large`: carry on.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.
-5. **Read `.clickthrough/flows.yaml`.** If it already has content, continue from
+5. **Ask the graph, then read `.clickthrough/flows.yaml`.** `python3 .clickthrough/bin/ct-graph.py ask` `overview`
+   and `next` (MCP `graph`) give proof by state, blockers and what to run without
+   reading receipts; they order work, they are not evidence. If the registry has content, continue from
    what is not done. Do not start again from nothing. Read the team's decision
    context too: `python3 .clickthrough/bin/ct-intent.py --context` lists the
    ADRs (`docs/adr/`, `doc/adr/`, `adr/`, `docs/decisions/` and other common
