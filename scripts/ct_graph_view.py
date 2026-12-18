@@ -36,7 +36,9 @@ DEFAULT_OUT = '.clickthrough/runs/graph.html'
 # (key, heading, node types, shown by default). Order is the left-to-right layer order of the drawing.
 LAYERS = (
     ('requirements', 'Requirements', ('goal', 'requirement'), False),
-    ('journeys', 'Journeys', ('flow', 'case', 'surface'), False),
+    ('journeys', 'Journeys', ('flow', 'case'), False),
+    # Registered product surfaces (flows.yaml inventory: pages, forms, emails, stored data) are not journeys.
+    ('surfaces', 'Registered surfaces', ('surface',), False),
     ('screens', 'Screens and states', ('screen', 'state', 'tool', 'cli', 'job', 'webhook'), True),
     ('actions', 'Actions', ('action',), True),
     ('apis', 'API calls', ('api',), False),
@@ -438,7 +440,7 @@ def export(root, graph=None, info=None, focus=None, max_nodes=MAX_NODES, max_edg
         'fresh': _long(base.get('fresh') or ctx.fresh()),
         'layers': [{'key': k, 'name': name, 'on': on, 'total': layer_totals.get(k, 0), 'embedded': per_layer.get(k, 0),
                     'not_embedded': hidden.get(k, 0)} for k, name, _, on in LAYERS],
-        'render_cap': RENDER_CAP,
+        'render_cap': RENDER_CAP, 'type_layer': dict(sorted(LAYER_OF.items())),
         'nodes': nodes, 'edges': edges, 'refs': refs,
         'totals': {'nodes': len(status), 'edges': total_edges, 'embedded_nodes': len(nodes), 'embedded_edges': len(edges),
                    'edges_not_embedded': max(0, len(candidates) - len(edges))},
@@ -619,9 +621,7 @@ E.forEach(function (e, i) {
 });
 var LAYER = {};
 D.layers.forEach(function (l, i) { l.ix = i; });
-var TYPES = {goal: 'requirements', requirement: 'requirements', flow: 'journeys', 'case': 'journeys', surface: 'journeys',
-  screen: 'screens', state: 'screens', tool: 'screens', cli: 'screens', job: 'screens', webhook: 'screens',
-  action: 'actions', api: 'apis', effect: 'effects', data: 'data', service: 'data', config: 'data', evidence: 'evidence'};
+var TYPES = D.type_layer || {};
 D.layers.forEach(function (l) { LAYER[l.key] = l; });
 var state = {on: {}, status: {}, forced: {}, cap: D.render_cap, sel: null, selEdge: null, hl: null, order: null,
   marks: {}, view: null, table: false, failures: false, changes: false};

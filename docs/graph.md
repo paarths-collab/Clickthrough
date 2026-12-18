@@ -292,7 +292,8 @@ python3 .clickthrough/bin/ct-graph.py view --focus 'POST /api/orders' --out .cli
   rebuilt in memory, nothing is written but the page) and the `ask` answers `overview`, `untested`, `diagnose`
   (detail 2), `next`, `changes` and, when the working tree differs from HEAD in a product file, `impact`. Node and
   edge statuses come from the graph's own `verification` and `observation` fields; the page decides nothing.
-- **Layers**, left to right: requirements, journeys, screens and states, actions, API calls, business effects, data
+- **Layers**, left to right: requirements, journeys (registered flows and cases only), registered surfaces
+  (flows.yaml inventory: pages, forms, emails, stored data), screens and states, actions, API calls, business effects, data
   and dependencies, evidence. By default only screens, states and actions are drawn; buttons add the other layers,
   the nodes of the failure groups, and what changed since the previous build. Code locations are shown on the node
   (`server.js:6`), not as nodes.

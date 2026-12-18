@@ -268,6 +268,18 @@ class LargeGraphTest(Base):
         self.assertLess(len(self.page.encode('utf-8')), LARGE_PAGE_LIMIT)
         self.assertEqual(self.data['render_cap'], 150)
 
+    def test_registered_surfaces_are_not_journeys(self):
+        # Inventory surfaces (pages, forms, emails, stored data) have their own column; journeys = flows and cases.
+        layers = {lay['key']: lay for lay in self.data['layers']}
+        self.assertEqual(self.data['type_layer']['surface'], 'surfaces')
+        self.assertEqual({t for t, k in self.data['type_layer'].items() if k == 'journeys'}, {'flow', 'case'})
+        surfaces = [n for n in self.data['nodes'] if n['t'] == 'surface']
+        self.assertTrue(surfaces)
+        self.assertEqual(layers['surfaces']['total'], 200)
+        self.assertEqual(layers['journeys']['total'], 60)
+        self.assertFalse(layers['surfaces']['on'])
+        self.assertEqual([k for k, *_ in view.LAYERS].index('surfaces'), [k for k, *_ in view.LAYERS].index('journeys') + 1)
+
     def test_most_important_first(self):
         # P0 journeys and what they reach come before the rest of their layer.
         flows = [n for n in self.data['nodes'] if n['t'] == 'flow']
