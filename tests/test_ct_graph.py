@@ -404,7 +404,7 @@ class ProofTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def verifies(self, graph):
-        return {e['id']: e for e in graph['edges'] if e['type'] == 'verifies'}
+        return {e['id']: e for e in graph['edges'] if e['type'] == 'verifies' and e['to'].startswith('flow:')}
 
     def test_a_verified_receipt_verifies_its_flow_and_a_hand_edit_cannot_add_proof(self):
         graph, _ = ct_graph.build(self.root)

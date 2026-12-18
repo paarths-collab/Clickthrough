@@ -49,6 +49,7 @@ GRAPH_FILE = CACHE_DIR + '/graph.json'
 CACHE_FILE = CACHE_DIR + '/files.json'
 LOCK_FILE = CACHE_DIR + '/graph.lock'
 LEDGER = '.clickthrough/requirements.yaml'
+APPROVALS = '.clickthrough/approvals.yaml'
 REGISTRY = '.clickthrough/flows.yaml'
 
 LAYERS = {
@@ -431,7 +432,7 @@ def _page_targets(screen, target):
     return screen_path(posixpath.normpath(posixpath.join(folder or '/', target)))
 
 
-def build_facts(root, items, extra, registry, ledger, verification):
+def build_facts(root, items, extra, registry, ledger, verification, execution=None):
     """The graph of one state of the inputs. Pure: the same inputs give the same graph."""
     g = Graph()
     files_of = {}
@@ -556,6 +557,7 @@ def build_facts(root, items, extra, registry, ledger, verification):
                        confidence='medium')
 
     _registry_facts(g, root, registry, screens, apis, verification)
+    _execution_graph(g, apis, verification, execution)
     _requirement_facts(g, ledger)
     return g
 
@@ -565,13 +567,19 @@ def _registry_facts(g, root, registry, screens, apis, verification):
         return
     ref = REGISTRY
     prov = {'source': 'registry', 'ref': ref}
-    personas = {}
+    approvals = read_yaml(Path(root) / APPROVALS)
+    approvals = approvals.get('cases') if isinstance(approvals, dict) and isinstance(approvals.get('cases'), dict) else {}
+    personas, signed_in = {}, {}
     for persona in registry.get('personas') or []:
         if isinstance(persona, dict) and isinstance(persona.get('id'), str):
             sid = 'state:persona:' + persona['id']
             personas[persona['id']] = sid
-            # Only the id and name: `auth` can hold sign-in details and is never copied.
+            # Only the id and name: `auth` can hold sign-in details and is never copied. Whether the persona signs
+            # in at all is read from it (a persona whose auth says none or logged out does not).
             g.node(sid, 'state', 'acting as %s' % (persona.get('name') or persona['id']), {'kind': 'persona'}, prov)
+            auth = persona.get('auth')
+            if isinstance(auth, str) and auth.strip():
+                signed_in[persona['id']] = not LOGGED_OUT.search(auth)
     surfaces = {}
     for surface in registry.get('surfaces') or []:
         if not isinstance(surface, dict) or not isinstance(surface.get('id'), str):
@@ -589,7 +597,7 @@ def _registry_facts(g, root, registry, screens, apis, verification):
                 g.node(target, 'screen', target[len('screen:'):], {'declared': False}, prov)
             g.edge(sid, 'located_at', target, prov=prov, confidence='medium')
         if isinstance(surface.get('cases'), str):
-            _case_facts(g, root, surface['cases'], sid)
+            _case_facts(g, root, surface['cases'], sid, approvals)
     located_of, actions_of, calls_of = {}, {}, {}
     for e in g.edges.values():
         if e['type'] == 'located_at':
@@ -604,7 +612,7 @@ def _registry_facts(g, root, registry, screens, apis, verification):
             goals[goal['id']] = 'goal:' + goal['id']
             g.node('goal:' + goal['id'], 'goal', goal.get('title') or goal['id'], None, prov)
             if isinstance(goal.get('cases'), str):
-                _case_facts(g, root, goal['cases'], 'goal:' + goal['id'])
+                _case_facts(g, root, goal['cases'], 'goal:' + goal['id'], approvals)
     for flow in registry.get('flows') or []:
         if not isinstance(flow, dict) or not isinstance(flow.get('id'), str):
             continue
@@ -619,6 +627,20 @@ def _registry_facts(g, root, registry, screens, apis, verification):
             g.edge(goals[flow['goal']], 'contains', fid, prov=prov, confidence='high')
         if flow.get('persona') in personas:
             g.edge(fid, 'requires', personas[flow['persona']], prov=prov, confidence='high')
+        _flow_states(g, flow, fid, signed_in, prov)
+        steps = flow.get('steps')
+        if isinstance(steps, list):
+            g.nodes[fid]['attrs']['steps'] = len(steps)
+        for field, kind in (('persisted', 'persisted'), ('side_effects', 'side_effect')):
+            claims = flow.get(field) or []
+            for n, claim in enumerate(claims if isinstance(claims, list) else [claims], 1):
+                eid = effect_id(flow['id'], claim)
+                # The claim text stays in flows.yaml (it can name people and records): only its hash is kept.
+                g.node(eid, 'effect', '%s %d of %s' % (kind.replace('_', ' '), n, flow['id']),
+                       {'kind': kind, 'claim_sha256': _text_sha(claim), 'declared': True}, prov)
+                g.edge(fid, 'triggers', eid, prov=prov, confidence='high', attrs={'order': n})
+        if isinstance(flow.get('probes'), list):
+            g.nodes[fid]['attrs']['probes'] = len(flow['probes'])
         if isinstance(flow.get('test_file'), str):
             g.node('file:' + flow['test_file'], 'file', flow['test_file'], {'test': True}, prov)
             g.edge(fid, 'implemented_by', 'file:' + flow['test_file'], prov=prov, confidence='high')
@@ -655,7 +677,31 @@ def _registry_facts(g, root, registry, screens, apis, verification):
                    observation=result['observation'], verification=result['verification'])
 
 
-def _case_facts(g, root, path, owner):
+LOGGED_OUT = re.compile(r'\b(?:none|logged[ -]?out|signed[ -]?out|anonymous|no account|not logged in|visitor)\b', re.I)
+SEED_DATA = re.compile(r'\b(?:reset to seed|seed(?:ed)? data|data reset)\b', re.I)
+
+
+def _flow_states(g, flow, fid, signed_in, prov):
+    """Meaningful states the registry names for a flow, and nothing combined: signed in or out (from its start
+    and its persona's auth, never the credentials) and seeded data (from its preconditions)."""
+    derived = dict(prov, source='derived')
+    start = ' '.join(str(flow.get(k) or '') for k in ('start', 'preconditions'))
+    if LOGGED_OUT.search(start) or signed_in.get(flow.get('persona')) is False:
+        g.node('state:auth:signed_out', 'state', 'signed out', {'kind': 'auth'}, derived)
+        g.edge(fid, 'requires', 'state:auth:signed_out', prov=derived, confidence='low', attrs={'at': 'start'})
+    if signed_in.get(flow.get('persona')):
+        g.node('state:auth:signed_in', 'state', 'signed in', {'kind': 'auth'}, derived)
+        if LOGGED_OUT.search(start):
+            g.edge(fid, 'changes_state', 'state:auth:signed_in', prov=derived, confidence='low',
+                   attrs={'how': 'starts signed out as a persona that signs in'})
+        else:
+            g.edge(fid, 'requires', 'state:auth:signed_in', prov=derived, confidence='low', attrs={'at': 'start'})
+    if SEED_DATA.search(str(flow.get('preconditions') or '')):
+        g.node('state:data:seeded', 'state', 'seed data loaded', {'kind': 'data'}, derived)
+        g.edge(fid, 'requires', 'state:data:seeded', prov=derived, confidence='medium', attrs={'at': 'start'})
+
+
+def _case_facts(g, root, path, owner, approvals=None):
     from ct_core import local_file
     try:
         card = read_yaml(local_file(root, path))
@@ -671,12 +717,22 @@ def _case_facts(g, root, path, owner):
         cid = 'case:' + case['id']
         # Only structure: the expectation text stays in the card (approved text, pinned by ct-approve.py).
         g.node(cid, 'case', case['id'], {'kind': case.get('kind') if isinstance(case.get('kind'), str) else None,
-                                         'priority': case.get('priority') if isinstance(case.get('priority'), str) else None}, prov)
+                                         'priority': case.get('priority') if isinstance(case.get('priority'), str) else None,
+                                         'approval': _approval(case, (approvals or {}).get(case['id']))}, prov)
         g.edge(owner, 'contains', cid, prov=prov, confidence='high')
         if isinstance(case.get('flow'), str):
             fid = 'flow:' + case['flow']
             g.node(fid, 'flow', case['flow'], None, prov)
             g.edge(cid, 'covered_by', fid, prov=prov, confidence='high')
+
+
+def _approval(case, pin):
+    """approved (a person's pin that still matches the expectation, as ct-check.py compares it), changed, or
+    not_approved. Only an approved expectation counts as agreed coverage."""
+    if not isinstance(pin, dict):
+        return 'not_approved'
+    check = _module('ct_check_for_graph', 'ct-check.py')
+    return 'approved' if pin.get('sha256') == check.case_pin(case) else 'changed'
 
 
 def _requirement_facts(g, ledger):
@@ -695,7 +751,11 @@ def _requirement_facts(g, ledger):
         for link in record.get('links') or []:
             for prefix in ('flow:', 'case:', 'goal:', 'surface:'):
                 if prefix + str(link) in g.nodes:
-                    g.edge(rid, 'covered_by', prefix + str(link), prov=prov, confidence='medium')
+                    target = g.nodes[prefix + str(link)]
+                    # A link to a case counts as agreed coverage only while a person's approval of it holds.
+                    counted = target['attrs'].get('approval') == 'approved' if prefix == 'case:' else True
+                    g.edge(rid, 'covered_by', prefix + str(link), prov=prov, confidence='medium',
+                           attrs={'counted': counted})
                     break
             else:
                 g.nodes[rid]['attrs'].setdefault('unknown_links', []).append(safe_label(link))
@@ -765,22 +825,453 @@ def flow_verification(root, registry, current=None):
         revision = (receipt or {}).get('product_sha256') if isinstance(receipt, dict) else None
         env = ((receipt or {}).get('environment') or {}).get('target') if isinstance(receipt, dict) and isinstance(receipt.get('environment'), dict) else None
         observed = receipt is not None and source in (ct_core.EXECUTED, ct_core.AGENT_REPORTED) and not errors
+        proof = {'ref': result, 'revision': revision[:12] if isinstance(revision, str) else None, 'env': env,
+                 'persona': flow.get('persona') if isinstance(flow.get('persona'), str) else None}
         out[flow['id']] = {
             'evidence_id': evidence_id, 'ref': result, 'evidence_source': source,
             'observation': {'status': 'observed' if observed else 'unobserved', 'ref': result if observed else None,
                             'revision': revision[:12] if observed and isinstance(revision, str) else None},
-            'verification': {'status': verdict, 'ref': result if verdict != 'unverified' else None,
-                             'revision': revision[:12] if isinstance(revision, str) and verdict != 'unverified' else None,
-                             'env': env if verdict != 'unverified' else None,
-                             'persona': flow.get('persona') if verdict != 'unverified' and isinstance(flow.get('persona'), str) else None},
+            'verification': _claim(verdict, proof),
             'reasons': [safe_label(r) for r in reasons],
+            **_receipt_parts(flow, receipt, verdict, errors, source, proof),
         }
     return out
 
 
+def _claim(status, proof):
+    if status == 'unverified':
+        return {'status': 'unverified', 'ref': None, 'revision': None, 'env': None, 'persona': None}
+    return {'status': status, **{k: proof[k] for k in ('ref', 'revision', 'env', 'persona')}}
+
+
+def _receipt_parts(flow, receipt, verdict, errors, source, proof):
+    """What one receipt says about the flow's cases (its assertions' case_ids) and outcomes (the runner's probes),
+    judged with the receipt's own standing. Only counts, ids and verdicts: no assertion or probe text.
+
+    A case is verified only when the flow is verified and its assertions passed; failed when an executed, valid
+    receipt has a failed assertion for it; stale with the receipt. An outcome is verified only when the runner's
+    probe for it passed in an executed, valid receipt whose probes are the flow's current ones; a failed probe is
+    a failed outcome. An agent-reported receipt verifies neither."""
+    if not isinstance(receipt, dict):
+        return {'cases': {}, 'effects': {}, 'assertions': None, 'artifacts': []}
+    valid_executed = not errors and source == ct_core.EXECUTED
+    counts = {'passed': 0, 'failed': 0, 'runner_failed': 0, 'test_failed': 0}
+    by_case = {}
+    for a in receipt.get('assertions') if isinstance(receipt.get('assertions'), list) else []:
+        if not isinstance(a, dict):
+            continue
+        passed = a.get('passed') is True
+        counts['passed' if passed else 'failed'] += 1
+        if not passed:
+            counts['runner_failed' if a.get('source') == 'runner' else 'test_failed'] += 1
+        for cid in a.get('case_ids') if isinstance(a.get('case_ids'), list) else []:
+            if isinstance(cid, str):
+                by_case.setdefault(cid, []).append(passed)
+    cases = {}
+    for cid, results in by_case.items():
+        if errors:
+            status = 'stale'
+        elif not valid_executed:
+            status = 'unverified'
+        elif not all(results):
+            status = 'failed'
+        else:
+            status = 'verified' if verdict == 'verified' else 'unverified'
+        cases[cid] = _claim(status, proof)
+    effects = {}
+    checks = receipt.get('outcome_checks') if isinstance(receipt.get('outcome_checks'), dict) else {}
+    current_probes = None
+    if isinstance(flow.get('probes'), list) and flow['probes']:
+        try:
+            import ct_probe
+            current_probes = ct_probe.probes_sha256(flow['probes'])
+        except ImportError:
+            current_probes = None
+    for r in checks.get('probes') if isinstance(checks.get('probes'), list) else []:
+        if not isinstance(r, dict) or not isinstance(r.get('id'), str):
+            continue
+        if errors or (current_probes is not None and checks.get('probes_sha256') != current_probes):
+            status = 'stale'
+        elif not valid_executed or checks.get('checked_by') != 'runner':
+            status = 'unverified'
+        elif r.get('verdict') == 'pass':
+            status = 'verified'
+        elif r.get('verdict') in ('fail', 'error', 'proved_nothing'):
+            status = 'failed'
+        else:
+            status = 'unverified'  # skipped: not counted as proof
+        effects[r['id']] = {'claim': _claim(status, proof), 'verdict': safe_label(r.get('verdict')),
+                            'kind': safe_label(r.get('kind')), 'backs_sha256': _text_sha(r.get('backs'))}
+    artifacts = [{'path': a['path'], 'sha256': a['sha256']} for a in receipt.get('artifacts') or []
+                 if isinstance(a, dict) and isinstance(a.get('path'), str) and isinstance(a.get('sha256'), str)]
+    return {'cases': cases, 'effects': effects, 'assertions': counts, 'artifacts': artifacts,
+            'receipt_status': safe_label(receipt.get('status')) if isinstance(receipt.get('status'), str) else None}
+
+
+def _text_sha(value):
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def effect_id(flow_id, claim):
+    return 'effect:%s/%s' % (flow_id, _text_sha(claim)[:12])
+
+
 def authoritative_claims(verification):
-    """{edge id: verification} the receipts back, for validate()."""
-    return {edge_id(v['evidence_id'], 'verifies', 'flow:' + fid): v['verification'] for fid, v in verification.items()}
+    """{edge id: verification} the receipts back, for validate(): the flow's, and its cases' and outcomes'."""
+    out = {}
+    for fid, v in verification.items():
+        ev = v['evidence_id']
+        out[edge_id(ev, 'verifies', 'flow:' + fid)] = v['verification']
+        for cid, claim in (v.get('cases') or {}).items():
+            out[edge_id(ev, 'verifies', 'case:' + cid)] = claim
+        for probe in (v.get('effects') or {}).values():
+            out[edge_id(ev, 'verifies', 'effect:%s/%s' % (fid, probe['backs_sha256'][:12]))] = probe['claim']
+    return out
+
+
+# ---- execution evidence: captures, imported sessions, reviews --------------------------------------------------
+# Read from the records the runner and the other tools already keep; nothing is fetched or run. What a capture
+# shows is an observation (observation.status), never proof: only the gate's own checks above give verification.
+
+IMPORTS_DIR = '.clickthrough/imports'
+MAX_CAPTURE_ENTRIES = 5000
+NEGATIVE_STATUSES = {400, 401, 403, 404, 409, 422}
+NEGATIVE_VARIANTS = ('negative', 'error', 'denied', 'unauthorized', 'forbidden', 'invalid', 'permission', 'not_allowed',
+                     'wrong_input', 'abuse')
+
+
+def _intact(root, artifact):
+    """The artifact's file when its bytes still match the receipt's hash, else None (an edited capture is ignored)."""
+    try:
+        path = ct_core.local_file(root, artifact['path'])
+    except (ValueError, OSError):
+        return None
+    return path if _file_sha(path) == artifact['sha256'] else None
+
+
+def _url_path(url):
+    from urllib.parse import urlsplit
+    try:
+        return urlsplit(str(url)).path or '/'
+    except ValueError:
+        return None
+
+
+def read_capture(path):
+    """[(kind, METHOD, host, template, status, pageref, redirect path)] of a HAR file, in order, product requests
+    only (static files, preflights and other hosts left out by ct_traffic's own rules). No value is kept."""
+    traffic = _traffic()
+    entries = traffic.read_har(path)[:MAX_CAPTURE_ENTRIES]
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        row = traffic.classify(entry)
+        if row[0] not in ('page', 'route'):
+            continue
+        response = entry.get('response') if isinstance(entry.get('response'), dict) else {}
+        redirect = _url_path(response.get('redirectURL')) if response.get('redirectURL') else None
+        pageref = entry.get('pageref') if isinstance(entry.get('pageref'), str) else None
+        rows.append((row[0], row[1], row[2], row[3], row[4], pageref, redirect))
+    _, mine = traffic.product_hosts([(r[0], r[1], r[2]) for r in rows], ())
+    return [r for r in rows if r[2] in mine]
+
+
+def _browser_events(path):
+    """Counts by kind of a quick check's events.json (console and page errors are counted, never copied), and
+    its HTTP errors as (METHOD or None, path, status, step, expected)."""
+    try:
+        events = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    counts, http = {}, []
+    for e in events if isinstance(events, list) else []:
+        if not isinstance(e, dict) or not isinstance(e.get('kind'), str):
+            continue
+        kind = e['kind'] if e['kind'] in ('console', 'pageerror', 'network', 'http') else 'other'
+        expected = 'expected_by' in e
+        key = kind + ('_expected' if expected else '')
+        counts[key] = counts.get(key, 0) + 1
+        if kind == 'http' and isinstance(e.get('status'), int):
+            where = _url_path(e.get('url'))
+            if where and not os.path.splitext(where)[1]:
+                step = e.get('sent_at_step') if isinstance(e.get('sent_at_step'), int) else None
+                http.append((None, where, e['status'], step, expected))
+    return {'counts': dict(sorted(counts.items())), 'http': http}
+
+
+def execution_facts(root, registry, verification):
+    """{'flows': {flow id: {...}}, 'imports': [...], 'reviews': [...]}: the structured observations of the
+    receipts the registry names (their intact captures), of imported sessions and of review records."""
+    root = Path(root)
+    flows = {}
+    by_id = {f['id']: f for f in (registry or {}).get('flows') or [] if isinstance(f, dict) and isinstance(f.get('id'), str)}
+    for fid, v in sorted(verification.items()):
+        flow = by_id.get(fid, {})
+        info = {'captures': [], 'events': [], 'problems': []}
+        for artifact in v.get('artifacts') or []:
+            suffix = artifact['path'].lower().rsplit('.', 1)[-1]
+            if suffix == 'har' or artifact['path'].endswith('/events.json'):
+                path = _intact(root, artifact)
+                if path is None:
+                    info['problems'].append('capture changed since the receipt or missing: ' + safe_label(artifact['path']))
+                    continue
+                if suffix == 'har':
+                    try:
+                        info['captures'].append((artifact['path'], read_capture(path)))
+                    except (OSError, ValueError) as exc:
+                        info['problems'].append('capture unreadable: %s (%s)' % (safe_label(artifact['path']), type(exc).__name__))
+                else:
+                    found = _browser_events(path)
+                    if found is not None:
+                        info['events'].append((artifact['path'], found))
+        variant = ' '.join(str(flow.get(k) or '') for k in ('variant', 'kind')).lower()
+        info['negative'] = any(w in variant for w in NEGATIVE_VARIANTS) or bool(flow.get('denied'))
+        flows[fid] = info
+    imports = []
+    folder = root / IMPORTS_DIR
+    if folder.is_dir() and not folder.is_symlink():
+        for child in sorted(folder.iterdir()):
+            if not re.fullmatch(r'IMP-[0-9a-f]{12}', child.name) or child.is_symlink():
+                continue
+            try:
+                record = json.loads((child / 'import.json').read_text(encoding='utf-8'))
+                requests = json.loads((child / 'requests.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(record, dict) or record.get('id') != child.name or not isinstance(requests, dict):
+                continue
+            apis = []
+            for item in requests.get('observed_api') or []:
+                method, _, url = str(item).partition(' ')
+                where = _url_path(url)
+                if method.upper() in ct_traffic_methods() and where:
+                    apis.append((method.upper(), _traffic().normalise_path(where)))
+            links = [(r.get('flow'), r.get('result')) for r in record.get('reproductions') or []
+                     if isinstance(r, dict) and isinstance(r.get('flow'), str)]
+            imports.append({'id': child.name, 'apis': sorted(set(apis)), 'requests': record.get('requests'),
+                            'failed_requests': record.get('failed_requests'), 'links': links})
+    reviews = []
+    run_ids = sorted({(f.get('last_run') or {}).get('run_id') for f in by_id.values()
+                      if isinstance((f.get('last_run') or {}).get('run_id'), str)})
+    for run_id in run_ids:
+        if not re.fullmatch(r'[\w.-]+', run_id) or run_id in ('.', '..'):
+            continue
+        rfolder = root / '.clickthrough/runs' / run_id / 'reviews'
+        if not rfolder.is_dir() or rfolder.is_symlink():
+            continue
+        for path in sorted(rfolder.glob('*.json')):
+            record, problem = ct_core.load_review(path)
+            if not isinstance(record, dict) or not isinstance(record.get('review_id'), str):
+                continue
+            open_by, targets = {}, {}
+            for f in record.get('findings') or []:
+                if not isinstance(f, dict):
+                    continue
+                if f.get('state') == 'open':
+                    sev = f.get('severity') if f.get('severity') in ('critical', 'high', 'medium', 'low') else 'unknown'
+                    open_by[sev] = open_by.get(sev, 0) + 1
+                    target = f.get('target') if isinstance(f.get('target'), str) else None
+                    if target:
+                        targets[target] = targets.get(target, 0) + 1
+            reviews.append({'id': record['review_id'], 'run_id': run_id, 'kind': safe_label(record.get('kind')),
+                            'ref': '.clickthrough/runs/%s/reviews/%s' % (run_id, path.name), 'intact': problem is None,
+                            'open': dict(sorted(open_by.items())), 'targets': targets,
+                            'findings': len(record.get('findings') or [])})
+    return {'flows': flows, 'imports': imports, 'reviews': reviews}
+
+
+def ct_traffic_methods():
+    return _traffic().HTTP_METHODS
+
+
+def evidence_inputs_sha256(root, registry):
+    """Digest of the evidence files outside the registry that the graph reads (imports, reviews), for staleness.
+    Receipts and their captures are bound through flows.yaml (last_run) and their own hashes."""
+    root = Path(root)
+    h = hashlib.sha256()
+    folder = root / IMPORTS_DIR
+    paths = []
+    if folder.is_dir() and not folder.is_symlink():
+        paths += sorted(folder.glob('IMP-*/import.json'))
+    for flow in (registry or {}).get('flows') or [] if isinstance(registry, dict) else []:
+        run_id = (flow.get('last_run') or {}).get('run_id') if isinstance(flow, dict) else None
+        if isinstance(run_id, str) and re.fullmatch(r'[\w.-]+', run_id) and run_id not in ('.', '..'):
+            paths += sorted((root / '.clickthrough/runs' / run_id / 'reviews').glob('*.json'))
+    for path in sorted(set(paths)):
+        h.update(str(path.relative_to(root)).encode() + b'\0' + (_file_sha(path) or '-').encode() + b'\n')
+    return h.hexdigest()
+
+
+def _observed_api(g, apis, method, template, prov):
+    """The graph id of an observed request: the declared route it matches (or its ANY route), else a new api node
+    marked declared: false."""
+    route = normalize_route(template)
+    target = api_id(method, route)
+    if target in apis:
+        return target
+    if api_id('ANY', route) in apis:
+        return api_id('ANY', route)
+    g.node(target, 'api', '%s %s' % (method, route), {'method': method, 'route': route, 'declared': False}, prov)
+    return target
+
+
+def _observed_screen(g, template, prov):
+    sid = screen_id(template)
+    if sid not in g.nodes:
+        g.node(sid, 'screen', screen_path(template), {'declared': False}, prov)
+    return sid
+
+
+def _execution_graph(g, apis, verification, execution):
+    """Add what the runs observed. Attribution, and so confidence: a request in the capture of a flow's own
+    receipt belongs to that flow (medium); to a page by the capture's pageref (medium), or only by time, the last
+    page loaded before it (low, and labelled so). A request seen after an action is not caused by it: an action's
+    `calls` is marked observed only for a mutating request on that action's page, and still only at medium."""
+    for fid, v in sorted(verification.items()):
+        flow_node = 'flow:' + fid
+        if flow_node not in g.nodes:
+            continue
+        ev = v['evidence_id']
+        info = (execution or {}).get('flows', {}).get(fid) or {}
+        fresh = v['verification']['status'] != 'stale' and v['observation']['status'] == 'observed'
+        revision = v['verification'].get('revision') or v['observation'].get('revision')
+        counts = v.get('assertions') or {}
+        g.node(ev, 'evidence', 'receipt ' + ev[len('ev:receipt:'):], {
+            'kind': 'receipt', 'evidence_source': v.get('evidence_source'), 'receipt_status': v.get('receipt_status'),
+            'assertions': counts or None, 'fresh': fresh, 'problems': info.get('problems') or None},
+            {'source': 'receipt', 'ref': v['ref']})
+        # Cases and outcomes the receipt speaks for. Their verification is recomputed from the receipt (validate).
+        for cid, claim in sorted((v.get('cases') or {}).items()):
+            if 'case:' + cid not in g.nodes:
+                g.node('case:' + cid, 'case', cid, {'declared': False}, {'source': 'receipt', 'ref': v['ref']})
+            g.edge(ev, 'verifies', 'case:' + cid, prov={'source': 'receipt', 'ref': v['ref']}, confidence='high',
+                   observation=v['observation'], verification=claim)
+        test_passed = isinstance(counts, dict) and counts.get('test_failed') == 0 and counts.get('passed', 0) > 0
+        for probe_id, probe in sorted((v.get('effects') or {}).items()):
+            eid = 'effect:%s/%s' % (fid, probe['backs_sha256'][:12])
+            if eid not in g.nodes:
+                g.node(eid, 'effect', 'outcome %s of %s' % (probe_id, fid), {'claim_sha256': probe['backs_sha256'],
+                                                                         'declared': False}, {'source': 'probe', 'ref': v['ref']})
+            g.nodes[eid]['attrs']['probe'] = probe_id
+            g.edge(ev, 'verifies', eid, prov={'source': 'probe', 'ref': v['ref']}, confidence='high',
+                   attrs={'probe_kind': probe['kind'], 'probe_verdict': probe['verdict']},
+                   observation=v['observation'], verification=probe['claim'])
+            if probe['claim']['status'] == 'failed' and test_passed:
+                # The test's own checks passed while the runner found the outcome missing: a fake success.
+                g.edge(ev, 'contradicts', eid, prov={'source': 'probe', 'ref': v['ref']}, confidence='high',
+                       attrs={'why': 'the test passed its own assertions but the runner probe did not find the outcome'})
+                g.nodes[flow_node]['attrs']['contradicted'] = True
+        observation = {'status': 'observed', 'ref': None, 'revision': revision, 'source': 'network', 'fresh': fresh}
+        negative = info.get('negative', False)
+        server_failures = []
+        for capture_ref, rows in info.get('captures') or []:
+            prov = {'source': 'network', 'ref': capture_ref}
+            obs = dict(observation, ref=capture_ref)
+            pages, last_screen, order, seen_screens = {}, None, 0, []
+            calls = {}
+            for kind, method, _host, template, status, pageref, redirect in rows:
+                order += 1
+                if kind == 'page':
+                    sid = _observed_screen(g, template, prov)
+                    if pageref:
+                        pages[pageref] = sid  # the page's latest document: after a redirect, where it landed
+                    if last_screen and last_screen != sid:
+                        g.edge(last_screen, 'navigates_to', sid, prov=prov, confidence='medium', observation=obs,
+                               attrs={'how': 'consecutive pages in one capture; the click that led there is not recorded'})
+                    if sid not in seen_screens:
+                        seen_screens.append(sid)
+                        g.edge(flow_node, 'visits', sid, prov=prov, confidence='medium', observation=obs,
+                               attrs={'order': len(seen_screens) - 1, 'observed_order': True})
+                    if redirect and isinstance(status, int) and 300 <= status < 400:
+                        dest = _observed_screen(g, normalize_route(redirect), prov)
+                        g.edge(sid, 'redirects_to', dest, prov=prov, confidence='high', observation=obs,
+                               attrs={'status': status})
+                    last_screen = sid
+                    continue
+                target = _observed_api(g, apis, method, template, prov)
+                entry = calls.setdefault(target, {'statuses': set(), 'count': 0, 'order': order, 'failed': 0})
+                entry['count'] += 1
+                if status is None:
+                    entry['failed'] += 1
+                else:
+                    entry['statuses'].add(status)
+                if status is None or status >= 500:
+                    server_failures.append((target, status))
+                screen, how = (pages.get(pageref), 'pageref') if pageref and pageref in pages else (last_screen, 'time')
+                if screen is None:
+                    continue
+                conf = 'medium' if how == 'pageref' else 'low'
+                attrs = {'attribution': 'the capture names the page' if how == 'pageref'
+                         else 'temporal only: the last page loaded before the request'}
+                if method == 'GET':
+                    g.edge(screen, 'calls', target, prov=prov, confidence=conf, observation=obs, attrs=attrs)
+                    continue
+                aid = action_id(screen[len('screen:'):], method, normalize_route(template))
+                if aid not in g.nodes:
+                    g.node(aid, 'action', '%s %s on %s' % (method, normalize_route(template), screen[len('screen:'):]),
+                           {'method': method, 'route': normalize_route(template), 'declared': False}, prov)
+                    g.edge(screen, 'contains', aid, prov=prov, confidence=conf, observation=obs)
+                g.edge(aid, 'calls', target, prov=prov, confidence=conf, observation=obs, attrs=attrs)
+                g.edge(flow_node, 'performs', aid, prov=prov, confidence=conf, observation=obs,
+                       attrs={'order': entry['order'], 'observed_order': True})
+            for target, entry in sorted(calls.items()):
+                statuses = sorted(entry['statuses'])
+                attrs = {'statuses': statuses, 'count': entry['count'], 'failed_requests': entry['failed'],
+                         'order': entry['order'], 'attribution': "the capture is in this flow's receipt folder"}
+                if negative and any(s in NEGATIVE_STATUSES for s in statuses):
+                    attrs['expected_negative'] = True  # a refusal this flow expects: its success, not a failure
+                g.edge(flow_node, 'calls', target, prov=prov, confidence='medium', observation=obs, attrs=attrs)
+            g.nodes[flow_node]['attrs']['observed_calls'] = 'complete capture' if rows else 'empty capture'
+        for events_ref, found in info.get('events') or []:
+            prov = {'source': 'browser', 'ref': events_ref}
+            obs = dict(observation, ref=events_ref, source='browser')
+            g.nodes[ev]['attrs']['browser_events'] = found['counts']
+            for _m, where, status, step, expected in found['http']:
+                route = normalize_route(_traffic().normalise_path(where))
+                found_ids = sorted(a for a, (m_, path) in apis.items() if path == route)
+                for target in found_ids or [_observed_api(g, apis, 'ANY', route, prov)]:
+                    g.edge(flow_node, 'calls', target, qualifier='step-errors', prov=prov, confidence='medium',
+                           observation=obs, attrs={'error_statuses': [status], 'steps': [step] if step else [],
+                                                   'expected': expected,
+                                                   'attribution': 'the browser recorded the step that sent it'})
+                if not expected and status >= 500:
+                    server_failures.append((found_ids[0] if found_ids else api_id('ANY', route), status))
+        if server_failures and test_passed:
+            for target, status in sorted(set(server_failures), key=str):
+                g.edge(ev, 'contradicts', target, prov={'source': 'network', 'ref': v['ref']}, confidence='high',
+                       attrs={'why': 'the test passed its own assertions while this request failed', 'status': status})
+            g.edge(ev, 'contradicts', flow_node, prov={'source': 'network', 'ref': v['ref']}, confidence='high',
+                   attrs={'why': 'requests failed during a run whose test assertions passed',
+                          'failed_requests': len(server_failures)})
+            g.nodes[flow_node]['attrs']['contradicted'] = True
+    for record in (execution or {}).get('imports') or []:
+        nid = 'ev:import:' + record['id']
+        ref = IMPORTS_DIR + '/' + record['id']
+        prov = {'source': 'import', 'ref': ref}
+        g.node(nid, 'evidence', 'imported session ' + record['id'],
+               {'kind': 'imported_session', 'requests': record.get('requests'), 'failed_requests': record.get('failed_requests'),
+                'note': 'reported, not proven: never verification'}, prov)
+        obs = {'status': 'observed', 'ref': ref, 'revision': None, 'source': 'import', 'fresh': None}
+        for method, template in record['apis']:
+            g.edge(nid, 'calls', _observed_api(g, apis, method, template, prov), prov=prov, confidence='low',
+                   observation=obs, attrs={'attribution': 'requests in an imported recording'})
+        for flow_id, result in record['links']:
+            if 'flow:' + flow_id in g.nodes:
+                g.edge(nid, 'covered_by', 'flow:' + flow_id, prov=prov, confidence='medium',
+                       attrs={'reproduction': safe_label(result) if result else None})
+    for review in (execution or {}).get('reviews') or []:
+        nid = 'ev:review:' + review['id']
+        g.node(nid, 'evidence', 'review ' + review['id'],
+               {'kind': 'review', 'review_kind': review['kind'], 'intact': review['intact'], 'open': review['open'],
+                'findings': review['findings']}, {'source': 'human', 'ref': review['ref']})
+        for target, n in sorted(review['targets'].items()):
+            for prefix in ('flow:', 'surface:', 'case:'):
+                if prefix + target in g.nodes:
+                    g.edge(prefix + target, 'affected_by', nid, prov={'source': 'human', 'ref': review['ref']},
+                           confidence='medium', attrs={'open_findings': n})
+                    break
 
 
 # ---- header, save, load -------------------------------------------------------------------------------------
@@ -790,13 +1281,14 @@ def _sha_of(root, relative):
     return _file_sha(path) if path.is_file() else None
 
 
-def built_from(root, items, diagnostics, ident=None):
+def built_from(root, items, diagnostics, ident=None, registry=None):
     inventory = inventory_module()
     items_sha, items_count = inventory.items_digest([i for i in items if i.get('source') != 'observed'], diagnostics)
     ident = ident or ct_core.identity(root)
     return {'items_sha256': items_sha, 'items_count': items_count, 'product_sha256': ident['product_sha256'],
             'commit': ident['commit'], 'registry_sha256': _sha_of(root, REGISTRY), 'requirements_sha256': _sha_of(root, LEDGER),
-            'scanner_sha256': inventory.scanner_sha256(), 'engine_sha256': engine_sha256()}
+            'scanner_sha256': inventory.scanner_sha256(), 'engine_sha256': engine_sha256(),
+            'approvals_sha256': _sha_of(root, APPROVALS), 'evidence_sha256': evidence_inputs_sha256(root, registry)}
 
 
 @contextlib.contextmanager
@@ -859,6 +1351,10 @@ def staleness(root, graph, ident=None):
         reasons.append('flows.yaml changed')
     if head.get('requirements_sha256') != _sha_of(root, LEDGER):
         reasons.append('requirements.yaml changed')
+    if head.get('approvals_sha256') != _sha_of(root, APPROVALS):
+        reasons.append('approvals.yaml changed')
+    if head.get('evidence_sha256') != evidence_inputs_sha256(root, read_yaml(Path(root) / REGISTRY)):
+        reasons.append('imported sessions or review records changed')
     if head.get('product_sha256') != (ident or ct_core.identity(root))['product_sha256']:
         reasons.append('product files changed')
     return reasons
@@ -899,9 +1395,12 @@ def build(root, full=False, write=True):
         verification = flow_verification(root, registry, ident)
         timings['verification_s'] = round(time.monotonic() - t, 4)
         t = time.monotonic()
+        execution = execution_facts(root, registry if isinstance(registry, dict) else None, verification)
+        timings['evidence_s'] = round(time.monotonic() - t, 4)
+        t = time.monotonic()
         g = build_facts(root, items, extra, registry if isinstance(registry, dict) else None,
-                        ledger if isinstance(ledger, dict) else None, verification)
-        header = {'built_from': built_from(root, items, diagnostics, ident), 'generator': 'ct_graph.py',
+                        ledger if isinstance(ledger, dict) else None, verification, execution)
+        header = {'built_from': built_from(root, items, diagnostics, ident, registry), 'generator': 'ct_graph.py',
                   'scan_limits': len(diagnostics)}
         graph = g.to_dict(header)
         timings['graph_s'] = round(time.monotonic() - t, 4)
