@@ -21,6 +21,8 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 | `scripts/ct-adopt.py` | Scans a project's existing end-to-end tests and wraps one as a flow test (`scan`, `propose`, `wrap`, among others). |
 | `scripts/ct-graph.py`, `scripts/ct_graph.py` | Builds `.clickthrough/graph/graph.json`, a derived index joining the inventory, client calls, the registry, requirements and receipts, and answers queries on it (neighbors, paths, gaps, the impact of a change, never narrower than `ct-affected.py`). Rebuilds only changed files; proof is recomputed from receipts on every load, through a verification cache keyed by every input ([graph](graph.md)). Not part of the gate. |
 | `scripts/ct_graph_query.py` | Small answers from the graph for agents (`ct-graph.py ask`, the MCP `graph` tool): overview, path, impact, untested, explain, dependencies, api, changes, evidence, next; paging, size budgets that never cut blockers, deltas by etag, project text as data ([graph](graph.md#asking-the-graph)). |
+| `scripts/ct_graph_diagnose.py` | `ask diagnose`: for failing journeys, the first confirmed failure in order, a likely class with its evidence, failures sharing a cause grouped once, source references, repro steps, history (flaky, regression) and the next verification; a cause is "confirmed" only by a 5xx in the run's own capture plus a failed outcome probe ([graph](graph.md#why-a-journey-failed)). |
+| `scripts/ct_graph_memory.py` | `.clickthrough/memory.json` (verified causes and confirmed fixes recorded from receipts, a person's or an agent's notes; invalidated by dependency hashes, bounded, per project) and `ask resume` ([graph](graph.md#memory-across-sessions)). |
 | `scripts/ct-requirements.py` | Records stated requirements as verbatim quotes from intent files or ticket exports, maps each to flows, and reports quotes that are gone, unmapped or new. Writes only `.clickthrough/requirements.yaml`; not part of the gate. |
 | `skills/ct-discover/SKILL.md` | Maps pages, forms, endpoints, tools, jobs and roles. |
 | `skills/ct-flows/SKILL.md` | Turns the surface map into flows, with variants and routes to each goal. |
@@ -197,6 +199,7 @@ data validated, not that the product is ready.
 | `.clickthrough/requirements.yaml` | Requirement quotes and their links, written by `ct-requirements.py`. Holds no approval. |
 | `.clickthrough/inventory.json` | Output of `ct-inventory.py`. |
 | `.clickthrough/graph/` | The product graph of `ct-graph.py`, and its per-file cache (Git-ignored by its own `.gitignore`). Derived: deleting them loses nothing. |
+| `.clickthrough/memory.json` | Facts no other record keeps (`ct_graph_memory.py`): verified causes, fixes confirmed by a later pass, a person's accepted limitations and decisions, open questions. Not derived; may be committed like `history.jsonl`. |
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
 | `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |

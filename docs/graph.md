@@ -156,6 +156,8 @@ or receipts to orient itself:
 | `changes` | `since_graph` | proof gained or lost and nodes added, removed or changed since an earlier build |
 | `evidence` | `target` | receipt and capture references (never their content) |
 | `next` | | what to do next, most important first, always ending with the readiness gate |
+| `diagnose` | `target` (optional: a flow, requirement or route) | why journeys failed: groups of failures that share a cause, each with its first confirmed failure, class, confidence, affected flows and requirements, downstream symptoms, the next verification ([below](#why-a-journey-failed)) |
+| `resume` | | what a new session needs: understood, changed since the last session, still valid, stale, failed previously, unresolved, the smallest next action ([below](#memory-across-sessions)) |
 
 Every answer starts with `blockers` (every failed or contradicted journey in scope and every P0 one,
 including a failure whose receipt went stale), `warnings` and `uncertainty`; these are never shortened.
@@ -189,6 +191,84 @@ The answers order work and never stand in for proof. `next` always ends with the
 again (a changed product makes every receipt stale), and no answer says a required run may be skipped. For a
 flow's full record use `ct_flow`; for the verdict `ct_check`; for history `ct_history`.
 
+## Why a journey failed
+
+`ask diagnose` reads only what is already recorded about the failing journeys (failed, contradicted, or a
+failure whose receipt went stale): the receipt the registry names, its intact capture (calls in order, with
+status codes), the browser check's step-attributed HTTP errors and error counts, the runner's probes, the cases
+and their approvals, the states the flow requires, `ct-history.py` (stability label, last pass) and `bugs.yaml`.
+From the receipt itself it reads only which of the runner's own assertions failed (timeout, no assertions,
+non-zero exit, output rewritten, trace rules), never their text.
+
+- **First confirmed failure**: failures are ordered by what records their order: requests in capture order
+  (then the browser's step order), then the runner's own failures, then the test's checks (their time relative
+  to the requests is not recorded, and the answer says so), then the outcome probes, which run after the test.
+- **Class**, each with its confidence and the signal behind it: `product_failure` (a 5xx; an outcome missing
+  while the test passed), `authentication` (401/403 in a journey that does not expect a refusal),
+  `missing_prerequisite` (404 for a record the journey needs, e.g. it requires seed data), `network_failure` (a
+  request with no response while others answered), `environment_failure` (no request answered; or a timeout, at
+  low confidence), `test_failure` (no assertions written, output rewritten, a non-zero exit with every check
+  passed, a test changed since its last pass), `incorrect_expectation` (every request succeeded and the outcome
+  probe passed, but the test's check failed), `flaky` (from `ct-history.py`: a pass and a failure on the same
+  product and test), `insufficient_evidence` (no executed receipt), `unknown` (nothing recorded discriminates:
+  never guessed). A `failure_class` in `flows.yaml` is listed as declared, at low confidence, never as evidence.
+- **Observations, likely, verified** are kept apart (detail 2). A cause is `confirmed` (`verified`) by one rule
+  only: a server error (5xx) in the capture of the flow's own executed, valid receipt and the runner's outcome
+  probe of the same run found nothing. That proves a product failure at that route, not the code cause inside
+  it, and from a stale receipt it is reported for its revision (`current: false`).
+- **Groups**: failures whose first failure is the same route with the same class (or the same unreachable
+  environment) are one group: the cause is stated once with every affected flow and requirement, and the
+  flows' other failures are its `secondary` symptoms. A test that passed its own checks while the request or the
+  outcome failed is reported as `ui_inconsistency` (success shown despite the failure).
+- **Detail 2** adds per group: `upstream` (the action that sent the request, its screen, the states required,
+  the requests before it), `downstream`, `repro` (ordered ids: states, screens, actions up to the failing one,
+  the failure), `source` (file and line span of the route and of the client action; no code text) and `next`
+  (the group's flows, one with an outcome probe first). `history` notes a regression (passed on product X,
+  failing since Y), a flaky label, an open bug or one marked fixed that names the flow, and a fix confirmed
+  earlier (memory). `final_gate`: after a fix, every flow is rerun before the gate can say READY.
+- `explain` on a failing flow adds a one-line class per group (`diagnosis`) and points to `diagnose`.
+
+Measured on the stage-5 fixture (11 failing flows, real runner receipts): the owner's example (`diagnose
+--target F4 --detail 2`, a "fake success": the page said Order placed, `POST /api/orders` answered 500, the
+order probe found nothing) is about 750 estimated tokens; see the stage report for latency.
+
+## Memory across sessions
+
+Most of what a later session needs is on record already and is read, not copied: proof (receipts), stability
+and fixes (`ct-history.py`, `bugs.yaml`), approvals, review findings, requirements. `.clickthrough/memory.json`
+keeps only structured facts nothing else holds:
+
+| kind | written by | proof |
+| - | - | - |
+| `verified_cause` | `ct-graph.py build` and `ask` (not `--read-only`), when `diagnose` confirms a cause | `verified` (source `receipt`) |
+| `fix_confirmed` | the same, when a flow that failed at a verified cause passes, executed, on a newer product and none still fails there | `verified` (source `receipt`) |
+| `accepted_limitation`, `decision`, `confirmed_cause` | `ct-graph.py remember KIND --subject ID --by human` | `human_confirmed`; an agent is refused |
+| `open_question`, `likely_cause`, `note` | `remember ... --by human` or `--by agent` | an agent's is `unverified`, and stays so |
+
+Each fact has its kind, subject node ids, source, proof, the project identity (a hash of the Git root commit),
+the revision it was recorded at and last validated at, the environment and persona, a short redacted `note`
+(100 characters at most; only `remember` sets one) and `deps`: per subject a hash of what it depends on (a route's
+or action's source lines up to the next route declared in the same file, a flow's registry digest, a
+requirement's quote hash). When one differs from the current graph the fact is `stale`: kept as history and
+reported, never as current proof. An old pass is never current: `resume` counts as valid only what the receipts
+verify now.
+
+- Another project's memory (a different identity) is ignored and reported, and never written to.
+- A `verified_cause` or `fix_confirmed` whose source is not `receipt` is not believed; a proof stronger than its
+  source can give (an agent's `verified`) is reduced to what it can. Like the history ledger, the file is not
+  tamper-proof.
+- An accepted limitation is a person's note: it changes no requirement, approval or gate result.
+- One fact per kind and subjects; at most 200 facts (stale and agents' facts are compacted first) and 100 of a
+  person's (`remember` refuses more; `forget ID` removes one). There is no MCP tool that writes memory.
+- It lives outside `.clickthrough/graph/` (deleting that folder loses nothing) and is not Git-ignored.
+
+`ask resume` answers "what do I need to know to continue?": `understood` (counts, proof by state, P0
+verified), `changed` (since the graph the last CLI `resume` answered from, else the last build), `still_valid`
+(verified flows, valid facts), `stale` (flows and facts), `failed_previously` (current failure groups and
+remembered causes, fixed or not), `unresolved` (open bugs, open review findings, open questions, accepted
+limitations, requirements without a verified journey) and `next` (one action). It builds on, and does not
+repeat, `ct_resume` (the flows to run) and `ct_history`.
+
 ## Limits
 
 - Static reading only: calls built at run time, routes registered dynamically and handlers
@@ -200,8 +280,9 @@ flow's full record use `ct_flow`; for the verdict `ct_check`; for history `ct_hi
 - Live checks (`ct-live.py`) and exploration output are never evidence and are not read.
 - Effects other than email have no observers yet: a changed helper that writes a table reaches
   the routes that use the helper, not the journeys that read the table.
-- `explain` names where a recorded chain breaks, not why: root cause and failure grouping are not yet
-  established (`register_diagnoser` in `ct_graph_query.py` is where that plugs in).
+- `diagnose` classifies from recorded signals; it never reads application logs or code, so a cause inside a
+  route is not established. Dependency hashes cover a route's own lines: a change in a helper it calls does not
+  make a remembered fact stale (`impact` still follows imports).
 - Answer sizes are estimated from characters; no tokenizer is used.
 - The graph and its cache live in `.clickthrough/graph/`, Git-ignored by its own `.gitignore`:
   the graph changes with every build, and it is rebuilt from the committed inputs.

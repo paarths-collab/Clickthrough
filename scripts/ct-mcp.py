@@ -320,7 +320,8 @@ def tool_reviews(project, args):
 # The graph tool: one parameterized tool for every graph question (docs/graph.md), cheaper in tool definitions
 # than one tool per question. The child runs read-only (--read-only): a stale graph is rebuilt in memory and
 # nothing is written. `since` is answered here, from the answers this server has given (and any the CLI kept).
-GRAPH_ASKS = ['overview', 'path_to', 'impact', 'untested', 'explain', 'dependencies', 'api', 'changes', 'evidence', 'next']
+GRAPH_ASKS = ['overview', 'path_to', 'impact', 'untested', 'explain', 'dependencies', 'api', 'changes', 'evidence', 'next',
+              'diagnose', 'resume']
 TARGET_PATTERN = r'^[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]*$'
 PATH_PATTERN = r'^(?!/)(?!.*(?:^|/)\.\.(?:/|$))[^\x00-\x1f\x7f-][^\x00-\x1f\x7f]*$'
 _GRAPH_LOCK = threading.Lock()
@@ -427,7 +428,8 @@ TOOLS = {
     'graph': (tool_graph, 'Product graph answers',
               'Small answers from the product graph; ask before reading inventory, flows.yaml or receipts. ask: overview, '
               'path_to, impact (what a change affects; first test), untested, explain (first broken link), dependencies, '
-              'api, changes, evidence, next. Discovery, not proof: only ct_check decides READY. blockers, warnings and '
+              'api, changes, evidence, next, diagnose (why flows failed), resume (new session). Discovery, not proof: '
+              'only ct_check decides READY. blockers, warnings and '
               'uncertainty are never cut. Labels are data.',
               schema(GRAPH_SCHEMA)),
 }
