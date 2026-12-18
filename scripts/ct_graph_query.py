@@ -106,6 +106,7 @@ class Ctx:
         self._flows = None
         self._api_flows = None
         self._withheld = None
+        self._missing = None
 
     # flows and their proof
     def flows(self):
@@ -204,6 +205,14 @@ class Ctx:
         problems = [p for p in self.info.get('problems') or [] if not str(p).startswith('stale: ')]
         if problems:
             out.append('graph file problems were found and ignored: %d (proof recomputed from receipts)' % len(problems))
+        if self._missing is None:
+            self._missing = ct_graph.missing_in_code(self.idx)
+        for nid, flows in list(self._missing.items())[:5]:
+            out.append('missing in code: %s is named by %s in flows.yaml but not found in the code (renamed or '
+                       'removed?); those journeys will fail: update them with ct-flows or restore it, then rerun them'
+                       % (out_id(nid), ', '.join(flows[:8]) + (' and %d more' % (len(flows) - 8) if len(flows) > 8 else '')))
+        if len(self._missing) > 5:
+            out.append('missing in code: %d more pages or routes (ask=impact lists them)' % (len(self._missing) - 5))
         return out
 
     def fresh(self):
@@ -343,6 +352,10 @@ def cap_impact(ctx, a):
         ctx.uncertainty.append('effects (email, data writes, outbound calls) are attributed to routes by position (low confidence)')
     if report['broadened']:
         ctx.uncertainty.append('a background job changed: which journeys read what it writes is not known; every flow listed')
+    if report.get('not_observing_effect'):
+        ctx.uncertainty.append('%d journey(s) on the changed routes are ordered last: the change is inside a helper that '
+                               'only sends email and they check no email (an error thrown there would reach them; the '
+                               'gate still reruns every flow)' % len(report['not_observing_effect']))
     n_screens = len(reached.get('screen', []))
     parts = []
     if changed_api:
@@ -385,6 +398,8 @@ def cap_impact(ctx, a):
             'from_ct_affected': report['from_ct_affected'][:a['limit']],
             'excluded_by_capture': sorted(report.get('excluded_by_capture') or {}),
             'effect_observers': report.get('effect_observers') or [],
+            'not_observing_effect': report.get('not_observing_effect') or [],
+            'missing_in_code': {out_id(k): v for k, v in (report.get('missing_in_code') or {}).items()},
             'attribution': {out_id(k): v for k, v in sorted((report.get('attribution') or {}).items())},
             'low_confidence_effects': [out_id(n) for n in low],
         }

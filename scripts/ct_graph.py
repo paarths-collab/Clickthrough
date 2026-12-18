@@ -1909,6 +1909,18 @@ def _span_nodes(idx, root, path, hunks):
         return out
 
     reached, effects, seen_names, done = set(), set(), set(), set()
+    # How each route was reached: 'call' when only through a statement call of a changed helper (its result unused),
+    # anything else 'other'. A change reached only that way can alter the helper's effects, not the route's answer.
+    from_name, helper_names, reach_kinds = {}, set(), set()
+
+    def reach(routes, number):
+        name = from_name.get(number)
+        if number in lines or name not in helper_names or not re.match(
+                r'^\s*(?:await\s+)?' + re.escape(name) + r'\s*\(.*\)\s*;?\s*$', text[number - 1]):
+            reach_kinds.add('other')
+        else:
+            reach_kinds.add('call')
+        reached.update(routes)
 
     def effects_between(first, last):
         effects.update(nid for line, nid in effect_lines if first <= line < last)
@@ -1927,7 +1939,10 @@ def _span_nodes(idx, root, path, hunks):
                 continue
             seen_names.add(name)
             word = re.compile(r'(?<![\w$])' + re.escape(name) + r'(?![\w$])')
-            queue.extend(n for n, row in enumerate(text, 1) if word.search(row))
+            for n, row in enumerate(text, 1):
+                if word.search(row):
+                    from_name.setdefault(n, name)
+                    queue.append(n)
             continue
         number = item
         if number in done or not 0 < number <= len(text) + 1:
@@ -1944,9 +1959,11 @@ def _span_nodes(idx, root, path, hunks):
                 return whole, 'whole-file', whole_effects  # the preamble of a function that declares routes runs for all
             if number in lines:
                 effects_between(top, span_end(top))  # an effect in the changed function itself
+            helper_names.add(name_at(top))
             queue.append(('name', name_at(top)))
             between = text[owner:top - 1] if owner is not None else None
             if between is not None and all(not row.strip() or row.strip().startswith('@') for row in between):
+                reach_kinds.add('other')
                 reached.update(at(owner))  # a decorated handler
             continue
         if owner is None:
@@ -1962,7 +1979,7 @@ def _span_nodes(idx, root, path, hunks):
                 continue
             inner = block_routes(number)
             if inner:  # the path test of routes whose methods are checked inside its block
-                reached.update(inner)
+                reach(inner, number)
                 continue
             return whole, 'whole-file', whole_effects  # a statement between route blocks runs for later routes
         # A line inside the block of a path test that precedes its method checks belongs to all of them.
@@ -1972,11 +1989,24 @@ def _span_nodes(idx, root, path, hunks):
             inner = block_routes(breaks[-1])
             if not inner:
                 return whole, 'whole-file', whole_effects
-            reached.update(inner)
+            reach(inner, number)
             continue
-        reached.update(at(owner))
+        reach(at(owner), number)
     if not reached:
         return whole, 'whole-file', whole_effects
+    exported = any(re.search(r'\bexports\.%s\b|\bexport\s+(?:async\s+)?function\s+%s\b|module\.exports\s*=\s*\{[^}]*\b%s\b'
+                             % ((re.escape(n),) * 3), '\n'.join(text)) for n in helper_names)
+    def only_effect(name):
+        """Whether a helper's body writes nothing but what the effect nodes cover: no SQL write, no `.run(`, no
+        assignment to a property or element (an argument the caller reads afterwards), no `global`/`nonlocal`."""
+        starts = [t for t in tops if name_at(t) == name]
+        body = '\n'.join(text[starts[0]:span_end(starts[0]) - 1]) if starts else ''
+        return bool(starts) and not (DATA_WRITE.search(body) or re.search(
+            r'\.(?:run|exec|execute|save|update|insert|delete|write\w*|push|set)\s*\(|[\w$\]\)]\s*(?:\.[\w$]+|\[[^\]]*\])'
+            r'\s*(?:[-+*/|&]?=)(?!=)|\b(?:global|nonlocal)\b', body))
+
+    if effects and reach_kinds == {'call'} and not exported and all(only_effect(n) for n in helper_names):
+        return sorted(reached), 'route-span:helper-effect', sorted(effects)
     return sorted(reached), 'route-span', sorted(effects)
 
 
@@ -2042,6 +2072,30 @@ def _usable_traces(root, idx, changed):
                 seen.update(c['to'] for c in idx.out.get(e['to'], []) if c['type'] == 'calls')
         out[nid[len('flow:'):]] = seen
     return out
+
+
+def missing_in_code(idx):
+    """{node id: [flow ids]}: screens and routes the registry names (a flow visits or calls them, a surface is
+    located at them) that the code scan does not find, with the journeys that reach them. A page renamed or removed
+    while flows.yaml still names it: those journeys will fail until the registry or the code is fixed. Nodes seen
+    only in traffic, or only called by a client file, are left out (the scanner may not see them)."""
+    out = {}
+    for nid, node in idx.nodes.items():
+        if node['type'] not in ('screen', 'api') or node['attrs'].get('declared') is not False:
+            continue
+        sources = {p.get('source') for p in node.get('prov') or []}
+        if 'registry' not in sources or sources & {'static', 'inventory'}:
+            continue
+        flows = set()
+        for e in idx.inc.get(nid, []):
+            if e['from'].startswith('flow:') and e['type'] in ('visits', 'starts_at', 'calls', 'performs'):
+                flows.add(e['from'][len('flow:'):])
+            elif e['type'] == 'located_at' and e['from'].startswith('surface:'):
+                flows.update(c['to'][len('flow:'):] for c in idx.out.get(e['from'], [])
+                             if c['type'] == 'covered_by' and c['to'].startswith('flow:'))
+        if flows:
+            out[nid] = sorted(flows)
+    return dict(sorted(out.items()))
 
 
 def impact(root, graph, files=None, base=None, limit=200):
@@ -2131,8 +2185,21 @@ def impact(root, graph, files=None, base=None, limit=200):
             graph_flows.add(fid)
             excluded.pop(fid, None)
             reached.add('flow:' + fid)
+    missing = missing_in_code(idx)
+    for flows in missing.values():  # journeys through a page or route the code no longer has will fail
+        graph_flows.update(flows)
     observers = _effect_observers(idx, effects)
-    graph_flows |= set(observers)
+    narrowed = []
+    known = [p for p in changed if p in how]
+    if observers and known and all(how[p] == 'route-span:helper-effect' for p in known) \
+            and set(effects) <= {'service:email'}:
+        # Every change is inside helpers whose only output the routes use is an email (called as a statement, not
+        # exported): only a journey that checks an email can see it. Every such journey is kept, also those the
+        # graph does not connect to the changed routes (a journey's recorded path can miss a route it reaches).
+        narrowed = sorted(graph_flows - set(observers))
+        graph_flows = set(observers)
+    else:
+        graph_flows |= set(observers)
     for fid in list(graph_flows):  # the requirements of every journey reached
         for e in idx.inc.get('flow:' + fid, []):
             if e['type'] == 'covered_by' and e['from'].startswith('req:'):
@@ -2157,6 +2224,11 @@ def impact(root, graph, files=None, base=None, limit=200):
         # requests (ct-affected's selection still keeps any of them it names).
         'excluded_by_capture': {k: v for k, v in sorted(excluded.items()) if k not in graph_flows},
         'effect_observers': observers,
+        # Pages and routes flows.yaml names that the code no longer has, with the journeys through them.
+        'missing_in_code': {k: v[:limit] for k, v in list(missing.items())[:limit]},
+        # Journeys on the changed routes left out because the change only alters an email they never check
+        # (ct-affected's selection still keeps any of them it names; the gate still reruns every flow).
+        'not_observing_effect': [f for f in narrowed if f not in base_flows][:limit],
         'ct_affected_verdict': report.get('verdict') if report else 'ERROR',
         'ct_affected_error': failure,
         'attribution': how,

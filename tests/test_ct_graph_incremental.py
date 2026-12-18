@@ -225,6 +225,28 @@ class ImpactTest(unittest.TestCase):
         self.assertTrue(set(result['effect_observers']) <= set(result['flows_to_run']))
         self.assertNotIn('F065', result['added_by_graph'])  # the export does not send or check email
 
+    def test_a_helper_that_only_sends_email_selects_the_journeys_that_check_email(self):
+        # reply-email-setting (a dev change set): a guard inside notifyCustomer, which the reply route calls as a
+        # statement and which writes nothing but the email. Only journeys that check an email can see it.
+        git(self.root, 'apply', str(ROOT / 'experiment/change-sets/reply-email-setting.patch'))
+        self.addCleanup(git, self.root, 'checkout', '-q', '--', '.')
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, base='base')
+        self.assertEqual(result['attribution'], {'server.js': 'route-span:helper-effect'})
+        self.assertTrue({'F034', 'F035', 'F040', 'F043', 'F059'} <= set(result['flows_to_run']))
+        self.assertEqual(set(result['graph_selection']), set(result['effect_observers']))
+        self.assertTrue(result['not_observing_effect'])
+        self.assertFalse(set(result['not_observing_effect']) & set(result['flows_to_run']))
+        self.assertTrue(set(self.affected()['flows_to_run']) <= set(result['flows_to_run']))
+
+    def test_a_helper_that_also_writes_data_is_not_narrowed_to_email(self):
+        self.edit('server.js', "if (status === 'closed' && ticket.status !== 'closed' && isStaff(actor)) {",
+                  "if (status === 'closed' && isStaff(actor)) {")
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['server.js'])
+        self.assertEqual(result['attribution'], {'server.js': 'route-span'})  # setStatus also updates tickets
+        self.assertFalse(result['not_observing_effect'])
+
     def test_a_background_job_change_means_every_journey(self):
         self.edit('worker.js', 'for (const mail of queued) deliver(mail);', 'for (const mail of queued.slice(0, 5)) deliver(mail);')
         graph, _ = ct_graph.ensure(self.root)

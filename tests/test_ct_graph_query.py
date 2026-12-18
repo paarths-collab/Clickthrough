@@ -288,6 +288,48 @@ class ChangeTest(unittest.TestCase):
             (self.root / 'server.js').write_text(change_handler_undo)
 
 
+class MissingInCodeTest(unittest.TestCase):
+    """S6: a page removed from the code while flows.yaml still names it. The journeys through it are flagged
+    "missing in code" with a next action, and impact selects them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        run_project(cls.root)
+        git(cls.root, 'add', '-A')
+        git(cls.root, 'commit', '-q', '-m', 'receipts')
+        ct_graph.build(cls.root)
+        cls.before = q.ask(cls.root, 'overview', write=False)
+        git(cls.root, 'rm', '-q', 'public/list.html')
+        ct_graph.build(cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_no_flag_while_the_page_exists(self):
+        self.assertFalse([w for w in self.before['warnings'] if w.startswith('missing in code')])
+
+    def test_flows_through_the_removed_page_are_flagged(self):
+        answer = q.ask(self.root, 'overview', write=False)
+        flagged = [w for w in answer['warnings'] if w.startswith('missing in code')]
+        self.assertEqual(len(flagged), 1, answer['warnings'])
+        self.assertIn('screen:/list.html', flagged[0])
+        for fid in ('F1', 'F2', 'F3'):
+            self.assertIn(fid, flagged[0])
+        self.assertIn('ct-flows', flagged[0])  # the next action
+        # warnings are never cut, also in the smallest answer
+        small = q.ask(self.root, 'overview', write=False, max_tokens=60)
+        self.assertIn(flagged[0], small['warnings'])
+
+    def test_impact_selects_them(self):
+        graph, _ = ct_graph.build(self.root)
+        report = ct_graph.impact(self.root, graph, base='HEAD')
+        self.assertEqual(report['missing_in_code'], {'screen:/list.html': ['F1', 'F2', 'F3']})
+        self.assertTrue({'F1', 'F2', 'F3'} <= set(report['graph_selection']))
+
+
 class InjectionTest(unittest.TestCase):
     """Negative control: text in project files that reads like instructions comes back only as withheld data."""
 

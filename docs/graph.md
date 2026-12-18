@@ -138,7 +138,17 @@ closing bracket reaches nothing. From there it walks back through `calls`, `cont
   capture nothing is left out.
 - A changed helper function that sends email reaches the journeys that check a notification
   (surfaces of type `notification`), listed under `effect_observers`, and not every route that
-  also sends email.
+  also sends email. When every change is inside such helpers, the routes call them as a statement
+  (result unused), they are not exported and their bodies write nothing else (no SQL write, no
+  `.run(`/`.save(`-style call, no assignment to a property or element), only a journey that checks
+  an email can see the change: the graph's pick is then those journeys (attribution
+  `route-span:helper-effect`), and the route's other journeys are listed under
+  `not_observing_effect` (ct-affected's selection keeps any of them it names). An error thrown in the
+  helper would reach them too; the gate still reruns every flow.
+- A page or route that flows.yaml names (a flow visits it, a surface is located at it) but the code
+  no longer has is listed under `missing_in_code` with the journeys through it, which are selected,
+  and every answer warns about it ("missing in code ...: update them with ct-flows or restore it").
+  Nodes known only from traffic or from a client's call are not flagged (the scanner may not see them).
 - A changed background job (whole file) lists every flow (`broadened`): which journeys read what
   it writes is not known statically.
 
