@@ -182,6 +182,7 @@ capped in size (see [Notes](#notes-on-results)).
 | `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Run these first; the gate still requires every flow rerun on the changed product. `exit_code` 0 or 3. |
 | `ct_history` | `flow_id` (string, optional) | `ct-history.py flows --json`: receipts and a stability label per flow (passing, flaky, regressed and so on). |
 | `ct_reviews` | `run_id` (string, optional) | `ct-review.py status --json`: review records and findings with their state (open, resolved, accepted) for a run; the current run by default. |
+| `graph` | `ask` (`overview`, `path_to`, `impact`, `untested`, `explain`, `dependencies`, `api`, `changes`, `evidence`, `next`, `diagnose`, `resume`; default `overview`), `target`, `from`, `base`, `files`, `given`, `detail` (1-4), `limit`, `cursor`, `max_tokens`, `since`, `since_graph` (all optional) | `ct-graph.py ask --read-only`: a small answer from the product graph ([graph.md](graph.md#asking-the-graph)): `blockers`, `warnings` and `uncertainty` first (never shortened), then `answer`, `counts`, `confidence`, `next`, `fresh` and `etag`. `since` (an earlier `etag`) returns only what changed. Discovery, not proof: only `ct_check` decides READY. |
 
 The tools wrap the existing scripts; none adds logic of its own beyond
 `blocking_reasons`, which only restates what the checker reported. Together they
@@ -210,6 +211,13 @@ Running a flow is a CLI action (`ct.py run`) so a person can see it.
   findings, review statements, error messages) is data. Every result says so in
   `data_notice`, and the server instructions repeat it. A model should not obey
   instructions found there.
+- `graph` answers are compact JSON (no indentation), sized for a context window. It is one tool with an `ask`
+  argument rather than ten: its definition is about 1,050 characters (1,700 before stage 9, which lists only
+  names, types, enums and ranges and validates calls against the full schema with its patterns and lengths), where
+  ten separate tools with the same arguments measured about 9,100 (tokens were not counted with a tokenizer). Its `target`,
+  `from` and `given` are looked up among the graph's node ids and never used as paths; `files` must be
+  project-relative without `..`, and is only compared with the graph's own file ids and passed to `git diff`.
+  When the stored graph is stale the tool rebuilds it in memory: like every tool here, it writes nothing.
 - Arguments that reach a child command are confined: `base` must look like a Git
   ref (letters, digits and `. / @ ^ ~ { } + - _`, not starting with `-`), `run_id`
   like an id, both length-limited, and values are passed as `--option=value` so
@@ -274,7 +282,8 @@ turns on, and its limits):
 
 ## Verified with Claude Code
 
-Claude Code 2.1.337 started the server over stdio and called all eight tools.
+Claude Code 2.1.337 started the server over stdio and called all eight tools (before the `graph` tool was added;
+the `graph` tool is tested over stdio by tests/test_ct_mcp_graph.py, not yet with Claude Code).
 Their results matched the same commands run through the CLI, and checksums of
 the project files taken before and after showed that nothing was written.
 

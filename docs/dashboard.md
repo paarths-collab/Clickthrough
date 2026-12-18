@@ -19,7 +19,10 @@ Run it again after any audit step to refresh the page; it never updates itself.
   dashboard has no readiness logic of its own.
 - Writes a single `.html` file with inline CSS and inline SVG, no JavaScript, no
   external assets and no network requests. It works at phone width and follows
-  the browser's light or dark setting.
+  the browser's light or dark setting. The graph view it also writes
+  (`graph.html`) is a second page with one inline script, pinned by its hash in
+  that page's Content-Security-Policy ([graph.md](graph.md#graph-view)); the
+  dashboard itself stays script-free.
 - Defaults to `.clickthrough/runs/dashboard.html`, which is private and
   Git-ignored. It refuses to write anywhere outside `.clickthrough/runs/`
   (symlinks are resolved first), and refuses any output path that does not end
@@ -46,16 +49,21 @@ Run it again after any audit step to refresh the page; it never updates itself.
    (`likely_broken`), blocked, unverified and untested are separate rows. Only
    passed flows are passes.
 4. **Flow map** (below).
-5. Goals, each with its flows: title, persona, priority, status, finding, and
+5. **Product graph**: the graph view's summary as text (nodes and edges in the graph and in the page, embedded
+   nodes by status, blockers, the first confirmed failure, missing coverage) and a link to `graph.html`, the
+   drawn view, which the same command writes next to the dashboard (`NAME-graph.html` for another `--out`;
+   `--no-graph` skips it). That page is described in [graph.md](graph.md#graph-view). If the graph cannot be
+   built the section says why and the dashboard is still written.
+6. Goals, each with its flows: title, persona, priority, status, finding, and
    links to the flow's evidence files and result receipt.
-6. **Evidence viewer** (below).
-7. **History** (below).
-8. Bugs: open bugs grouped by severity with the flows they affect, then bugs
+7. **Evidence viewer** (below).
+8. **History** (below).
+9. Bugs: open bugs grouped by severity with the flows they affect, then bugs
    accepted as will-not-fix, then a count of the rest.
-9. Coverage checks with their status; `not_applicable` shows the reason written
+10. Coverage checks with their status; `not_applicable` shows the reason written
    in `coverage.yaml`.
-10. Checker errors (or "none") and warnings.
-11. The current product fingerprint and commit, and for each group of execution
+11. Checker errors (or "none") and warnings.
+12. The current product fingerprint and commit, and for each group of execution
     receipts the commit and fingerprint they were recorded against, whether that
     still matches the current product, and when they were recorded.
 
