@@ -157,3 +157,51 @@ class VerificationCacheTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LabelCacheTest(unittest.TestCase):
+    """labels.json (stage 9): redaction results keyed by a hash of the text, never the text; the same graph with,
+    without or with a foreign cache; a label that needed redaction comes back redacted from the cache."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        run_project(self.root)
+        self.secret = 'sk_live_' + 'A1b2C3d4E5f6G7h8I9j0K1l2'
+        registry = ct_graph.read_yaml(self.root / ct_graph.REGISTRY)
+        registry['flows'][0]['title'] = 'Saves a task with api_key=' + self.secret
+        (self.root / ct_graph.REGISTRY).write_text(__import__('yaml').safe_dump(registry, sort_keys=False))
+        self.addCleanup(self.tmp.cleanup)
+
+    def build(self):
+        clear_memos()
+        ct_graph._LABELS.clear()
+        return ct_graph.build(self.root)[0]
+
+    def test_cache_holds_no_text_and_gives_the_same_graph(self):
+        first = self.build()
+        path = self.root / ct_graph.LABEL_CACHE_FILE
+        text = path.read_text()
+        self.assertNotIn(self.secret, text)
+        self.assertNotIn('Saves a task', text)
+        data = json.loads(text)
+        self.assertTrue(data['labels'])
+        self.assertTrue(all(len(k) == 24 for k in data['labels']))
+        second = self.build()
+        self.assertEqual(second['content_sha256'], first['content_sha256'])
+        label = next(n['label'] for n in second['nodes'] if n['id'] == 'flow:F1')
+        self.assertNotIn(self.secret, label)
+        self.assertNotIn(self.secret, (self.root / ct_graph.GRAPH_FILE).read_text())
+        path.unlink()
+        self.assertEqual(self.build()['content_sha256'], first['content_sha256'])
+
+    def test_a_cache_for_other_redaction_code_is_ignored(self):
+        first = self.build()
+        path = self.root / ct_graph.LABEL_CACHE_FILE
+        data = json.loads(path.read_text())
+        data['version'] = '0' * 16
+        data['labels'] = {k: 'forged label' for k in data['labels']}
+        path.write_text(json.dumps(data))
+        again = self.build()
+        self.assertEqual(again['content_sha256'], first['content_sha256'])
+        self.assertNotIn('forged label', path.read_text())

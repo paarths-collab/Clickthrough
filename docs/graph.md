@@ -116,6 +116,16 @@ C# files are always read again. A renamed file is read again under its new name 
 depend on its path) and reported as a rename. Reuse is by content, so switching branches is
 safe: a file with the same bytes gives the same facts.
 
+Assembling the graph from the file facts runs on every build. Its largest cost on a big product,
+redacting every label, is cached in `.clickthrough/graph/labels.json`: a SHA-256 prefix of the
+label text mapped to the redacted label (or to 0 when redaction left it unchanged), never the
+text itself, keyed to the redaction code (`ct_core.py`) and pruned to the labels the last build
+used. Deleting it changes nothing but speed. The cyclic garbage collector is paused while a build
+assembles or a load reads the graph, and `impact` hands `ct-affected.py` the items of a scan that
+reuses `files.json` (the same items as a fresh scan). On a generated 10,000-route product a
+one-file rebuild went from 5.4 s to about 1.4 s and an `impact` answer from 2.5 s to about 1.1 s
+(stage 9, local measurement).
+
 `build` reports `files_considered`, `files_analyzed`, `files_reused`, `cache_hit_rate`,
 `full_rescan_reasons`, nodes and edges added, changed and removed, `invalidated_relationships`
 (edges removed, or whose verification changed) and `elapsed_s` with per-step timings.

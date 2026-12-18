@@ -25,6 +25,7 @@ Library API (scripts that import this module):
   normalize_route(path), api_id(), screen_id(), action_id()   stable semantic ids
 """
 import contextlib
+import gc
 import hashlib
 import importlib.util
 import json
@@ -86,7 +87,22 @@ def _traffic():
     return ct_traffic
 
 
+_ROUTES = {}
+
+
 def normalize_route(path):
+    """Memoised _normalize_route (pure; a big product names the same routes many times)."""
+    if not isinstance(path, str):
+        return path
+    out = _ROUTES.get(path)
+    if out is None:
+        if len(_ROUTES) > 200000:
+            _ROUTES.clear()
+        out = _ROUTES[path] = _normalize_route(path)
+    return out
+
+
+def _normalize_route(path):
     """The route template of a path: dynamic segments (':id', '{id}', '<int:id>', '[id]', '$id', regex groups such
     as '(\\d+)', and concrete ids such as 42, a UUID or a hex key) all become ':id'. The query and fragment are
     dropped, repeated slashes are one and a trailing slash is dropped. A path that does not start with '/'
@@ -138,11 +154,74 @@ def edge_id(frm, kind, to, qualifier=None):
     return '%s|%s|%s' % (frm, kind, to) + ('#%s' % qualifier if qualifier not in (None, '') else '')
 
 
+LABEL_CACHE_FILE = CACHE_DIR + '/labels.json'
+LABEL_CACHE_CAP = 400000
+# Redaction is the largest cost of assembling a big graph, and most labels repeat (within a build and across
+# builds). In memory: normalised text -> label. On disk (labels.json): a hash of the text -> the label when
+# redaction changed it, or 0 when it came back unchanged; never the text itself. Keyed to the redaction code.
+_LABELS = {}
+_LABEL_DISK = {'version': None, 'map': {}, 'used': set(), 'dirty': False}
+
+
+def _label_version():
+    try:
+        code = Path(ct_core.__file__).read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(code + b'|%d' % MAX_LABEL).hexdigest()[:16]
+
+
 def safe_label(text):
     """A label with anything that looks like a secret or personal data replaced, cut to MAX_LABEL characters."""
     text = ' '.join(str(text).split())
-    text = ct_core.redact_text(text, personal=True)
-    return text if len(text) <= MAX_LABEL else text[:MAX_LABEL - 1] + '\u2026'
+    out = _LABELS.get(text)
+    if out is not None:
+        return out
+    disk = _LABEL_DISK['map']
+    key = hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()[:24] if disk is not None else None
+    hit = disk.get(key) if key else None
+    if hit is not None:
+        out = text if hit == 0 else hit
+    else:
+        out = ct_core.redact_text(text, personal=True)
+        if len(out) > MAX_LABEL:
+            out = out[:MAX_LABEL - 1] + '\u2026'
+        if key:
+            disk[key] = 0 if out == text else out
+            _LABEL_DISK['dirty'] = True
+    if key:
+        _LABEL_DISK['used'].add(key)
+    if len(_LABELS) > LABEL_CACHE_CAP:
+        _LABELS.clear()
+    _LABELS[text] = out
+    return out
+
+
+def load_label_cache(root):
+    """Read labels.json into the redaction cache (ignored when unreadable, foreign or for other redaction code)."""
+    version = _label_version()
+    data = None
+    path = Path(root) / LABEL_CACHE_FILE
+    try:
+        if not path.is_symlink() and path.is_file():
+            data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = None
+    ok = isinstance(data, dict) and data.get('version') == version and version is not None \
+        and isinstance(data.get('labels'), dict)
+    labels = {k: v for k, v in data['labels'].items() if isinstance(k, str) and (v == 0 or isinstance(v, str))} if ok else {}
+    _LABEL_DISK.update(version=version, map=labels, used=set(), dirty=not ok)
+
+
+def save_label_cache(root):
+    """Write the labels this build used (so the file never outgrows the product); the caller holds graph_lock."""
+    disk = _LABEL_DISK
+    if disk['version'] is None or not (disk['dirty'] or len(disk['used']) != len(disk['map'])):
+        return
+    kept = {k: disk['map'][k] for k in sorted(disk['used']) if k in disk['map']}
+    ct_core.project_write_text(root, LABEL_CACHE_FILE, json.dumps({'version': disk['version'], 'labels': kept},
+                                                                  sort_keys=True, separators=(',', ':')) + '\n')
+    disk.update(map=kept, used=set(), dirty=False)
 
 
 def file_part(where):
@@ -214,15 +293,32 @@ def _safe_attr(value):
     return value if value is None or isinstance(value, (bool, int, float)) else safe_label(value)
 
 
+def _prov_key(p):
+    # The order json.dumps(p, sort_keys=True) gives (ref, revision, source; null before strings), without the dump.
+    return tuple((p.get(k) is not None, json.dumps(p.get(k)) if not isinstance(p.get(k), str) else '"' + p[k])
+                 for k in ('ref', 'revision', 'source'))
+
+
 def _add_prov(into, prov):
+    added = False
     for p in [prov] if isinstance(prov, dict) else prov or []:
         entry = {'source': p.get('source', 'static'), 'ref': p.get('ref'), 'revision': p.get('revision')}
         if entry not in into:
             into.append(entry)
-    into.sort(key=lambda p: json.dumps(p, sort_keys=True))
+            added = True
+    if added and len(into) > 1:
+        into.sort(key=_prov_key)
 
 
 def _canonical(item):
+    """A deep copy with sorted keys (what a JSON round trip with sort_keys gives for the graph's plain data)."""
+    kind = type(item)
+    if kind is str or kind is int or kind is bool or item is None:
+        return item
+    if kind is dict:  # the graph's keys are strings (Graph.node/edge, _safe_attr)
+        return {k: _canonical(item[k]) for k in sorted(item)}
+    if kind is list or kind is tuple:
+        return [_canonical(v) for v in item]
     return json.loads(json.dumps(item, sort_keys=True))
 
 
@@ -1588,6 +1684,11 @@ def load(root, verification=None, ident=None, write=False, stats=None):
     """(graph or None, problems). The file is never trusted: structure, hash and schema are checked, and every
     claim of proof is replaced with what the receipts give now (from the verification cache when its key still
     matches every input; with write, a recomputed result is stored for the next load)."""
+    with _gc_paused():
+        return _load(root, verification, ident, write, stats)
+
+
+def _load(root, verification=None, ident=None, write=False, stats=None):
     raw, problem = read_graph_file(root)
     if raw is None:
         return None, [problem]
@@ -1641,12 +1742,31 @@ def _diff(previous, current):
     }
 
 
+@contextlib.contextmanager
+def _gc_paused():
+    """Pause the cyclic garbage collector while a big graph is assembled or read: it holds tens of thousands of
+    small, acyclic dicts, and repeated collections over them cost about a third of a 10,000-route build."""
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was:
+            gc.enable()
+
+
 def build(root, full=False, write=True):
     """Build (or update) the graph of root, save it, and return (graph, stats)."""
+    with _gc_paused():
+        return _build(root, full, write)
+
+
+def _build(root, full=False, write=True):
     root = Path(root).resolve()
     start = time.monotonic()
     timings = {}
     with graph_lock(root) if write else contextlib.nullcontext():
+        load_label_cache(root)
         previous, prev_problem = read_graph_file(root)
         t = time.monotonic()
         items, diagnostics, extra, cache, scan_stats = scan_code(root, full=full)
@@ -1668,16 +1788,19 @@ def build(root, full=False, write=True):
                   'scan_limits': len(diagnostics)}
         graph = g.to_dict(header)
         timings['graph_s'] = round(time.monotonic() - t, 4)
-        if previous is not None:
-            prev_clean, _ = validate(previous, authoritative_claims(verification))
+        if isinstance(previous, dict) and previous.get('content_sha256') == graph['content_sha256']:
+            # The same facts as last time: nothing to compare (graph.json is still rewritten below, so a file
+            # whose body was edited under an unchanged hash is repaired).
+            prev_clean, diff = previous, _diff(None, {'nodes': [], 'edges': []})
         else:
-            prev_clean = None
-        diff = _diff(prev_clean, graph)
+            prev_clean = validate(previous, authoritative_claims(verification))[0] if previous is not None else None
+            diff = _diff(prev_clean, graph)
         if write:
             t = time.monotonic()
             if prev_clean is not None and previous.get('content_sha256') != graph['content_sha256']:
                 save_snapshot(root, previous)  # what `changes` compares with: the graph this build replaces
             save(root, graph, cache)
+            save_label_cache(root)
             timings['write_s'] = round(time.monotonic() - t, 4)
     considered = scan_stats.get('considered', 0)
     stats = {
@@ -2098,6 +2221,33 @@ def missing_in_code(idx):
     return dict(sorted(out.items()))
 
 
+class _ScannedInventory:
+    """ct-inventory.py with scan() answering from a scan already made (ct-affected's load_inventory_items calls it)."""
+
+    def __init__(self, module, items):
+        self._module, self._items = module, items
+
+    def scan(self, project, *args, **kwargs):
+        return list(self._items)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+def _affected_cache(root, affected):
+    """A ct-affected `cache` whose code-map scan reuses the graph's per-file cache (read, never written): the same
+    items as a fresh scan (incremental == full), without re-reading unchanged files. Empty on any problem, and
+    ct-affected then scans as it always does."""
+    try:
+        inventory = inventory_module()
+        cache, _ = read_cache(root)
+        items = inventory.scan(str(root), [], state={}, file_cache=cache, file_hook=client_hook(engine_sha256()))
+        shim = _ScannedInventory(inventory, items)
+        return {'inventory': (shim, *affected.load_inventory_items(root, shim))}
+    except Exception:  # noqa: BLE001 - only a speed-up: ct-affected's own scan is the fallback
+        return {}
+
+
 def impact(root, graph, files=None, base=None, limit=200):
     """What a change could affect: the flows to run first and the nodes behind them.
 
@@ -2108,15 +2258,16 @@ def impact(root, graph, files=None, base=None, limit=200):
     root = Path(root).resolve()
     affected = affected_module()
     report, failure = None, None
+    shared = _affected_cache(root, affected)
     try:
         if files is not None:
             top = subprocess.run(['git', '-C', str(root), 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
             top = Path(top.stdout.strip()).resolve() if top.returncode == 0 else root
             prefix = os.path.relpath(root, top).replace(os.sep, '/')
             rel = [f if prefix in ('', '.') else prefix + '/' + f for f in files]
-            report = affected.analyse(root, base or 'HEAD', changed=(top, rel))
+            report = affected.analyse(root, base or 'HEAD', changed=(top, rel), cache=shared)
         else:
-            report = affected.analyse(root, base)
+            report = affected.analyse(root, base, cache=shared)
     except Exception as exc:  # ct-affected's own errors (bad ref, unreadable registry) and anything else
         failure = '%s: %s' % (type(exc).__name__, str(exc)[:200])
     idx = Index(graph)

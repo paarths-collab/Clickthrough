@@ -167,6 +167,18 @@ class ImpactTest(unittest.TestCase):
                     git(self.root, 'checkout', '-q', '--', '.')
                     git(self.root, 'clean', '-fdq', '-e', '.clickthrough')
 
+    def test_impact_reuses_the_graph_file_cache_for_ct_affected_scan(self):
+        # The speed-up hands ct-affected the items of a cached scan: they must be those of a fresh scan.
+        git(self.root, 'apply', str(ROOT / 'experiment/change-sets/invite-expiry.patch'))
+        self.addCleanup(git, self.root, 'checkout', '-q', '--', '.')
+        ct_graph.ensure(self.root)
+        affected = ct_graph.affected_module()
+        shared = ct_graph._affected_cache(self.root, affected)
+        plain = affected.load_inventory_items(self.root, ct_graph.inventory_module())
+        self.assertEqual(shared['inventory'][1:], plain)
+        self.assertEqual(affected.analyse(self.root, 'base', cache=shared)['flows_to_run'],
+                         affected.analyse(self.root, 'base')['flows_to_run'])
+
     def test_a_route_change_reaches_the_screens_that_call_it(self):
         git(self.root, 'apply', str(ROOT / 'experiment/change-sets/invite-expiry.patch'))
         try:
