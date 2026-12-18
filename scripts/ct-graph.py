@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Build and query the product graph, a derived index of what Clickthrough knows (docs/graph.md).
+
+Usage:
+    ct-graph.py [--project DIR] build [--full]
+    ct-graph.py [--project DIR] status
+    ct-graph.py [--project DIR] validate
+    ct-graph.py [--project DIR] show ID
+    ct-graph.py [--project DIR] neighbors ID [--direction out|in|both] [--type EDGE ...] [--depth N] [--limit N]
+    ct-graph.py [--project DIR] path FROM TO [--given STATE ...]
+    ct-graph.py [--project DIR] impact (--base REF | --file PATH ...)
+    ct-graph.py [--project DIR] gaps
+
+Every command prints one JSON object. `build` re-reads only the files whose bytes changed since the last
+build (the cache is .clickthrough/graph-cache/, git-ignored) and reports what it reused. The query commands
+load .clickthrough/graph.json, rebuild it when it is missing, invalid or out of date, and recompute every
+claim of proof from the receipts (a graph edited by hand cannot claim a flow verified).
+
+The graph is discovery, not proof. Readiness is decided only by ct-check.py; `impact` orders work and is
+never narrower than ct-affected.py (it says run_all when the change cannot be narrowed).
+
+Exit codes: 0 done, 1 not found or invalid input, 2 error.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ct_graph  # noqa: E402
+
+
+def emit(data):
+    sys.stdout.write(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False) + '\n')
+
+
+def node_view(idx, nid, limit=50):
+    node = idx.node(nid)
+    out_edges = idx.edges_of(nid, 'out')
+    in_edges = idx.edges_of(nid, 'in')
+
+    def brief(e):
+        return {'id': e['id'], 'type': e['type'], 'from': e['from'], 'to': e['to'],
+                'confidence': e['discovery']['confidence'], 'observation': e['observation']['status'],
+                'verification': e['verification']['status']}
+    return {'node': node, 'out': [brief(e) for e in out_edges[:limit]], 'in': [brief(e) for e in in_edges[:limit]],
+            'truncated': {'out': max(0, len(out_edges) - limit), 'in': max(0, len(in_edges) - limit)}}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--project', default='.')
+    sub = parser.add_subparsers(dest='command', required=True)
+    b = sub.add_parser('build')
+    b.add_argument('--full', action='store_true', help='ignore the file cache and read every file again')
+    b.add_argument('--json', action='store_true', help='accepted for symmetry; output is always JSON')
+    sub.add_parser('status')
+    sub.add_parser('validate')
+    s = sub.add_parser('show')
+    s.add_argument('id')
+    n = sub.add_parser('neighbors')
+    n.add_argument('id')
+    n.add_argument('--direction', choices=('out', 'in', 'both'), default='both')
+    n.add_argument('--type', action='append', choices=sorted(ct_graph.EDGE_TYPES))
+    n.add_argument('--depth', type=int, default=1)
+    n.add_argument('--limit', type=int, default=100)
+    p = sub.add_parser('path')
+    p.add_argument('src')
+    p.add_argument('dst')
+    p.add_argument('--given', action='append', default=[], help='a state id taken as already true')
+    i = sub.add_parser('impact')
+    group = i.add_mutually_exclusive_group(required=True)
+    group.add_argument('--base', help='a Git ref: the change is the working tree compared with it')
+    group.add_argument('--file', action='append', help='a changed project-relative path (repeatable)')
+    sub.add_parser('gaps')
+    args = parser.parse_args(argv)
+    root = os.path.abspath(args.project)
+    if not os.path.isdir(root):
+        emit({'error': 'not a folder: %s' % args.project})
+        return 1
+    try:
+        if args.command == 'build':
+            graph, stats = ct_graph.build(root, full=args.full)
+            emit({'graph': ct_graph.GRAPH_FILE, 'content_sha256': graph['content_sha256'], 'stats': stats})
+            return 0
+        if args.command in ('status', 'validate'):
+            raw, problem = ct_graph.read_graph_file(root)
+            if raw is None:
+                emit({'present': False, 'problem': problem})
+                return 0 if args.command == 'status' else 1
+            graph, problems = ct_graph.load(root)
+            out = {'present': True, 'valid': graph is not None, 'problems': problems}
+            if graph is not None:
+                out['stale_reasons'] = ct_graph.staleness(root, graph)
+                out['nodes'], out['edges'] = len(graph['nodes']), len(graph['edges'])
+                out['built_from'] = graph.get('built_from')
+            emit(out)
+            return 0 if graph is not None or args.command == 'status' else 1
+        graph, info = ct_graph.ensure(root)
+        idx = ct_graph.Index(graph)
+        meta = {'rebuilt': info['rebuilt'], 'problems': info['problems'][:20]}
+        if args.command == 'show':
+            if idx.node(args.id) is None:
+                emit({'error': 'no node %s' % args.id, **meta})
+                return 1
+            emit({**node_view(idx, args.id), **meta})
+        elif args.command == 'neighbors':
+            if idx.node(args.id) is None:
+                emit({'error': 'no node %s' % args.id, **meta})
+                return 1
+            found = idx.neighbors(args.id, args.direction, set(args.type) if args.type else None,
+                                  max(1, min(args.depth, 10)), max(1, min(args.limit, 1000)))
+            emit({'id': args.id, 'neighbors': [{'id': nid, 'type': idx.node(nid)['type'], 'distance': d, 'via': eid}
+                                               for nid, d, eid in found], **meta})
+        elif args.command == 'path':
+            for nid in (args.src, args.dst):
+                if idx.node(nid) is None:
+                    emit({'error': 'no node %s' % nid, **meta})
+                    return 1
+            chain = idx.path(args.src, args.dst, given=args.given)
+            emit({'from': args.src, 'to': args.dst, 'found': chain is not None, 'edges': chain or [], **meta})
+        elif args.command == 'impact':
+            emit({**ct_graph.impact(root, graph, files=args.file, base=args.base), **meta})
+        elif args.command == 'gaps':
+            emit({**idx.disconnected(), **meta})
+        return 0
+    except Exception as exc:  # report, never a traceback with paths
+        emit({'error': '%s: %s' % (type(exc).__name__, str(exc)[:300])})
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
