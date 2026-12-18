@@ -65,7 +65,9 @@ class TestSampleApps(unittest.TestCase):
     def test_hard_sample_app(self):
         items = run(os.path.join(ROOT, "sample-app-hard"))
         kinds = lambda k: [i["what"] for i in items if i["kind"] == k]
-        self.assertEqual(len(kinds("route")), 29)
+        # 29 plus PUT and DELETE /api/canned/:id, whose method is checked inside the path's block
+        self.assertEqual(len(kinds("route")), 31)
+        self.assertIn("DELETE /api/canned/(d+)$", kinds("route"))
         self.assertEqual(sorted(kinds("mcp_tool")),
                          sorted(["list_tickets", "get_ticket", "create_ticket", "add_reply", "set_status", "assign_ticket"]))
         self.assertEqual(len(kinds("page")), 16)
@@ -1550,6 +1552,26 @@ class TestMissedRoutes(unittest.TestCase):
             items = [i for i in inventory.scan(tmp, diagnostics) if not i["test"]]
         notes = sorted((d["path"], d["reason"].split(": ", 1)[1]) for d in diagnostics if d["reason"].startswith("could not determine"))
         return {i["what"] for i in items if i["kind"] == "route"}, notes
+
+    # ---- the method checked inside the path's block (v2.2) ---------------------
+    def test_method_checked_inside_a_path_block_is_a_route_on_its_own_line(self):
+        server = ("const http = require('http');\nasync function handle(req, res) {\n  const p = req.url;\n  let m;\n"
+                  "  if (req.method === 'POST' && p === '/api/notes') { return created(res); }\n"
+                  "  if ((m = p.match(/^\\/api\\/notes\\/(\\d+)$/))) {\n"
+                  "    if (!find(m[1])) return missing(res);\n"
+                  "    if (req.method === 'PUT') { return update(res); }\n"
+                  "    if (req.method === 'DELETE') {\n      db.prepare('DELETE FROM notes WHERE id = ?').run(m[1]);\n    }\n  }\n"
+                  "  if (p === '/api/ping') {\n    if (req.method === 'GET') return pong(res);\n  }\n"
+                  "  // if (p === '/api/old') { if (req.method === 'DELETE') gone(); }\n"
+                  "}\nhttp.createServer(handle).listen(3000);\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, {"server.js": server})
+            items = inventory.scan(tmp, [])
+        routes = sorted((i["what"], i["where"]) for i in items if i["kind"] == "route")
+        self.assertEqual(routes, [("DELETE /api/notes/(d+)$", "server.js:9"), ("GET /api/ping", "server.js:14"),
+                                  ("POST /api/notes", "server.js:5"), ("PUT /api/notes/(d+)$", "server.js:8")])
+        writes = [i["where"] for i in items if i["kind"] == "data_write"]
+        self.assertEqual(writes, ["server.js:10"])  # below the DELETE check, so it belongs to that route
 
     # ---- C# strings (N11) ----------------------------------------------------
     def test_csharp_verbatim_string_with_a_comment_opener_hides_no_action(self):

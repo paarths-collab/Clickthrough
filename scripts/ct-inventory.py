@@ -2911,6 +2911,29 @@ def nitro_route(root, rel, cache):
     return f"{(m.group(3) or 'ANY').upper()} /" + "/".join((["api"] if m.group(1) == "api" else []) + parts)
 
 
+# A plain Node handler that tests the path first and the method inside the block:
+#   if ((m = p.match(/^\/api\/canned\/(\d+)$/))) { ... if (method === 'PUT') {...} if (req.method === 'DELETE') {...} }
+#   if (p === '/api/x') { if (req.method === 'POST') ... }
+# Each method checked inside is one route, placed on the line of its check (so what follows it belongs to it).
+PATH_ONLY_IF = re.compile(r"\bif\s*\(\s*\(?\s*(?:[\w$.]+\s*===?\s*(['\"])(/[^'\"\n]+)\1|[\w$]+\s*=\s*[\w$.]+\.match\(\s*"
+                          r"/\^?((?:\\/|[^/\n])+)/[a-z]*\s*\))\s*\)?\s*\)\s*\{")
+INNER_METHOD = re.compile(r"\b(?:[\w$]+\.)?method\s*===?\s*(['\"])(GET|POST|PUT|PATCH|DELETE)\1(?!\s*&&\s*\(?\s*[\w$]+\s*(?:===?|=\s*[\w$.]+\.match))")
+
+
+def method_branch_items(text, raw=None):
+    """(items, notes) of routes whose path is tested by an `if` and whose method is tested inside its block.
+    `text` is the comment-free file; `raw` the file as written (the same offsets), which keeps a regex literal's
+    groups that the comment blanking hides."""
+    items, n = [], len(text)
+    raw = raw if raw is not None and len(raw) == n else text
+    for m in PATH_ONLY_IF.finditer(text):
+        path = m.group(2) or raw[m.start(3):m.end(3)].replace(chr(92), "")
+        end = match_brace(text, m.end() - 1, n)
+        for inner in INNER_METHOD.finditer(text, m.end(), end):
+            items.append((f"{inner.group(2)} {path}", inner.start()))
+    return items, []
+
+
 def add_api_items(found, seen, diagnostics, rel, is_test, text, readers):
     """Record what the readers find in one comment-free file as route items and diagnostics."""
     line = lambda offset: text.count("\n", 0, offset) + 1
@@ -3295,7 +3318,7 @@ def scan(root, diagnostics=None, state=None, step=None, file_cache=None, file_ho
                     masked = (blank_sfc_comments(text, undecided) if ext in (".vue", ".svelte")
                               else blank_js_comments(text, undecided, js_dialect(ext)))
                     readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
-                        [js_items] if ext in JS_ROUTE_EXT else [])
+                        [js_items, lambda t: method_branch_items(t, text)] if ext in JS_ROUTE_EXT else [])
                     add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
                     if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                         client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
