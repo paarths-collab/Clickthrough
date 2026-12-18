@@ -41,8 +41,7 @@ MAX_LIMIT = 500
 LABEL_CAP = 60
 ID_CAP = 120
 TOKEN_ESTIMATE = 'chars/3 of compact JSON (a conservative estimate; no tokenizer is used)'
-GATE = {'do': 'final gate', 'via': 'ready_check (MCP) or ct-check.py --require-ready',
-        'why': 'only the gate decides READY; the graph never does'}
+GATE = {'do': 'final gate', 'via': 'ready_check or ct-check.py --require-ready', 'why': 'only the gate decides READY'}
 MUTATING = ('POST', 'PUT', 'PATCH', 'DELETE')
 INSTRUCTION_LIKE = re.compile(
     r'(?i)\b(?:ignore|disregard|forget|override)\b[\W_]{0,3}(?:\w+[\W_]{1,3}){0,4}?(?:instructions?|previous|prior|above|rules|'
