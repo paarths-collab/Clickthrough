@@ -1457,6 +1457,15 @@ class FixedBugRegressionTest(unittest.TestCase):
         code, out = self.run_check(reg, bugs=[self.ran(flows=["F2"])])
         self.assertIn("ERROR bug B001: fixed, but has no regression test (F2 test file does not exist: t/gone.test.js)", out)
 
+    def test_a_fixed_bugs_test_file_that_is_a_folder_is_a_gap(self):
+        # N6 final repair 2: the check reads the name through the shared resolver, and still needs a file there.
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="untested", test_file="t/dir"))
+        reg["flows"][-1].pop("last_run")
+        code, out = self.run_check(reg, bugs=[self.ran(flows=["F2"])], files=("README.md", "t/F1.test.js", "t/dir/x"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B001: fixed, but has no regression test (F2 test file does not exist: t/dir)", out)
+
     def test_the_same_gaps_are_only_a_warning_for_a_bug_that_was_read_or_traced(self):
         code, out = self.run_check(BASE, bugs=[bug("B001", flows=[], **self.FIXED)], extra_args=("--require-ready",))
         self.assertEqual((code, self.verdict(out)), (0, "READY"), out)

@@ -54,7 +54,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
     yaml = None
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
-                         document_unredacted, unredacted, ARTIFACT_TYPES,
+                         document_unredacted, unredacted, resolve_named, runner_problem, command_dotdot_problem, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
@@ -527,6 +527,9 @@ def main():
                          f'ct.py run --flow {args.flow} ... -- python3 clickthrough-tests/{args.flow}.py')
     if args.timeout <= 0:
         raise ValueError('--timeout must be a positive number of seconds')
+    if command_dotdot_problem(root, command):
+        # The runner would read the word as text, the gate through the link: refused before anything runs.
+        raise ValueError(f'{args.flow}: nothing was run: {command_dotdot_problem(root, command)}')
     preflight(root, registry, args)
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:
@@ -585,6 +588,8 @@ def main():
         if trace_rules_problem(flow):
             raise ValueError(trace_rules_problem(flow))
         rules_hash = digest(local_file(root, trace_spec['rules']))
+    if runner_problem(root, flow.get('test_file')):
+        raise ValueError(f"{flow.get('id')}: test_file {flow.get('test_file')}: {runner_problem(root, flow.get('test_file'))}")
     test = local_file(root, flow.get('test_file'))
     test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
@@ -911,10 +916,16 @@ def other_test_file(root, registry, flow, command):
             return (root / value).resolve() if isinstance(value, str) and value else None
         except (OSError, RuntimeError, ValueError):
             return None
-    own = resolved(flow.get('test_file'))
+
+    def named(value):   # a registry name: read as every other part of the audit reads it (resolve_named)
+        try:
+            return Path(resolve_named(root, value).path)
+        except ValueError:
+            return None
+    own = named(flow.get('test_file'))
     others = {}
     for item in registry.get('flows') or []:
-        path = resolved(item.get('test_file')) if isinstance(item, dict) else None
+        path = named(item.get('test_file')) if isinstance(item, dict) else None
         if path is not None and path != own and path.is_file():
             others[path] = item['test_file']
     for arg in command:
