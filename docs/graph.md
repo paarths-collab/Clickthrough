@@ -27,10 +27,32 @@ missing, unreadable, edited by hand or out of date.
 | Client files (`.html`, `.js`, `.ts`, ...) | literal same-origin calls (`api('POST', '/api/x')`, `fetch('/api/x', {method})`, `axios.post('/api/x')`) and links: a GET a page makes is `screen calls api`; a POST, PUT, PATCH or DELETE is an action (`action:/cart#POST /api/orders`) the screen `contains` and that `calls` the route. A call to a route the scan did not find is kept with `declared: false`. |
 | `flows.yaml` | goals, flows (`covered_by`, `visits`, `performs`, `starts_at`, `requires` the persona), surfaces (`located_at` the screen or route their `location` names), case cards (ids only), test files. Persona sign-in details are never copied. |
 | `requirements.yaml` | requirements (`covered_by` what they link to); the quote's hash and source file, never the quote. |
-| Receipts the registry names | evidence nodes that `verifies` a flow, judged by the gate's own checks. |
+| Receipts the registry names | evidence nodes that `verifies` a flow, its cases (the assertions' `case_ids`) and its outcomes (the runner's probes), judged by the gate's own checks. |
+| Captures in those receipts | an intact HAR file the receipt lists (its hash still matches) gives observed visits, navigations, redirects and calls with their status codes; a browser check's `events.json` gives counts of console and page errors (never their text) and HTTP errors with the step that sent them. |
+| `.clickthrough/imports/` | each imported session (`ct-import-session.py`) is an evidence node whose requests are observations with `source: import`. It is never verification. |
+| Review records (`.clickthrough/runs/<run>/reviews/`) | a reference to the review, with its open findings counted by severity; a flow with open findings is `affected_by` it. The statements are not copied. |
+| `approvals.yaml` | each case's approval: `approved` (a pin that still matches, as `ct-check.py` compares it), `changed` or `not_approved`. A requirement's link to a case is `counted` only while it is approved. |
 
 Route paths are normalised: `/orders/42`, `/orders/:orderId`, `/orders/{id}`, `/orders/<int:id>`
 and a regex group such as `/orders/(\d+)` are all `/orders/:id`. Methods are never merged.
+
+## Journeys, states and outcomes
+
+- A flow `visits` the screens of its surfaces, in the registry's order; a capture adds the screens it actually
+  loaded, in the order loaded (`observed_order`), and `performs` the actions it sent, in order.
+- A request in a capture belongs to the flow whose receipt folder holds the capture (`calls`, confidence medium).
+  It belongs to a page when the capture's `pageref` names the page (medium), or only by time, to the last page
+  loaded before it (low, and the edge says so). A request seen after a click is not caused by it: an action's
+  `calls` is marked observed only for a mutating request on that action's page, still at medium.
+- States are only those the registry names, never combined: the persona, signed in or signed out (from the flow's
+  start and whether its persona signs in, never the credentials) and seed data (from its preconditions).
+- A flow's `persisted` and `side_effects` entries are `effect` nodes the flow `triggers` (the claim's hash, not
+  its text). A runner probe that passed in an executed, valid receipt `verifies` the effect; a failed probe makes
+  it `failed`.
+- A run whose test assertions passed while a probe found nothing, or a request failed with 5xx or no answer,
+  gets a `contradicts` edge from its receipt to the effect, the route and the flow: a success screen is not an
+  outcome. A refusal a negative flow expects (400, 401, 403, 404, 409, 422) is marked `expected_negative` on the
+  call: that is the case succeeding.
 
 ## Discovery, observation and proof are separate
 
@@ -40,7 +62,8 @@ Each relationship carries three fields that never overwrite each other:
   or the registry states, `medium` for a literal call with its method or a registry location,
   `low` for a guess by position (an email send attributed to the route declared above it in
   the same file) or a fetch with no method.
-- `observation.status`: whether a run saw it (`observed` with the receipt as `ref`).
+- `observation.status`: whether a run saw it (`observed` with the receipt or capture as `ref`, the product
+  revision it ran on, its `source`: network, browser or import, and whether it is still `fresh`).
 - `verification.status`: `verified` only for an executed pass whose receipt
   `ct_core.evidence_errors` accepts, with its declared probes passed and trace rules met;
   `failed` for an executed failure with a valid receipt; `stale` when the receipt no longer
@@ -79,13 +102,27 @@ safe: a file with the same bytes gives the same facts.
 
 `impact --base REF` (or `--file PATH ...`) runs `ct-affected.py`'s analysis first and keeps all
 of its selection. The graph then adds the flows it reaches from the changed code: in a file
-that declares routes, a changed line belongs to the route declared above it, a changed
+that declares routes, a changed line belongs to the route declared above it (a line inside a
+path test that precedes its method checks, to each of those methods), a changed
 definition to every route that uses the name, and a change before the first route (or in a
-file without routes) to everything the file implements; from there it walks back through
-`calls`, `contains`, `located_at`, `visits`, `performs` and `covered_by` to flows and
-requirements. When `ct-affected.py` cannot narrow the change or fails, `run_all` is true and
-every flow is listed. The result orders work; the gate still requires every flow rerun on the
-changed product.
+file without routes) to everything the file implements. An added blank line, comment or
+closing bracket reaches nothing. From there it walks back through `calls`, `contains`,
+`located_at`, `visits`, `performs` and `covered_by` to flows and requirements, with three rules:
+
+- A screen reached only because it holds a changed action (or calls a changed route) did not
+  change itself. Every journey on it is selected, except one whose own capture (in the receipt
+  the registry names, recorded at a commit since which no client file changed) shows it never
+  sends the changed requests: those are listed under `excluded_by_capture`. Without such a
+  capture nothing is left out.
+- A changed helper function that sends email reaches the journeys that check a notification
+  (surfaces of type `notification`), listed under `effect_observers`, and not every route that
+  also sends email.
+- A changed background job (whole file) lists every flow (`broadened`): which journeys read what
+  it writes is not known statically.
+
+When `ct-affected.py` cannot narrow the change or fails, `run_all` is true and every flow is
+listed. `graph_selection` is the graph's own pick, before ct-affected's selection is added. The
+result orders work; the gate still requires every flow rerun on the changed product.
 
 ## Limits
 
@@ -93,7 +130,10 @@ changed product.
   defined away from their route are missed or attributed by position (`confidence: low`).
 - An effect (email, data write) is attributed to the route declared above it in the same
   file. When the scanner misses a route, the effect lands on the previous one.
-- Captured traffic, browser observations and outcome probes are not yet connected as
-  observations of individual routes; only receipts are.
+- Only the receipt each flow's `last_run` names is read; older attempts and `ct-history.py`
+  records are not. Playwright trace archives are not read (HAR files and `events.json` are).
+- Live checks (`ct-live.py`) and exploration output are never evidence and are not read.
+- Effects other than email have no observers yet: a changed helper that writes a table reaches
+  the routes that use the helper, not the journeys that read the table.
 - The graph and its cache live in `.clickthrough/graph/`, Git-ignored by its own `.gitignore`:
   the graph changes with every build, and it is rebuilt from the committed inputs.

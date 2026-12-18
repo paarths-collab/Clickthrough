@@ -510,7 +510,9 @@ def build_facts(root, items, extra, registry, ledger, verification, execution=No
             else:
                 target, verb = 'data:write@' + rel, 'writes'
                 g.node(target, 'data', 'data write in ' + rel, {'kind': 'unknown'}, prov)
-        g.edge(target, 'implemented_by', file_node(rel), attrs={'line': line}, prov=prov, confidence='high')
+        e = g.edge(target, 'implemented_by', file_node(rel), prov=prov, confidence='high')
+        lines = sorted(set(e['attrs'].get('lines', [])) | ({line} if line else set()))
+        e['attrs'].update({'line': lines[0] if lines else None, 'lines': lines})
         owner = None
         for route_line, nid in routes_by_file.get(rel, []):
             if line is not None and route_line <= line:
@@ -904,7 +906,8 @@ def _receipt_parts(flow, receipt, verdict, errors, source, proof):
                             'kind': safe_label(r.get('kind')), 'backs_sha256': _text_sha(r.get('backs'))}
     artifacts = [{'path': a['path'], 'sha256': a['sha256']} for a in receipt.get('artifacts') or []
                  if isinstance(a, dict) and isinstance(a.get('path'), str) and isinstance(a.get('sha256'), str)]
-    return {'cases': cases, 'effects': effects, 'assertions': counts, 'artifacts': artifacts,
+    commit = receipt.get('commit') if isinstance(receipt.get('commit'), str) and re.fullmatch(r'[0-9a-f]{7,64}', receipt['commit']) else None
+    return {'cases': cases, 'effects': effects, 'assertions': counts, 'artifacts': artifacts, 'commit': commit,
             'receipt_status': safe_label(receipt.get('status')) if isinstance(receipt.get('status'), str) else None}
 
 
@@ -1140,7 +1143,8 @@ def _execution_graph(g, apis, verification, execution):
         counts = v.get('assertions') or {}
         g.node(ev, 'evidence', 'receipt ' + ev[len('ev:receipt:'):], {
             'kind': 'receipt', 'evidence_source': v.get('evidence_source'), 'receipt_status': v.get('receipt_status'),
-            'assertions': counts or None, 'fresh': fresh, 'problems': info.get('problems') or None},
+            'assertions': counts or None, 'fresh': fresh, 'problems': info.get('problems') or None,
+            'commit': v.get('commit')},
             {'source': 'receipt', 'ref': v['ref']})
         # Cases and outcomes the receipt speaks for. Their verification is recomputed from the receipt (validate).
         for cid, claim in sorted((v.get('cases') or {}).items()):
@@ -1549,17 +1553,21 @@ def changed_hunks(root, path, base):
                          capture_output=True, text=True, errors='replace')
     if out.returncode != 0 or not out.stdout.strip() or 'Binary files' in out.stdout or '\nrename from' in out.stdout:
         return None
-    lines, added, removed = set(), [], []
+    lines, added, removed, anchors, removed_at = set(), [], [], set(), []
+    start = None
     for row in out.stdout.splitlines():
         m = re.match(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', row)
         if m:
             start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
             lines.update(range(start, start + count) if count else (start, start + 1))
+            if not count:
+                anchors.update((start, start + 1))  # the lines around a deletion stand for it
         elif row.startswith('+') and not row.startswith('+++'):
             added.append(row[1:])
         elif row.startswith('-') and not row.startswith('---'):
             removed.append(row[1:])
-    return sorted(lines), added, removed
+            removed_at.append((row[1:], start))
+    return sorted(lines), added, removed, anchors, removed_at
 
 
 def _indent(row):
@@ -1571,46 +1579,79 @@ ROUTE_TEXT = re.compile(r"""['"`]\^?\\?/""")
 
 
 def _span_nodes(idx, root, path, hunks):
-    """(nodes a file change reaches, how): by route span when the file declares routes and every changed line
-    falls in one route's span (or defines a name whose users do), else every node the file implements."""
+    """(nodes a file change reaches, how, effects): by route span when the file declares routes and every changed
+    line falls in one route's span (or defines a name whose users do), else every node the file implements.
+    `effects` are the service and data nodes (an email send, a data write) declared in a changed helper function
+    itself (or, for a whole-file change, in the file): the change can alter what they produce, so what observes
+    them is reached too. Inside a route's span the route is reached, and its flows with it."""
     owners = [e for e in idx.inc.get('file:' + path, []) if e['type'] == 'implemented_by']
     whole = sorted({e['from'] for e in owners})
+    whole_effects = sorted(n for n in whole if idx.nodes[n]['type'] in ('service', 'data'))
     routes = sorted((e['attrs'].get('line'), e['from']) for e in owners
                     if idx.nodes[e['from']]['type'] == 'api' and isinstance(e['attrs'].get('line'), int))
+    effect_lines = sorted((line, e['from']) for e in owners if idx.nodes[e['from']]['type'] in ('service', 'data')
+                          for line in e['attrs'].get('lines') or [e['attrs'].get('line')] if isinstance(line, int))
     if hunks is None or not routes or not path.endswith(SPAN_EXT):
-        return whole, 'whole-file'
+        return whole, 'whole-file', whole_effects
     try:
         text = (Path(root) / path).read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
-        return whole, 'whole-file'
-    lines, added, removed = hunks
+        return whole, 'whole-file', whole_effects
+    lines, added, removed = hunks[:3]
+    anchors = hunks[3] if len(hunks) > 3 else set()
     texts = added + removed
-    route_lines = [line for line, _ in routes]
+    route_lines = sorted({line for line, _ in routes})
     route_indent = min(_indent(text[r - 1]) for r in route_lines if 0 < r <= len(text))
-    for row in removed:  # a deleted statement at the routes' own level (a guard between them) is shared code
-        if _indent(row) <= route_indent and not TRIVIAL.match(row) and not ROUTE_TEXT.search(row) \
-                and not (_indent(row) == 0 and DEFINES.match(row)):
-            return whole, 'whole-file'
-
     tops = [n for n, row in enumerate(text, 1) if row[:1] not in (' ', '\t') and DEFINES.match(row)]
+    removed_at = hunks[4] if len(hunks) > 4 else [(row, None) for row in removed]
+
+    def in_helper(number):
+        """Whether a line lies inside a top-level function that declares no route (a helper)."""
+        top = [t for t in tops if t <= number] if number else []
+        return bool(top) and number < span_end(top[-1]) and not body_has_route(top[-1])
 
     def name_at(number):
         m = DEFINES.match(text[number - 1])
         return m.group(1) or m.group(2)
 
-    def body_has_route(start):
+    def span_end(start):
         after = [t for t in tops if t > start]
-        end = after[0] if after else len(text) + 1
+        return after[0] if after else len(text) + 1
+
+    def body_has_route(start):
+        end = span_end(start)
         return any(start < r < end for r in route_lines)
 
-    reached, seen_names, done = set(), set(), set()
+    for row, where in removed_at:  # a deleted statement at the routes' own level (a guard between them) is shared code
+        if _indent(row) <= route_indent and not TRIVIAL.match(row) and not ROUTE_TEXT.search(row) \
+                and not (_indent(row) == 0 and DEFINES.match(row)) and not in_helper(where):
+            return whole, 'whole-file', whole_effects
+
+    def at(line):
+        return [nid for r, nid in routes if r == line]
+
+    def block_routes(head):
+        """Routes declared inside the block that `head` opens (a path test whose methods are checked inside)."""
+        out, base = [], _indent(text[head - 1])
+        for number in range(head + 1, len(text) + 1):
+            row = text[number - 1]
+            if row.strip() and _indent(row) <= base and not TRIVIAL.match(row):
+                break
+            out += at(number)
+        return out
+
+    reached, effects, seen_names, done = set(), set(), set(), set()
+
+    def effects_between(first, last):
+        effects.update(nid for line, nid in effect_lines if first <= line < last)
+
     queue = deque(sorted(set(lines)))
     queue.extend(('name', m.group(1) or m.group(2)) for t in texts for m in [DEFINES.match(t)] if m)
     steps = 0
     while queue:
         steps += 1
         if steps > 20000:
-            return whole, 'whole-file'
+            return whole, 'whole-file', whole_effects
         item = queue.popleft()
         if isinstance(item, tuple):  # a name a change defines: every line that uses it is reached too
             name = item[1]
@@ -1624,34 +1665,115 @@ def _span_nodes(idx, root, path, hunks):
         if number in done or not 0 < number <= len(text) + 1:
             continue
         done.add(number)
+        if number in lines and number not in anchors and number <= len(text) and TRIVIAL.match(text[number - 1]):
+            continue  # an added blank line, comment or closing bracket changes no behaviour of its own
         owner = [r for r in route_lines if r <= number]
         owner = owner[-1] if owner else None
         top = [t for t in tops if t <= number]
         top = top[-1] if top else None
         if top is not None and (owner is None or top > owner):
             if body_has_route(top):
-                return whole, 'whole-file'  # the preamble of a function that declares routes runs for all of them
+                return whole, 'whole-file', whole_effects  # the preamble of a function that declares routes runs for all
+            if number in lines:
+                effects_between(top, span_end(top))  # an effect in the changed function itself
             queue.append(('name', name_at(top)))
             between = text[owner:top - 1] if owner is not None else None
             if between is not None and all(not row.strip() or row.strip().startswith('@') for row in between):
-                reached.add([nid for line, nid in routes if line == owner][0])  # a decorated handler
+                reached.update(at(owner))  # a decorated handler
             continue
         if owner is None:
             row = text[number - 1] if number <= len(text) else ''
             if row.strip() and not row.strip().startswith(('//', '#', '/*', '*', 'import ', 'from ', "'use ", '"use ')):
-                return whole, 'whole-file'
+                return whole, 'whole-file', whole_effects
             continue
         row = text[number - 1] if number <= len(text) else ''
-        if number != owner and _indent(row) <= _indent(text[owner - 1]) and not TRIVIAL.match(row):
+        if number != owner and _indent(row) <= _indent(text[owner - 1]):
             m = DEFINES.match(row)
             if m:  # a name defined between route blocks: the routes that use it are reached
                 queue.append(('name', m.group(1) or m.group(2)))
                 continue
-            return whole, 'whole-file'  # a statement between route blocks (a guard, a shared step) runs for later routes
-        reached.add([nid for line, nid in routes if line == owner][0])
+            inner = block_routes(number)
+            if inner:  # the path test of routes whose methods are checked inside its block
+                reached.update(inner)
+                continue
+            return whole, 'whole-file', whole_effects  # a statement between route blocks runs for later routes
+        # A line inside the block of a path test that precedes its method checks belongs to all of them.
+        breaks = [n for n in range(owner + 1, number) if text[n - 1].strip() and not TRIVIAL.match(text[n - 1])
+                  and _indent(text[n - 1]) <= _indent(text[owner - 1])]
+        if breaks:
+            inner = block_routes(breaks[-1])
+            if not inner:
+                return whole, 'whole-file', whole_effects
+            reached.update(inner)
+            continue
+        reached.update(at(owner))
     if not reached:
-        return whole, 'whole-file'
-    return sorted(reached), 'route-span'
+        return whole, 'whole-file', whole_effects
+    return sorted(reached), 'route-span', sorted(effects)
+
+
+NOTIFY_KINDS = ('notification', 'email', 'mail', 'sms', 'push')
+
+
+def _flows_on_screen(idx, screen):
+    """[(flow id, how)] of the journeys that visit, start at, or cover a surface located at a screen."""
+    out = []
+    for e in idx.inc.get(screen, []):
+        if e['type'] in ('visits', 'starts_at') and e['from'].startswith('flow:'):
+            out.append((e['from'][len('flow:'):], e['type']))
+        elif e['type'] == 'located_at' and e['from'].startswith('surface:'):
+            out += [(c['to'][len('flow:'):], 'surface') for c in idx.out.get(e['from'], [])
+                    if c['type'] == 'covered_by' and c['to'].startswith('flow:')]
+    return sorted(set(out))
+
+
+def _effect_observers(idx, effects):
+    """Flows that look at an effect a changed helper produces: for an email send, the journeys covering a
+    surface the registry types as a notification (an email, SMS or push the journey checks)."""
+    if 'service:email' not in effects:
+        return []
+    out = set()
+    for nid, node in idx.nodes.items():
+        if node['type'] == 'surface' and str(node['attrs'].get('kind') or '').lower() in NOTIFY_KINDS:
+            out.update(e['to'][len('flow:'):] for e in idx.out.get(nid, [])
+                       if e['type'] == 'covered_by' and e['to'].startswith('flow:'))
+    return sorted(out)
+
+
+def _usable_traces(root, idx, changed):
+    """{flow id: set of api ids its capture shows it calling} for flows whose capture can stand for what they
+    send now: a complete capture in the receipt the registry names, recorded at a commit since which no client
+    file (one that implements a screen or an action) changed, in the working tree or in this change."""
+    client_files = {e['to'][len('file:'):] for e in idx.edges.values() if e['type'] == 'implemented_by'
+                    and e['from'].startswith(('screen:', 'action:'))}
+    if set(changed) & client_files:
+        return {}
+    out, by_commit = {}, {}
+    for nid, node in idx.nodes.items():
+        if node['type'] != 'flow' or node['attrs'].get('observed_calls') != 'complete capture':
+            continue
+        ev = [e['from'] for e in idx.inc.get(nid, []) if e['type'] == 'verifies' and e['from'].startswith('ev:receipt:')]
+        commit = idx.nodes[ev[0]]['attrs'].get('commit') if ev else None
+        if not commit:
+            continue
+        if commit not in by_commit:
+            diff = subprocess.run(['git', '-C', str(root), 'diff', '--name-only', commit, '--'], capture_output=True, text=True)
+            untracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--others', '--exclude-standard'],
+                                       capture_output=True, text=True)
+            names = set(diff.stdout.split()) | set(untracked.stdout.split())
+            by_commit[commit] = diff.returncode == 0 and not (names & client_files)
+        if not by_commit[commit]:
+            continue
+        seen = set()
+        for e in idx.out.get(nid, []):
+            if e['observation']['status'] != 'observed':
+                continue
+            if e['type'] == 'calls':
+                seen.add(e['to'])
+            elif e['type'] == 'performs':
+                seen.update(c['to'] for c in idx.out.get(e['to'], []) if c['type'] == 'calls')
+        out[nid[len('flow:'):]] = seen
+    return out
 
 
 def impact(root, graph, files=None, base=None, limit=200):
@@ -1678,20 +1800,28 @@ def impact(root, graph, files=None, base=None, limit=200):
     idx = Index(graph)
     all_flows = sorted(n[len('flow:'):] for n in idx.nodes if n.startswith('flow:'))
     changed = list(report['changed_files']) if report else list(files or [])
-    start_nodes, unknown_files, how = [], [], {}
+    start_nodes, unknown_files, how, effects, broaden = [], [], {}, set(), []
     for path in changed:
         if 'file:' + path not in idx.nodes:
             unknown_files.append(path)
             continue
-        nodes, mode = _span_nodes(idx, root, path, changed_hunks(root, path, base))
+        nodes, mode, touched = _span_nodes(idx, root, path, changed_hunks(root, path, base))
         how[path] = mode
         start_nodes += nodes or ['file:' + path]
+        effects.update(touched)
+        jobs = [n for n in nodes if idx.nodes[n]['type'] == 'job']
+        if mode == 'whole-file' and jobs:
+            # A background job acts on shared data on its own schedule; which journeys read what it writes is not
+            # known statically, so every journey may see the change.
+            broaden.append('%s: background job %s changed; the journeys that read what it writes are not known'
+                           % (path, ', '.join(jobs[:3])))
     reached, frontier = set(start_nodes), list(start_nodes)
     for nid in start_nodes:  # a changed screen or route changes what it contains
         for e in idx.out.get(nid, []):
             if e['type'] == 'contains' and e['to'] not in reached:
                 reached.add(e['to'])
                 frontier.append(e['to'])
+    fanout = {}  # screen -> changed actions or routes on it: the screen itself did not change
     while frontier:
         nxt = []
         for nid in frontier:
@@ -1700,6 +1830,12 @@ def impact(root, graph, files=None, base=None, limit=200):
                     continue
                 if nid.startswith(('flow:', 'case:', 'req:')) and not (e['type'] == 'covered_by' and e['from'].startswith('req:')):
                     continue  # a journey reached does not make its other surfaces or cases changed: only its requirements
+                if e['type'] in ('contains', 'calls') and e['from'].startswith('screen:') \
+                        and nid.startswith(('action:', 'api:')):
+                    fanout.setdefault(e['from'], set()).add(nid)
+                    continue
+                if nid.startswith(('service:', 'data:')) and nid in effects and e['type'] != 'implemented_by':
+                    continue  # a changed helper's own effect: its observers are reached below, not every producer
                 reached.add(e['from'])
                 nxt.append(e['from'])
             if nid.startswith(('surface:', 'case:')):
@@ -1708,12 +1844,37 @@ def impact(root, graph, files=None, base=None, limit=200):
                         reached.add(e['to'])
                         nxt.append(e['to'])
         frontier = nxt
-    graph_flows = sorted(n[len('flow:'):] for n in reached if n.startswith('flow:'))
+    graph_flows = {n[len('flow:'):] for n in reached if n.startswith('flow:')}
+    changed_apis = {n for n in reached if n.startswith('api:')}
+    # A screen reached only because it holds a changed action (or calls a changed route): a journey on it is
+    # affected unless its own capture, current for the client code, shows it never sends those requests.
+    traces = _usable_traces(root, idx, changed)
+    excluded = {}
+    for screen, via in sorted(fanout.items()):
+        if screen in reached:
+            continue
+        for fid, how_ in _flows_on_screen(idx, screen):
+            if fid in graph_flows:
+                continue
+            seen = traces.get(fid)
+            if seen is not None and not (seen & (changed_apis | {a for a in via if a.startswith('api:')})):
+                excluded.setdefault(fid, sorted(via)[:3])
+                continue
+            graph_flows.add(fid)
+            excluded.pop(fid, None)
+            reached.add('flow:' + fid)
+    observers = _effect_observers(idx, effects)
+    graph_flows |= set(observers)
+    for fid in list(graph_flows):  # the requirements of every journey reached
+        for e in idx.inc.get('flow:' + fid, []):
+            if e['type'] == 'covered_by' and e['from'].startswith('req:'):
+                reached.add(e['from'])
+    graph_flows = sorted(graph_flows)
     base_flows = list(report['flows_to_run']) if report and report.get('flows_to_run') else []
     run_all = bool(failure) or (bool(report) and bool(report.get('run_all')))
-    selected = all_flows if run_all else sorted(set(base_flows) | set(graph_flows))
+    selected = all_flows if run_all or broaden else sorted(set(base_flows) | set(graph_flows))
     by_type = {}
-    for nid in sorted(reached):
+    for nid in sorted(reached | set(fanout)):
         t = idx.nodes[nid]['type']
         if t in ('file', 'flow'):
             continue
@@ -1722,6 +1883,12 @@ def impact(root, graph, files=None, base=None, limit=200):
         'changed_files': changed, 'run_all': run_all,
         'flows_to_run': selected,
         'from_ct_affected': base_flows, 'added_by_graph': sorted(set(graph_flows) - set(base_flows)),
+        'graph_selection': graph_flows,
+        'broadened': broaden,
+        # Journeys on a reached screen that the graph left out because their own capture never sends the changed
+        # requests (ct-affected's selection still keeps any of them it names).
+        'excluded_by_capture': {k: v for k, v in sorted(excluded.items()) if k not in graph_flows},
+        'effect_observers': observers,
         'ct_affected_verdict': report.get('verdict') if report else 'ERROR',
         'ct_affected_error': failure,
         'attribution': how,

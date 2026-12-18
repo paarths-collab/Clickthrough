@@ -199,6 +199,46 @@ class ImpactTest(unittest.TestCase):
         finally:
             server.write_text(original)
 
+    def edit(self, name, old, new):
+        path = self.root / name
+        original = path.read_text()
+        self.assertIn(old, original)
+        path.write_text(original.replace(old, new, 1))
+        self.addCleanup(path.write_text, original)
+
+    def test_a_line_before_the_method_checks_of_a_path_block_reaches_each_method(self):
+        self.edit('server.js', "return json(res, 404, { error: 'Canned reply not found.' });",
+                  "return json(res, 404, { error: 'No such canned reply.' });")
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['server.js'])
+        self.assertEqual(result['attribution'], {'server.js': 'route-span'})
+        self.assertEqual(sorted(result['reached']['api']), ['api:DELETE /api/canned/:id', 'api:PUT /api/canned/:id'])
+        self.assertIn('F063', result['flows_to_run'])  # Admin edits and deletes a canned reply
+
+    def test_a_changed_helper_that_sends_email_reaches_the_journeys_that_check_email(self):
+        self.edit('server.js', "if (status === 'closed' && ticket.status !== 'closed' && isStaff(actor)) {",
+                  "if (status === 'closed' && isStaff(actor)) {")
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['server.js'])
+        self.assertEqual(result['attribution'], {'server.js': 'route-span'})
+        self.assertIn('F037', result['effect_observers'])  # its surfaces include the 'ticket was closed' email
+        self.assertTrue(set(result['effect_observers']) <= set(result['flows_to_run']))
+        self.assertNotIn('F065', result['added_by_graph'])  # the export does not send or check email
+
+    def test_a_background_job_change_means_every_journey(self):
+        self.edit('worker.js', 'for (const mail of queued) deliver(mail);', 'for (const mail of queued.slice(0, 5)) deliver(mail);')
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['worker.js'])
+        self.assertTrue(result['broadened'])
+        self.assertEqual(len(result['flows_to_run']), sum(1 for n in graph['nodes'] if n['type'] == 'flow'))
+
+    def test_an_added_comment_reaches_nothing_new(self):
+        self.edit('server.js', "  if (method === 'GET' && p === '/api/canned') {",
+                  "  // canned replies\n  if (method === 'GET' && p === '/api/canned') {")
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['server.js'])
+        self.assertEqual(result['attribution'], {'server.js': 'whole-file'})  # nothing reached: the safe fallback
+
 
 if __name__ == '__main__':
     unittest.main()

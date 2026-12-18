@@ -385,5 +385,46 @@ class StaleAndImportedTest(unittest.TestCase):
         self.assertTrue(any('capture changed' in p for p in node['attrs']['problems']))
 
 
+class ImpactWithCapturesTest(unittest.TestCase):
+    """A journey's own capture narrows the journeys a route change reaches through a shared screen, and only
+    while it can stand for what the journey sends now. Missing information never narrows."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        run_project(cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def change(self, name, old, new):
+        path = self.root / name
+        original = path.read_text()
+        path.write_text(original.replace(old, new, 1))
+        self.addCleanup(path.write_text, original)
+
+    def test_a_route_change_selects_only_the_journeys_whose_capture_sends_it(self):
+        self.change('server.js', 'return gone(res);', 'return gone(res, 204);')
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['server.js'])
+        self.assertEqual(result['attribution'], {'server.js': 'route-span'})
+        self.assertEqual(result['graph_selection'], ['F3'])  # its capture shows DELETE /api/tasks/7
+        self.assertEqual(sorted(result['excluded_by_capture']), ['F1', 'F2'])
+        # Never narrower than ct-affected: what it selects stays.
+        self.assertTrue(set(result['from_ct_affected']) <= set(result['flows_to_run']))
+        self.assertIn('F3', result['flows_to_run'])
+
+    def test_without_a_usable_capture_every_journey_on_the_screen_is_kept(self):
+        """Negative control: when the client changed, a capture cannot show what the journey sends now."""
+        self.change('server.js', 'return gone(res);', 'return gone(res, 204);')
+        self.change('public/list.html', "api('GET', '/api/tasks');", "api('GET', '/api/tasks?all=1');")
+        graph, _ = ct_graph.ensure(self.root)
+        result = ct_graph.impact(self.root, graph, files=['server.js', 'public/list.html'])
+        self.assertEqual(result['graph_selection'], ['F1', 'F2', 'F3'])
+        self.assertEqual(result['excluded_by_capture'], {})
+
+
 if __name__ == '__main__':
     unittest.main()
