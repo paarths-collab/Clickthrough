@@ -10,11 +10,18 @@ Usage:
     ct-graph.py [--project DIR] path FROM TO [--given STATE ...]
     ct-graph.py [--project DIR] impact (--base REF | --file PATH ...)
     ct-graph.py [--project DIR] gaps
+    ct-graph.py [--project DIR] ask CAPABILITY [--target ID] [--from ID] [--base REF | --file PATH ...]
+                [--given STATE ...] [--since ETAG] [--since-graph HASH] [--detail 1-4] [--limit N] [--cursor C]
+                [--max-tokens N] [--read-only]
 
 Every command prints one JSON object. `build` re-reads only the files whose bytes changed since the last
 build (the cache is .clickthrough/graph/, git-ignored) and reports what it reused. The query commands
 load .clickthrough/graph/graph.json, rebuild it when it is missing, invalid or out of date, and recompute every
 claim of proof from the receipts (a graph edited by hand cannot claim a flow verified).
+
+`ask` gives a small answer for an agent (ct_graph_query.py): overview, path_to, impact, untested, explain,
+dependencies, api, changes, evidence or next, the same JSON the MCP `graph` tool returns. `--read-only` writes
+nothing (a stale graph is rebuilt in memory), as the MCP tool does.
 
 The graph is discovery, not proof. Readiness is decided only by ct-check.py; `impact` orders work and is
 never narrower than ct-affected.py (it says run_all when the change cannot be narrowed).
@@ -28,6 +35,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ct_graph  # noqa: E402
+import ct_graph_query  # noqa: E402
 
 
 def emit(data):
@@ -73,7 +81,24 @@ def main(argv=None):
     group.add_argument('--base', help='a Git ref: the change is the working tree compared with it')
     group.add_argument('--file', action='append', help='a changed project-relative path (repeatable)')
     sub.add_parser('gaps')
+    q = sub.add_parser('ask', help='a small answer for an agent (the MCP graph tool)')
+    q.add_argument('capability', choices=ct_graph_query.CAPABILITIES)
+    q.add_argument('--project', dest='ask_project', help='same as the global --project')
+    q.add_argument('--target', help='a node id or short form: F4, R12, S3, POST /api/x, /cart')
+    q.add_argument('--from', dest='src', help='path_to: start here instead of the entry screens')
+    q.add_argument('--base', help='impact: the working tree compared with this Git ref (default HEAD)')
+    q.add_argument('--file', action='append', help='impact: a changed project-relative path (repeatable)')
+    q.add_argument('--given', action='append', default=[], help='path_to: a state taken as already true')
+    q.add_argument('--since', help='an earlier answer\'s etag: return only what changed')
+    q.add_argument('--since-graph', help='changes: an earlier graph hash (fresh.graph of an answer)')
+    q.add_argument('--detail', type=int, default=1, choices=(1, 2, 3, 4))
+    q.add_argument('--limit', type=int)
+    q.add_argument('--cursor')
+    q.add_argument('--max-tokens', type=int)
+    q.add_argument('--read-only', action='store_true', help='write nothing, not even the derived graph')
     args = parser.parse_args(argv)
+    if args.command == 'ask' and args.ask_project:
+        args.project = args.ask_project
     root = os.path.abspath(args.project)
     if not os.path.isdir(root):
         emit({'error': 'not a folder: %s' % args.project})
@@ -96,6 +121,16 @@ def main(argv=None):
                 out['built_from'] = graph.get('built_from')
             emit(out)
             return 0 if graph is not None or args.command == 'status' else 1
+        if args.command == 'ask':
+            write = not args.read_only
+            answer = ct_graph_query.ask(root, args.capability, target=args.target, src=args.src, files=args.file,
+                                        base=args.base, since_graph=args.since_graph, given=args.given,
+                                        detail=args.detail, limit=args.limit, cursor=args.cursor,
+                                        max_tokens=args.max_tokens, write=write)
+            store = ct_graph_query.AnswerStore(root, write=write)
+            sys.stdout.write(json.dumps(ct_graph_query.answer_with_since(store, answer, args.since),
+                                        separators=(',', ':'), ensure_ascii=False) + '\n')
+            return 0
         graph, info = ct_graph.ensure(root)
         idx = ct_graph.Index(graph)
         meta = {'rebuilt': info['rebuilt'], 'problems': info['problems'][:20]}

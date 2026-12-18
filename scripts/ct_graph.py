@@ -1521,6 +1521,56 @@ def save(root, graph, cache=None):
     ct_core.project_write_text(root, GRAPH_FILE, canonical_text(graph))
 
 
+SNAPSHOT_DIR = CACHE_DIR + '/snapshots'
+SNAPSHOTS_KEPT = 8
+
+
+def compact_snapshot(graph):
+    """What `changes` needs of a graph: a short digest per node and per edge, and each edge's proof status."""
+    def short(item):
+        return content_sha256(item)[:10]
+    return {'schema': SCHEMA, 'content_sha256': graph.get('content_sha256'),
+            'product_sha256': (graph.get('built_from') or {}).get('product_sha256'),
+            'nodes': {n['id']: [n.get('type'), short(n)] for n in graph.get('nodes', []) if isinstance(n, dict) and 'id' in n},
+            'edges': {e['id']: [short(e), (e.get('verification') or {}).get('status')]
+                      for e in graph.get('edges', []) if isinstance(e, dict) and 'id' in e}}
+
+
+def save_snapshot(root, graph):
+    """Keep a compact copy of a replaced graph (the last SNAPSHOTS_KEPT), named by its content hash."""
+    sha = graph.get('content_sha256')
+    if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+        return
+    ct_core.project_write_text(root, '%s/%s.json' % (SNAPSHOT_DIR, sha[:16]),
+                               json.dumps(compact_snapshot(graph), sort_keys=True, separators=(',', ':')) + '\n')
+    folder = Path(root) / SNAPSHOT_DIR
+    kept = sorted(folder.glob('*.json'), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    for old in kept[SNAPSHOTS_KEPT:]:
+        with contextlib.suppress(OSError):
+            old.unlink()
+
+
+def read_snapshot(root, prefix=None):
+    """(compact snapshot or None, problem): the one whose content hash starts with prefix, else the newest."""
+    folder = Path(root) / SNAPSHOT_DIR
+    if not folder.is_dir() or folder.is_symlink():
+        return None, 'no earlier graph is kept'
+    found = sorted(folder.glob('*.json'), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    if prefix:
+        found = [p for p in found if p.name.startswith(prefix[:16]) or prefix.startswith(p.stem)]
+    for path in found:
+        if path.is_symlink():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get('nodes'), dict) and isinstance(data.get('edges'), dict) \
+                and isinstance(data.get('content_sha256'), str) and data['content_sha256'].startswith(prefix or ''):
+            return data, None
+    return None, 'no kept graph %s' % ('starts with %s' % prefix[:16] if prefix else 'yet')
+
+
 def read_graph_file(root):
     """(raw graph or None, problem or None): None with a reason for a missing, unreadable or broken file."""
     path = Path(root) / GRAPH_FILE
@@ -1625,6 +1675,8 @@ def build(root, full=False, write=True):
         diff = _diff(prev_clean, graph)
         if write:
             t = time.monotonic()
+            if prev_clean is not None and previous.get('content_sha256') != graph['content_sha256']:
+                save_snapshot(root, previous)  # what `changes` compares with: the graph this build replaces
             save(root, graph, cache)
             timings['write_s'] = round(time.monotonic() - t, 4)
     considered = scan_stats.get('considered', 0)
@@ -2096,7 +2148,7 @@ def impact(root, graph, files=None, base=None, limit=200):
             continue
         by_type.setdefault(t, []).append(nid)
     return {
-        'changed_files': changed, 'run_all': run_all,
+        'changed_files': changed, 'changed_nodes': sorted(set(start_nodes)), 'run_all': run_all,
         'flows_to_run': selected,
         'from_ct_affected': base_flows, 'added_by_graph': sorted(set(graph_flows) - set(base_flows)),
         'graph_selection': graph_flows,

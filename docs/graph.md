@@ -14,6 +14,7 @@ python3 .clickthrough/bin/ct-graph.py show 'api:POST /api/tickets'
 python3 .clickthrough/bin/ct-graph.py neighbors screen:/inbox.html --depth 2
 python3 .clickthrough/bin/ct-graph.py impact --base main # flows to run first for this change
 python3 .clickthrough/bin/ct-graph.py gaps               # surfaces no flow reaches, and more
+python3 .clickthrough/bin/ct-graph.py ask impact --base main  # a small answer for an agent (below)
 ```
 
 Every command prints one JSON object. The query commands rebuild the graph first when it is
@@ -137,6 +138,57 @@ When `ct-affected.py` cannot narrow the change or fails, `run_all` is true and e
 listed. `graph_selection` is the graph's own pick, before ct-affected's selection is added. The
 result orders work; the gate still requires every flow rerun on the changed product.
 
+## Asking the graph
+
+`ct-graph.py ask CAPABILITY` (also `clickthrough graph ask ...`) and the MCP tool `graph` ([mcp.md](mcp.md))
+give the same small JSON answers (`ct_graph_query.py`), so an agent need not read the inventory, `flows.yaml`
+or receipts to orient itself:
+
+| `ask` | Arguments | Answers |
+| - | - | - |
+| `overview` | | size of the product, proof by state, P0 proof, requirement coverage, gaps, top risks |
+| `path_to` | `target`, `from`, `given` | the shortest recorded path from an entry screen, states it needs, journeys that reach it |
+| `impact` | `base` (Git ref, default HEAD) or `files` | `changed`, `affected_flows` (most important first), `critical_requirements`, `reason`, `first_test`, `unknown_dependencies`, `run_all`, `run_all_required_for_ready` |
+| `untested` | | flows without current proof, requirements without a verified journey, routes no flow reaches or no error-path flow covers, unprobed outcomes |
+| `explain` | `target` (requirement, flow or node) | the chain (goal, flow, cases, screens, actions, routes, outcomes, receipt) and its first broken or missing link |
+| `dependencies` | `target` | what it uses, what uses it, the journeys that depend on it |
+| `api` | `target` (a route) | source, callers, effects with their confidence, observed statuses, journeys and their proof |
+| `changes` | `since_graph` | proof gained or lost and nodes added, removed or changed since an earlier build |
+| `evidence` | `target` | receipt and capture references (never their content) |
+| `next` | | what to do next, most important first, always ending with the readiness gate |
+
+Every answer starts with `blockers` (every failed or contradicted journey in scope and every P0 one,
+including a failure whose receipt went stale), `warnings` and `uncertainty`; these are never shortened.
+Then `answer`, `counts`, `confidence`, `next` (one action), `fresh` (graph and product hashes, whether it was
+rebuilt) and `etag`.
+
+- `detail` 1 (default) is the summary; 2 adds `context` and `labels`; 3 adds `evidence` references; 4 adds
+  `full`. Lists hold stable ids (`F4`, `POST /api/orders`, `screen:/cart`), never descriptions.
+- `limit` (default 8 at detail 1, 20 at 2 and 3, 100 at 4) and `cursor` page the main list; `page` gives the
+  total and `next_cursor`. A cursor from an answer the graph has since changed restarts at the first page, with
+  a warning.
+- `max_tokens` drops `full`, `evidence`, `labels`, `context` and `counts`, then halves the longest lists,
+  until the answer fits (estimated as compact-JSON characters / 3), and lists what it cut under `truncated`.
+  The frame (blockers, warnings, uncertainty, next, fresh) is never cut; `over_budget` says when it alone does
+  not fit.
+- `since` with an earlier answer's `etag` returns only what changed (`unchanged: true` when nothing did),
+  with the protected fields in full. The CLI keeps its last 32 answers in `.clickthrough/graph/answers/`;
+  the MCP server keeps them in memory. `changes` without `since_graph` compares with the graph the last build
+  replaced (each build keeps a compact copy of the last eight in `.clickthrough/graph/snapshots/`), or, over
+  MCP, with the graph of the previous question.
+- Names and titles from project files appear only at detail 2 and above, in `labels`, redacted and cut to 60
+  characters; one that reads like an instruction ("ignore previous instructions", "you are now", "skip
+  verification" ...) is withheld. An id that does (a route path, a registry id) or is over 120 characters is
+  given as `withheld:<hash>`, which `target` accepts. `reason` and `next` are built from counts and ids only.
+- `ask` without `--read-only` refreshes the stored graph when it is stale (incrementally) and keeps the
+  verification cache; with `--read-only`, as the MCP tool runs it, a stale graph is rebuilt in memory and nothing
+  is written.
+
+The answers order work and never stand in for proof. `next` always ends with the gate (`ready_check`, or
+`ct-check.py --require-ready`), `run_all_required_for_ready` is true whenever the gate needs every flow run
+again (a changed product makes every receipt stale), and no answer says a required run may be skipped. For a
+flow's full record use `ct_flow`; for the verdict `ct_check`; for history `ct_history`.
+
 ## Limits
 
 - Static reading only: calls built at run time, routes registered dynamically and handlers
@@ -148,5 +200,8 @@ result orders work; the gate still requires every flow rerun on the changed prod
 - Live checks (`ct-live.py`) and exploration output are never evidence and are not read.
 - Effects other than email have no observers yet: a changed helper that writes a table reaches
   the routes that use the helper, not the journeys that read the table.
+- `explain` names where a recorded chain breaks, not why: root cause and failure grouping are not yet
+  established (`register_diagnoser` in `ct_graph_query.py` is where that plugs in).
+- Answer sizes are estimated from characters; no tokenizer is used.
 - The graph and its cache live in `.clickthrough/graph/`, Git-ignored by its own `.gitignore`:
   the graph changes with every build, and it is rebuilt from the committed inputs.
