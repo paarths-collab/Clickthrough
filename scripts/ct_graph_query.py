@@ -13,6 +13,10 @@ One entry point, `ask(root, capability, ...)`, returns a dict built for a coding
   changes       what changed in the graph since an earlier build
   evidence      references to the evidence behind a node (never its content)
   next          what to do next, most important first, ending with the readiness gate
+  diagnose      why journeys failed: first confirmed failure, class, shared causes, next verification
+                (ct_graph_diagnose.py)
+  resume        what a new session needs to continue: understood, changed, valid, stale, failed, unresolved
+                (ct_graph_memory.py)
 
 Every answer has the same frame. `blockers`, `warnings` and `uncertainty` come first and are never shortened by
 `limit`, `cursor`, `detail` or `max_tokens`: a smaller answer cannot hide a failure. `detail` 1 is a summary
@@ -34,7 +38,7 @@ from pathlib import Path
 import ct_graph
 
 CAPABILITIES = ('overview', 'path_to', 'impact', 'untested', 'explain', 'dependencies', 'api', 'changes', 'evidence',
-                'next')
+                'next', 'diagnose', 'resume')
 PROTECTED = ('blockers', 'warnings', 'uncertainty')
 DEFAULT_LIMIT = {1: 8, 2: 20, 3: 20, 4: 100}
 MAX_LIMIT = 500
@@ -588,11 +592,12 @@ def cap_explain(ctx, a):
                    'gaps': {k: v['kind'] for k, v in ordered}})
     if node['type'] == 'flow':
         answer['chain'] = [[out_id(n), s] for n, s in chains[flows_in[0]]]
+    import ct_graph_diagnose  # noqa: F401  (registers its diagnoser)
     diagnosis = [d for d in (fn(ctx, nid, chains, first) for fn in DIAGNOSERS) if d]
     if diagnosis:
         answer['diagnosis'] = diagnosis
-    ctx.uncertainty.append('an explanation follows recorded links; it names where a chain breaks, not why (root '
-                           'cause is not established here)')
+    ctx.uncertainty.append('an explanation follows recorded links; it names where a chain breaks, not why '
+                           '(ask=diagnose classifies a failure; a root cause is never assumed)')
     nxt = {'do': 'ask=evidence or rerun', 'target': first['at'], 'why': first['kind']} if first else \
         {'do': 'nothing broken in the recorded chain', 'then': GATE['via']}
     out = {'answer': answer, '_page': 'answer.flows', 'confidence': 'medium', 'next': nxt,
@@ -856,7 +861,7 @@ def _next_actions(ctx):
     actions = []
     bad = [f for f in ctx.flow_order(flows) if ctx.flow_state(f) in ('failed', 'contradicted')]
     if bad:
-        actions.append({'do': 'investigate', 'flows': bad, 'why': 'failed or contradicted', 'ask': 'explain'})
+        actions.append({'do': 'investigate', 'flows': bad, 'why': 'failed or contradicted', 'ask': 'diagnose'})
     stale = [f for f in ctx.flow_order(flows) if ctx.flow_state(f) == 'stale']
     if stale:
         actions.append({'do': 'rerun', 'flows': stale, 'why': 'evidence stale', 'via': 'ct.py run --flow ID'})
@@ -899,9 +904,19 @@ def cap_next(ctx, a):
             'counts': {'actions': len(actions), 'flows': total, 'flows_needed_for_ready': len(need)}}
 
 
+def cap_diagnose(ctx, a):
+    import ct_graph_diagnose
+    return ct_graph_diagnose.cap_diagnose(ctx, a)
+
+
+def cap_resume(ctx, a):
+    import ct_graph_memory
+    return ct_graph_memory.cap_resume(ctx, a)
+
+
 HANDLERS = {'overview': cap_overview, 'impact': cap_impact, 'untested': cap_untested, 'explain': cap_explain,
             'dependencies': cap_dependencies, 'api': cap_api, 'path_to': cap_path_to, 'changes': cap_changes,
-            'evidence': cap_evidence, 'next': cap_next}
+            'evidence': cap_evidence, 'next': cap_next, 'diagnose': cap_diagnose, 'resume': cap_resume}
 
 
 # ---- the frame: paging, budget, etag, delta -----------------------------------------------------------------
