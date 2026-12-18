@@ -70,8 +70,10 @@ slow test_ct_env
 slow test_ct_github
 slow test_ct_graph
 slow test_ct_graph_cache
+slow test_ct_graph_diagnose
 slow test_ct_graph_evidence
 slow test_ct_graph_incremental
+slow test_ct_graph_memory
 slow test_ct_graph_query
 slow test_ct_guard
 slow test_ct_guard_flows

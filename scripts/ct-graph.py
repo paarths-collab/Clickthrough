@@ -13,6 +13,8 @@ Usage:
     ct-graph.py [--project DIR] ask CAPABILITY [--target ID] [--from ID] [--base REF | --file PATH ...]
                 [--given STATE ...] [--since ETAG] [--since-graph HASH] [--detail 1-4] [--limit N] [--cursor C]
                 [--max-tokens N] [--read-only]
+    ct-graph.py [--project DIR] remember KIND --subject ID [--subject ID ...] --by human|agent [--note TEXT]
+    ct-graph.py [--project DIR] forget FACT_ID
 
 Every command prints one JSON object. `build` re-reads only the files whose bytes changed since the last
 build (the cache is .clickthrough/graph/, git-ignored) and reports what it reused. The query commands
@@ -20,8 +22,13 @@ load .clickthrough/graph/graph.json, rebuild it when it is missing, invalid or o
 claim of proof from the receipts (a graph edited by hand cannot claim a flow verified).
 
 `ask` gives a small answer for an agent (ct_graph_query.py): overview, path_to, impact, untested, explain,
-dependencies, api, changes, evidence or next, the same JSON the MCP `graph` tool returns. `--read-only` writes
-nothing (a stale graph is rebuilt in memory), as the MCP tool does.
+dependencies, api, changes, evidence, next, diagnose or resume, the same JSON the MCP `graph` tool returns.
+`--read-only` writes nothing (a stale graph is rebuilt in memory), as the MCP tool does.
+
+`build` and `ask` (unless --read-only) also record in .clickthrough/memory.json what the receipts prove and
+nothing else keeps: a verified failure cause, and a fix confirmed by a later passing run (ct_graph_memory.py).
+`remember` records a person's (--by human) or an agent's (--by agent, always unverified) fact about graph
+nodes; `forget` removes one. There is no MCP tool that writes memory.
 
 The graph is discovery, not proof. Readiness is decided only by ct-check.py; `impact` orders work and is
 never narrower than ct-affected.py (it says run_all when the change cannot be narrowed).
@@ -36,6 +43,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ct_graph  # noqa: E402
 import ct_graph_query  # noqa: E402
+import ct_graph_memory  # noqa: E402
 
 
 def emit(data):
@@ -96,6 +104,13 @@ def main(argv=None):
     q.add_argument('--cursor')
     q.add_argument('--max-tokens', type=int)
     q.add_argument('--read-only', action='store_true', help='write nothing, not even the derived graph')
+    r = sub.add_parser('remember', help="record a person's or an agent's fact about graph nodes")
+    r.add_argument('kind', choices=ct_graph_memory.HUMAN_KINDS + ct_graph_memory.OPEN_KINDS)
+    r.add_argument('--subject', action='append', required=True, help='a node id or short form (F4, R12, POST /x)')
+    r.add_argument('--by', required=True, choices=('human', 'agent'))
+    r.add_argument('--note', help='a short label (redacted, cut to %d characters)' % ct_graph_memory.NOTE_CAP)
+    f = sub.add_parser('forget', help='remove a remembered fact')
+    f.add_argument('fact_id')
     args = parser.parse_args(argv)
     if args.command == 'ask' and args.ask_project:
         args.project = args.ask_project
@@ -106,7 +121,25 @@ def main(argv=None):
     try:
         if args.command == 'build':
             graph, stats = ct_graph.build(root, full=args.full)
-            emit({'graph': ct_graph.GRAPH_FILE, 'content_sha256': graph['content_sha256'], 'stats': stats})
+            memory = ct_graph_memory.record(root, graph)
+            emit({'graph': ct_graph.GRAPH_FILE, 'content_sha256': graph['content_sha256'], 'stats': stats,
+                  'memory': memory})
+            return 0
+        if args.command == 'remember':
+            try:
+                fact = ct_graph_memory.remember(root, args.kind, args.subject, args.by, args.note)
+            except ct_graph_memory.Refused as exc:
+                emit({'error': str(exc)})
+                return 1
+            emit({'remembered': ct_graph_memory.brief(fact, 'valid'), 'file': ct_graph_memory.MEMORY_FILE})
+            return 0
+        if args.command == 'forget':
+            try:
+                ct_graph_memory.forget(root, args.fact_id)
+            except ct_graph_memory.Refused as exc:
+                emit({'error': str(exc)})
+                return 1
+            emit({'forgotten': args.fact_id})
             return 0
         if args.command in ('status', 'validate'):
             raw, problem = ct_graph.read_graph_file(root)
@@ -123,10 +156,15 @@ def main(argv=None):
             return 0 if graph is not None or args.command == 'status' else 1
         if args.command == 'ask':
             write = not args.read_only
+            graph, info = ct_graph.ensure(root, write=write)
+            if write:
+                ct_graph_memory.record(root, graph)
             answer = ct_graph_query.ask(root, args.capability, target=args.target, src=args.src, files=args.file,
                                         base=args.base, since_graph=args.since_graph, given=args.given,
                                         detail=args.detail, limit=args.limit, cursor=args.cursor,
-                                        max_tokens=args.max_tokens, write=write)
+                                        max_tokens=args.max_tokens, write=write, graph=graph, info=info)
+            if write and args.capability == 'resume':
+                ct_graph_memory.mark_resumed(root, graph.get('content_sha256') or '')
             store = ct_graph_query.AnswerStore(root, write=write)
             sys.stdout.write(json.dumps(ct_graph_query.answer_with_since(store, answer, args.since),
                                         separators=(',', ':'), ensure_ascii=False) + '\n')
