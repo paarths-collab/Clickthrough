@@ -530,6 +530,8 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(run(['uvx', '--no-config', '--from', self.wheel, 'clickthrough', 'version'],
                                  env=env, cwd=tmp).stdout, 'clickthrough %s\n' % VERSION)
             project = new_project(tmp, 'project')
+            # The MCP server serves an installed project only, so install into it first, as a user would.
+            run(['uvx', '--no-config', '--from', self.wheel, 'clickthrough', 'init'], env=env, cwd=project)
             out = run(['uvx', '--no-config', '--from', self.wheel, 'clickthrough', 'mcp'], env=env, cwd=project,
                       input=json.dumps(MCP_INITIALIZE) + '\n')
             self.assertEqual(json.loads(out.stdout.splitlines()[0])['result']['serverInfo']['name'], 'clickthrough')
