@@ -22,6 +22,7 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 | `scripts/ct-graph.py`, `scripts/ct_graph.py` | Builds `.clickthrough/graph/graph.json`, a derived index joining the inventory, client calls, the registry, requirements and receipts, and answers queries on it (neighbors, paths, gaps, the impact of a change, never narrower than `ct-affected.py`). Rebuilds only changed files; proof is recomputed from receipts on every load, through a verification cache keyed by every input ([graph](graph.md)). Not part of the gate. |
 | `scripts/ct_graph_query.py` | Small answers from the graph for agents (`ct-graph.py ask`, the MCP `graph` tool): overview, path, impact, untested, explain, dependencies, api, changes, evidence, next; paging, size budgets that never cut blockers, deltas by etag, project text as data ([graph](graph.md#asking-the-graph)). |
 | `scripts/ct_graph_diagnose.py` | `ask diagnose`: for failing journeys, the first confirmed failure in order, a likely class with its evidence, failures sharing a cause grouped once, source references, repro steps, history (flaky, regression) and the next verification; a cause is "confirmed" only by a 5xx in the run's own capture plus a failed outcome probe ([graph](graph.md#why-a-journey-failed)). |
+| `scripts/ct_graph_view.py` | The graph view (`ct-graph.py view`, and `graph.html` next to the dashboard): one self-contained HTML page drawn from the same `ask` answers and graph fields agents read, bounded (600 nodes embedded, 150 drawn by default), sanitised, read-only ([graph](graph.md#graph-view)). Decides nothing. |
 | `scripts/ct_graph_memory.py` | `.clickthrough/memory.json` (verified causes and confirmed fixes recorded from receipts, a person's or an agent's notes; invalidated by dependency hashes, bounded, per project) and `ask resume` ([graph](graph.md#memory-across-sessions)). |
 | `scripts/ct-requirements.py` | Records stated requirements as verbatim quotes from intent files or ticket exports, maps each to flows, and reports quotes that are gone, unmapped or new. Writes only `.clickthrough/requirements.yaml`; not part of the gate. |
 | `skills/ct-discover/SKILL.md` | Maps pages, forms, endpoints, tools, jobs and roles. |
@@ -115,7 +116,7 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
 
 | File | What it does |
 |---|---|
-| `scripts/ct-dashboard.py` | Writes one static HTML page with the verdict, flow status, bugs and linked evidence. No JavaScript, no network. |
+| `scripts/ct-dashboard.py` | Writes one static HTML page with the verdict, flow status, bugs and linked evidence. No JavaScript, no network. Also writes the graph view (`graph.html`, `ct_graph_view.py`) next to it and links it. |
 | `scripts/ct-mcp.py` | Read-only MCP server exposing audit state (verdict, next flows, last receipt) as tools. |
 | `scripts/ct.py` (`doctor`, `status`, `resume`, `recheck`) | First-run check, and audit state, optionally saving a summary or comparing with an earlier one. |
 | `scripts/ct-summary.py` | Presents the gate's JSON on a pull request: job summary, annotations, JUnit XML. Posts nothing. |
@@ -201,7 +202,7 @@ data validated, not that the product is ready.
 | `.clickthrough/graph/` | The product graph of `ct-graph.py`, and its per-file cache (Git-ignored by its own `.gitignore`). Derived: deleting them loses nothing. |
 | `.clickthrough/memory.json` | Facts no other record keeps (`ct_graph_memory.py`): verified causes, fixes confirmed by a later pass, a person's accepted limitations and decisions, open questions. Not derived; may be committed like `history.jsonl`. |
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
-| `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |
+| `.clickthrough/runs/dashboard.html`, `runs/graph.html`, `runs/<run-id>/summary.json` | Dashboard, its graph view, and a summary saved with `ct.py status --save`. |
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |
 | `.clickthrough/runs/watch/` | `ct-watch.py`'s lock (`watch.lock`, holding its pid), its last cycle (`status.json`) and the last batch's output. |
 | `.clickthrough/runs/budget.json`, `runs/budget-state.json` | The cap a person set (with its history), and the budget hook's counters and the session logs it read. |

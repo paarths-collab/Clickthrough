@@ -15,6 +15,7 @@ Usage:
                 [--max-tokens N] [--read-only]
     ct-graph.py [--project DIR] remember KIND --subject ID [--subject ID ...] --by human|agent [--note TEXT]
     ct-graph.py [--project DIR] forget FACT_ID
+    ct-graph.py [--project DIR] view [--out .clickthrough/runs/graph.html] [--focus ID]
 
 Every command prints one JSON object. `build` re-reads only the files whose bytes changed since the last
 build (the cache is .clickthrough/graph/, git-ignored) and reports what it reused. The query commands
@@ -36,6 +37,9 @@ nothing else keeps: a verified failure cause, and a fix confirmed by a later pas
 `remember` records a person's (--by human) or an agent's (--by agent, always unverified) fact about graph
 nodes; `forget` removes one. There is no MCP tool that writes memory.
 
+`view` writes the graph view (ct_graph_view.py): one self-contained HTML page under .clickthrough/runs/ drawn from
+the same answers, read-only (nothing else is written). `ct-dashboard.py` writes it next to the dashboard.
+
 The graph is discovery, not proof. Readiness is decided only by ct-check.py; `impact` orders work and is
 never narrower than ct-affected.py (it says run_all when the change cannot be narrowed).
 
@@ -53,6 +57,7 @@ import ct_graph  # noqa: E402
 import ct_graph_query  # noqa: E402
 import ct_graph_memory  # noqa: E402
 import ct_core  # noqa: E402
+import ct_graph_view  # noqa: E402
 
 EFFICIENCY_FILE = ct_graph.CACHE_DIR + '/efficiency.json'
 EFFICIENCY_KEPT = 20
@@ -205,6 +210,9 @@ def main(argv=None):
     r.add_argument('--note', help='a short label (redacted, cut to %d characters)' % ct_graph_memory.NOTE_CAP)
     f = sub.add_parser('forget', help='remove a remembered fact')
     f.add_argument('fact_id')
+    v = sub.add_parser('view', help='write the graph view: one self-contained HTML page (read-only)')
+    v.add_argument('--out', help='a .html path inside .clickthrough/runs/ (default %s)' % ct_graph_view.DEFAULT_OUT)
+    v.add_argument('--focus', help='a node id or short form to open on, with its neighbourhood embedded first')
     args = parser.parse_args(argv)
     if args.command == 'ask' and args.ask_project:
         args.project = args.ask_project
@@ -222,6 +230,20 @@ def main(argv=None):
             summary = efficiency(root, stats, measured_usage(args.usage), args.task)
             emit({'graph': ct_graph.GRAPH_FILE, 'content_sha256': graph['content_sha256'], 'stats': stats,
                   'memory': memory, 'efficiency': summary})
+            return 0
+        if args.command == 'view':
+            if not os.path.isdir(os.path.join(root, '.clickthrough')):
+                emit({'error': 'no .clickthrough folder: not a Clickthrough project'})
+                return 1
+            try:
+                out = ct_graph_view.resolve_output(root, args.out)
+            except ValueError as exc:
+                emit({'error': str(exc)})
+                return 1
+            text, data = ct_graph_view.build_page(root, focus=args.focus)
+            ct_graph_view.write_page(out, text)
+            emit({'view': os.path.relpath(out, root), 'bytes': len(text.encode('utf-8')), 'available': data['available'],
+                  'nodes': (data.get('totals') or {}).get('embedded_nodes', 0), 'problems': data.get('problems') or []})
             return 0
         if args.command == 'remember':
             try:

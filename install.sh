@@ -261,7 +261,7 @@ put .clickthrough/bin/ "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" 
 put .clickthrough/bin/ "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$pack/scripts/ct_compare.py" "$pack/scripts/ct-import-session.py"
 put .clickthrough/bin/ "$pack/scripts/ct_isolate.py"
 put .clickthrough/bin/ "$pack/scripts/ct_graph.py" "$pack/scripts/ct_graph_query.py" "$pack/scripts/ct-graph.py" \
-    "$pack/scripts/ct_graph_diagnose.py" "$pack/scripts/ct_graph_memory.py"
+    "$pack/scripts/ct_graph_diagnose.py" "$pack/scripts/ct_graph_memory.py" "$pack/scripts/ct_graph_view.py"
 put .clickthrough/bin/vendor/ "$pack"/scripts/vendor/*
 # Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
 put .clickthrough/bin/.gitattributes <(printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n')
