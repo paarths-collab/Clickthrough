@@ -165,6 +165,26 @@ def _write_at(root, parts, relative, text, nofollow, directory):
             os.close(fd_)
 
 
+# What the MCP server's explore tools (a Playwright MCP passed through, docs/one-mcp.md) write. Exploration is never
+# evidence: a receipt, an artifact, observations or a capture under it is refused wherever evidence is read or recorded.
+EXPLORE_DIR = '.clickthrough/explore'
+
+
+def explore_problem(root, relative):
+    """An error message when a project-relative path lies under .clickthrough/explore/, else None."""
+    if not isinstance(relative, str) or not relative:
+        return None
+    try:
+        resolved = (Path(root) / relative).resolve()
+        explore = (Path(root) / EXPLORE_DIR).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == explore or resolved.is_relative_to(explore):
+        return (f'{relative} is under {EXPLORE_DIR}/, which holds exploration by the MCP explore tools; exploration is '
+                'never evidence. Prove the flow with ct.py run (or the run_journey tool)')
+    return None
+
+
 def local_file(root, relative, nonempty=True):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError('expected a project-relative file path')
@@ -2410,6 +2430,33 @@ def unblock_interrupts():
     signal.pthread_sigmask(signal.SIG_UNBLOCK, set(held_signals()))
 
 
+def poll_held(process):
+    """process.poll() with the stop signals held, so a stop cannot land inside it.
+
+    CPython's Popen.poll() and Popen.wait(timeout) take their waitpid lock with acquire(False) just before the
+    try/finally that releases it. A KeyboardInterrupt (Ctrl-C, or SIGTERM and SIGHUP where a handler raises it)
+    raised at that instant leaves the lock held for good: every later poll() answers None, wait() never returns, and
+    the stop that follows hangs. Held here, a stop is raised only once the poll is complete."""
+    with interrupts_held():
+        return process.poll()
+
+
+def wait_held(process, timeout):
+    """process.wait(timeout) built on poll_held: a stop lands between polls, while sleeping, never inside Popen."""
+    import time
+    deadline = time.monotonic() + timeout
+    delay = 0.001
+    while True:
+        code = poll_held(process)
+        if code is not None:
+            return code
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
 def stop_process_group(pgid, rounds=250):
     """SIGKILL the process group until it is empty. True when something in it was still running.
 
@@ -2820,6 +2867,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
     fid = flow.get('id')
     last = flow.get('last_run') or {}
     try:
+        if explore_problem(root, last.get('result')):
+            raise ValueError(explore_problem(root, last.get('result')))
         receipt = json.loads(local_file(root, last.get('result')).read_text())
         if not isinstance(receipt, dict) or receipt.get('version') != 1:
             raise ValueError('result must be a version 1 execution receipt')
@@ -2885,6 +2934,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             raise ValueError('result needs hashed artifacts')
         paths = set()
         for artifact in artifacts:
+            if explore_problem(root, artifact['path']):
+                errors.append(f'{fid}: {explore_problem(root, artifact["path"])}')
             path = local_file(root, artifact['path'])
             paths.add(artifact['path'])
             if path.suffix.lower() not in ARTIFACT_TYPES or digest(path) != artifact.get('sha256'):

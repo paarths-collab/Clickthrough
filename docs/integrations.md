@@ -7,8 +7,18 @@ Cursor and in the OpenAI Codex CLI, and how much of that has been checked.
 Everything here is opt-in. The installer copies the scripts into
 `.clickthrough/bin/` in every mode, as it does for the Claude Code hook and the
 MCP server, but it never creates or changes a file under `.cursor/` or
-`.codex/`. Nothing below runs until you copy an example from `integrations/`
-into place yourself.
+`.codex/` unless you ask for the MCP server with `--agents` (below). Nothing
+else below runs until you copy an example from `integrations/` into place
+yourself.
+
+**One MCP server for all three clients (v2.1).** With the package installed,
+`clickthrough init MODE . --agents claude,codex,cursor` registers the same
+server, `clickthrough mcp`, in `.mcp.json`, `.cursor/mcp.json` and
+`.codex/config.toml`, keeping other entries and refusing symlinks
+([one-mcp.md](one-mcp.md)). That entry holds no path, so it works from a
+subfolder and in a client that expands no `${...}`. It has not been run inside
+Codex or Cursor (not live-tested); the examples in `integrations/` are
+unchanged.
 
 ## What was checked, and what was not
 
@@ -42,6 +52,7 @@ into place yourself.
 | Skills (`ct-*`) | `.claude/skills/` (installer) | `.agents/skills/` (installer, `cursor` mode) | `.agents/skills/` (installer, `codex` mode) |
 | Rules block | `CLAUDE.md` (installer) | `AGENTS.md` (installer), or the project rule `integrations/cursor/clickthrough.mdc` | `AGENTS.md` (installer) |
 | Read-only MCP server | `--with-mcp` ([MCP server](mcp.md)) | `integrations/cursor/mcp.example.json` | `integrations/codex/config.example.toml` |
+| One MCP server, `clickthrough mcp` (v2.1, package) | `--agents claude` writes `.mcp.json` | `--agents cursor` writes `.cursor/mcp.json` (not live-tested) | `--agents codex` writes `.codex/config.toml` (not live-tested) |
 | Check before "done" | `Stop` hook, `--with-hook` ([hooks](hooks.md)) | `stop` hook, `integrations/cursor/hooks.example.json`; it cannot stop the turn, it sends one follow-up message | `Stop` hook, `integrations/codex/hooks.example.json`; a block continues the turn |
 
 ## The finish check: `ct-agent-hook.py`
@@ -124,7 +135,9 @@ Switch it on:
    Do not keep both, or the same block loads twice.
 3. MCP: copy `integrations/cursor/mcp.example.json` to `.cursor/mcp.json`, or
    add its `clickthrough` entry to the file you have. `--project` is fixed when
-   the server starts, as in [MCP server](mcp.md).
+   the server starts, as in [MCP server](mcp.md). With the package installed,
+   `clickthrough init cursor . --agents cursor` writes a `clickthrough mcp`
+   entry instead, which needs no `${workspaceFolder}` ([one-mcp.md](one-mcp.md)).
 4. Finish check: add the `stop` entry from
    `integrations/cursor/hooks.example.json` to `.cursor/hooks.json`. If the
    project's `.claude/settings.json` already has the Clickthrough `Stop` hook
@@ -156,7 +169,10 @@ Switch it on:
    `~/.codex/config.toml` with `<project>` replaced by the product's absolute
    path, or run the `codex mcp add` command shown in that file. A project's
    `.codex/config.toml` also works when Codex trusts the project, but an
-   absolute path there is specific to one machine.
+   absolute path there is specific to one machine. With the package installed,
+   `clickthrough init codex . --agents codex` writes a `clickthrough mcp` table
+   there with no path ([one-mcp.md](one-mcp.md)); Codex still reads it only once
+   the person trusts the project.
 3. Finish check: add the `Stop` entry from
    `integrations/codex/hooks.example.json` to the project's `.codex/hooks.json`
    (trusted projects only) or to `~/.codex/hooks.json`. The command looks for

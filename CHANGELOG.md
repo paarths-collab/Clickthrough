@@ -18,6 +18,27 @@ ownership") stops the build instead of shipping every file.
 `install.sh` is unchanged.
 See [docs/package.md](docs/package.md).
 
+One MCP server for Claude Code, Codex and Cursor ([docs/one-mcp.md](docs/one-mcp.md)).
+`clickthrough init MODE . --agents claude,codex,cursor` (or `install.sh ...
+--agents=...`) registers the same `clickthrough mcp` entry in `.mcp.json`,
+`.cursor/mcp.json` and `.codex/config.toml`, keeping other entries, refusing a
+different `clickthrough` entry and symlinks, and printing each client's approval
+or trust step. With no `--project` the server finds the project from the folder
+it is started in (up to the Git root), so the entry works from a subfolder.
+`.clickthrough/mcp.yaml` opts a project in to prove tools (`run_journey`,
+`rerun_affected`, `run_status`, `run_cancel`, `check_outcome`, `ready_check`),
+which run only registered flows through `ct-parallel.py` and `ct.py run` with the
+command from that file, one batch at a time per project across servers, and
+cancel everything they started; and to explore tools, Microsoft's Playwright MCP
+(`@playwright/mcp@0.0.87`, Apache-2.0, fetched by `npx`, not vendored) passed
+through as `explore_*` and logged to `.clickthrough/explore/` as exploration.
+Exploration is never evidence: the gate now refuses a receipt or artifact under
+`.clickthrough/explore/`, and `ct.py run` and `ct.py record` refuse files there
+(before, a receipt copied there and named in the registry still counted).
+Without Node.js the explore tools are absent and `doctor` says why. Without
+`mcp.yaml` the server is the read-only v2.0 server. Not live-tested in Codex or
+Cursor.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted

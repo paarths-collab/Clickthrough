@@ -8,11 +8,14 @@
 #   ./install.sh plugin <project-path>    no skills copied; .claude/settings.json enables
 #                                         the clickthrough plugin (see the note below)
 #
-# Options, after the project path (claude, both and plugin modes only):
+# Options, after the project path (--with-hook and --with-mcp: claude, both and plugin modes only):
 #   --with-hook   add the Clickthrough Stop hook to the project's .claude/settings.json
 #                 (docs/hooks.md); without it no Claude Code settings are touched
 #   --with-mcp    register the read-only MCP server in the project's .mcp.json
 #                 (docs/mcp.md); without it .mcp.json is not touched
+#   --agents=claude,codex,cursor   (any mode) register the one server,
+#                 `clickthrough mcp` from the package, in .mcp.json, .codex/config.toml
+#                 and .cursor/mcp.json (docs/one-mcp.md); other entries are kept
 #
 # Safe to run again: it updates the skills, guide and scripts, and leaves
 # your registry (flows.yaml), tool-gaps.md and run folders alone. It never
@@ -29,7 +32,7 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"
@@ -254,7 +257,7 @@ put clickthrough-tests/
 put .clickthrough/guide.md "$pack/templates/guide.md"
 put .clickthrough/templates/ "$pack/docs/runner.md" "$pack/docs/service-doubles.md" "$pack/templates/case-card.yaml" "$pack/templates/assertions.json" "$pack/templates/report.md" "$pack/templates/decisions.md" "$pack/templates/ci-github.yml" "$pack/templates/tester-kit.md" "$pack/templates/complaint.yaml"
 put .clickthrough/bin/ "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py"
-put .clickthrough/bin/ "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py"
+put .clickthrough/bin/ "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct_mcp_extra.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py"
 put .clickthrough/bin/ "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$pack/scripts/ct_compare.py"
 put .clickthrough/bin/ "$pack/scripts/ct_isolate.py"
 put .clickthrough/bin/vendor/ "$pack"/scripts/vendor/*

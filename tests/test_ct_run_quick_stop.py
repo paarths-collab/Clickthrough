@@ -96,6 +96,47 @@ if mode == "leave":
 time.sleep(300)
 '''
 CHECK = [sys.executable, CT, 'check', '--mode', 'local', '--flow', 'F001']
+# Loaded by ct.py run through PYTHONPATH (sitecustomize). CPython's Popen.wait(timeout) takes its waitpid lock with
+# acquire(False) just before its try/finally, so a Ctrl-C or SIGTERM handled at that instant raises with the lock
+# still held: every later poll() then says "running" and wait() never returns. Once the check is up, the first
+# acquire(False) by the runner's Popen of the check holds the lock for 5 s, so a signal sent then lands there.
+WAIT_WINDOW = '''
+import os, subprocess, time
+
+_window, _launched = os.environ.get("CT_TEST_WAIT_WINDOW"), os.environ.get("CT_TEST_LAUNCHED")
+
+
+class _WideLock:
+    def __init__(self, lock):
+        self._lock = lock
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout)
+        if got and not blocking and _launched and os.path.exists(_launched) and not os.path.exists(_window):
+            open(_window, "w").close()
+            time.sleep(5)
+        return got
+
+    def release(self):
+        self._lock.release()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+
+if _window:
+    _init = subprocess.Popen.__init__
+
+    def _wide(self, *args, **kwargs):
+        _init(self, *args, **kwargs)
+        if "check" in (self.args if isinstance(self.args, list) else []):
+            self._waitpid_lock = _WideLock(self._waitpid_lock)
+
+    subprocess.Popen.__init__ = _wide
+'''
 
 
 PROC = Path('/proc')
@@ -255,6 +296,22 @@ class StopLeavesNoAppTest(LifecycleCase):
                     summary = json.loads((attempt / 'browser/summary.json').read_text())
                     self.assertEqual(summary['status'], 'error')
                     self.assertIn('the app was stopped and the run is not a result', summary['error'])
+
+    def test_a_stop_that_lands_inside_the_wait_still_stops_the_run(self):
+        # A run on CI once waited past 60 s after SIGINT: the signal hit the instant WAIT_WINDOW widens.
+        (self.side / 'stub/sitecustomize.py').write_text(WAIT_WINDOW)
+        window = self.side / 'window'
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number.name):
+                window.unlink(missing_ok=True)
+                proc = self.start(CHECK, env={'CT_TEST_WAIT_WINDOW': str(window)})
+                pid = self.app_when_the_check_is_up(proc)
+                wait_for(window.exists, 'ct.py run to take the wait lock with the check up', 60)
+                proc.send_signal(number)
+                _, err = proc.communicate(timeout=scaled(60))
+                self.assertEqual(proc.returncode, 130, err)
+                self.assertIn('interrupted; no result recorded', err)
+                self.assert_released(pid)
 
     def test_a_run_that_times_out_stops_the_app_the_check_started(self):
         proc = self.start(CHECK, '--timeout', '20')

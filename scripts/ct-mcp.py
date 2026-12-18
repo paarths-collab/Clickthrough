@@ -99,6 +99,11 @@ def validate(value, schema, where='arguments'):
     elif kind == 'boolean':
         if not isinstance(value, bool):
             return f'{where} must be a boolean'
+    elif kind == 'integer':
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f'{where} must be an integer'
+        if value < schema.get('minimum', value) or value > schema.get('maximum', value):
+            return f'{where} is out of range'
     return None
 
 
@@ -122,11 +127,15 @@ class Call:
 
 
 class Project:
+    explore_problem = None  # why the explore tools are absent, when .clickthrough/mcp.yaml turned them on
+
     def __init__(self, root, timeout, call=None):
         self.root, self.timeout, self.call = root, timeout, call
 
     def bind(self, call):
-        return Project(self.root, self.timeout, call)
+        bound = Project(self.root, self.timeout, call)
+        bound.explore_problem = self.explore_problem
+        return bound
 
     def run(self, script, args, accept=(0,)):
         """Run a Clickthrough script; return (exit code, parsed JSON from stdout)."""
@@ -241,7 +250,12 @@ def tool_resume(project, args):
 
 
 def tool_doctor(project, args):
-    return project.ct('doctor')
+    report = project.ct('doctor')
+    if project.explore_problem:
+        # Seen by this server only (the Playwright MCP child did not start); ct.py doctor checks npx.
+        report.setdefault('checks', []).append({'id': 'explore-server', 'ok': False, 'required': False,
+                                                'detail': project.explore_problem, 'fix': project.explore_problem})
+    return report
 
 
 def tool_check(project, args):
@@ -340,10 +354,14 @@ TOOLS = {
 }
 
 
-def tool_descriptors():
-    return [{'name': name, 'title': title, 'description': text, 'inputSchema': input_schema,
-             'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}}
-            for name, (_, title, text, input_schema) in TOOLS.items()]
+def tool_descriptors(extra=None):
+    tools = [{'name': name, 'title': title, 'description': text, 'inputSchema': input_schema,
+              'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}}
+             for name, (_, title, text, input_schema) in TOOLS.items()]
+    # The opt-in prove tools (.clickthrough/mcp.yaml, docs/one-mcp.md) carry their own annotations.
+    tools += [{'name': name, 'title': title, 'description': text, 'inputSchema': input_schema, 'annotations': annotations}
+              for name, (_, title, text, input_schema, annotations) in (extra or {}).items()]
+    return tools
 
 
 def cap(value, path='$', cut=None):
@@ -370,15 +388,16 @@ def cap(value, path='$', cut=None):
     return value
 
 
-def call_tool(project, params):
+def call_tool(project, params, extra=None):
     if not isinstance(params, dict) or not isinstance(params.get('name'), str):
         raise RpcError(INVALID_PARAMS, 'tools/call needs a string "name"')
     arguments = params.get('arguments', {})
     if not isinstance(arguments, dict):
         raise RpcError(INVALID_PARAMS, '"arguments" must be an object')
-    if params['name'] not in TOOLS:
+    extra = extra or {}
+    if params['name'] not in TOOLS and params['name'] not in extra:
         raise RpcError(INVALID_PARAMS, 'Unknown tool: ' + params['name'][:100])
-    function, _, _, input_schema = TOOLS[params['name']]
+    function, _, _, input_schema = TOOLS[params['name']] if params['name'] in TOOLS else extra[params['name']][:4]
     try:
         problem = validate(arguments, input_schema)
         if problem:
@@ -398,13 +417,68 @@ BATCH_VERSION = '2025-03-26'  # the only advertised revision whose transport all
 
 
 class Server:
-    def __init__(self, project, emit):
+    def __init__(self, project, emit, extras=None):
         self.project, self.emit = project, emit
         self.initialized = False
         self.version = None  # the handshake-era version agreed by `initialize`
         self.inflight = {}  # request id -> Call, for tools/call requests running on a worker
         self.lock = threading.Lock()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS)
+        # Opt-in groups from .clickthrough/mcp.yaml (docs/one-mcp.md); without that file, none.
+        self.extra_tools, self.jobs, self.explore = {}, None, None
+        self.explore_names = None  # fixed at the first tools/list or tools/call that needs it
+        self.instructions = INSTRUCTIONS
+        if extras is not None:
+            extras.attach(self)
+
+    @staticmethod
+    def read_tool(name):
+        return TOOLS[name][0]
+
+    def explore_tools(self):
+        """The explore_* names, settled once for the life of the process (the tool list never changes)."""
+        with self.lock:
+            if self.explore_names is not None:
+                return self.explore_names
+        names = set()
+        if self.explore is not None:
+            if self.explore.wait_ready():
+                names = self.explore.names()
+            else:
+                self.project.explore_problem = self.explore.problem
+        with self.lock:
+            if self.explore_names is None:
+                self.explore_names = names
+            return self.explore_names
+
+    def list_tools(self):
+        tools = tool_descriptors(self.extra_tools)
+        if self.explore_tools():
+            tools += self.explore.descriptors()
+        return tools
+
+    def call(self, project, params):
+        name = params.get('name') if isinstance(params, dict) else None
+        if self.explore is not None:
+            self.explore_tools()  # settles whether explore is there, so ct_doctor can say why it is not
+            project.explore_problem = self.project.explore_problem
+        if isinstance(name, str) and name.startswith('explore_') and self.explore is not None:
+            if name not in self.explore_tools():
+                raise RpcError(INVALID_PARAMS, 'Unknown tool: ' + name[:100])
+            arguments = params.get('arguments', {})
+            if not isinstance(arguments, dict):
+                raise RpcError(INVALID_PARAMS, '"arguments" must be an object')
+            return self.explore.call(name, arguments, project.call)
+        return call_tool(project, params, self.extra_tools)
+
+    def shutdown(self):
+        """The client went away: stop every prove job this server started and the explore child."""
+        if self.jobs is not None:
+            stopped = self.jobs.cancel_all()
+            if stopped:
+                log('cancelled running job(s) on exit: ' + ', '.join(stopped))
+        if self.explore is not None:
+            self.explore.stop()
 
     def era(self, params):
         """'modern' when the request carries per-request metadata, else 'legacy'."""
@@ -428,7 +502,7 @@ class Server:
             requested = params['protocolVersion']
             self.version = requested if requested in LEGACY_VERSIONS else LEGACY_VERSIONS[0]
             return {'protocolVersion': self.version,
-                    'capabilities': {'tools': {'listChanged': False}}, 'serverInfo': SERVER_INFO, 'instructions': INSTRUCTIONS}
+                    'capabilities': {'tools': {'listChanged': False}}, 'serverInfo': SERVER_INFO, 'instructions': self.instructions}
         if method not in ('ping', 'server/discover', 'tools/list', 'tools/call'):
             raise RpcError(METHOD_NOT_FOUND, 'Method not found: ' + method[:100])
         era = self.era(params)
@@ -438,14 +512,14 @@ class Server:
             result = {}
         elif method == 'server/discover':
             result = {'supportedVersions': MODERN_VERSIONS, 'capabilities': {'tools': {'listChanged': False}},
-                      'instructions': INSTRUCTIONS, **CACHE_HINT}
+                      'instructions': self.instructions, **CACHE_HINT}
         elif method == 'tools/list':
             # One page only: the server never issues a cursor, so any cursor is not one of ours.
             if isinstance(params, dict) and params.get('cursor') is not None:
                 raise RpcError(INVALID_PARAMS, 'Invalid cursor: this server returns every tool in one page')
-            result = {'tools': tool_descriptors(), **(CACHE_HINT if era == 'modern' else {})}
+            result = {'tools': self.list_tools(), **(CACHE_HINT if era == 'modern' else {})}
         else:
-            result = call_tool(self.project.bind(call), params)
+            result = self.call(self.project.bind(call), params)
         if era == 'modern':
             result = {'resultType': 'complete', **result, '_meta': {INFO_KEY: SERVER_INFO}}
         return result
@@ -547,7 +621,7 @@ def error_response(ident, code, message, data=None):
     return {'jsonrpc': '2.0', 'id': ident, 'error': error}
 
 
-def serve(project):
+def serve(project, extras=None):
     lock = threading.Lock()
 
     def emit(response):
@@ -557,7 +631,7 @@ def serve(project):
             sys.stdout.write(text)
             sys.stdout.flush()
 
-    server = Server(project, emit)
+    server = Server(project, emit, extras)
     try:
         for raw in sys.stdin.buffer:
             line = raw.strip()
@@ -570,20 +644,94 @@ def serve(project):
             else:
                 server.line(text)
     finally:
+        server.shutdown()  # prove jobs and the explore child never outlive the client
         server.wait()  # answer what is already running, then exit when the client closes stdin
+
+
+def find_project(start):
+    """The first folder at or above `start` that has .clickthrough/, not past the Git root; None if there is none.
+
+    A client starts the server in the folder it was started in, which can be a subfolder of the project
+    (docs/one-mcp.md), so a configuration entry with no --project finds the project itself."""
+    for folder in [start, *start.parents]:
+        if (folder / '.clickthrough').is_dir():
+            return folder
+        if (folder / '.git').exists():
+            return None
+    return None
+
+
+class Extras:
+    """The groups .clickthrough/mcp.yaml turns on, read once at start-up (ct_mcp_extra.py)."""
+
+    def __init__(self, root, module, config, problems):
+        self.root, self.module, self.config, self.problems = root, module, config, problems
+
+    def attach(self, server):
+        module, notes = self.module, []
+        if self.config['prove']:
+            server.jobs = module.Jobs(self.root, self.config['prove'])
+            server.extra_tools = module.make_prove_tools(server, ToolError, schema, FLOW_ID, REF_PATTERN, ID_PATTERN)
+            notes.append('Prove tools (from .clickthrough/mcp.yaml): run_journey runs one registered flow through ct.py run '
+                         'and records a normal receipt; rerun_affected reruns the flows a change affects; run_status and '
+                         'run_cancel follow a job; check_outcome runs a flow\'s probes now (not evidence); ready_check is the '
+                         'release gate.')
+        if self.config['explore']:
+            server.explore = module.Explore(self.root, self.config['explore']['start_timeout'])  # starts when first needed
+            notes.append('explore_* tools are browser exploration (Playwright MCP), logged to .clickthrough/explore/ '
+                         'and never evidence.')
+        if notes:
+            server.instructions = INSTRUCTIONS.replace('Running flows stays with the ct.py CLI.', ' '.join(notes))
+
+
+def load_extras(root):
+    """Extras for the project, or None when .clickthrough/mcp.yaml turns nothing on (the read-only server)."""
+    path = root / '.clickthrough/mcp.yaml'
+    if not path.exists() and not path.is_symlink():
+        return None
+    sys.path.insert(0, str(HERE))
+    try:
+        import ct_mcp_extra
+    except ImportError as exc:
+        log(f'.clickthrough/mcp.yaml is ignored: ct_mcp_extra.py cannot be loaded ({exc}); reinstall Clickthrough')
+        return None
+    config, problems = ct_mcp_extra.read_config(root)
+    for problem in problems:
+        log(problem)
+    if not config['prove'] and not config['explore']:
+        return None
+    return Extras(root, ct_mcp_extra, config, problems)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('--project', default='.', help='project directory; fixed for the life of the server')
+    parser.add_argument('--project', help='project directory; fixed for the life of the server. Default: the first folder '
+                                          'with .clickthrough/ at or above the current folder (not past the Git root)')
     parser.add_argument('--timeout', type=float, default=60, help='seconds allowed to each child command')
     args = parser.parse_args()
-    root = Path(args.project).resolve()
+    if args.project is None or not args.project.strip() or '${' in args.project:
+        # No project named (or a client passed a variable it did not expand): find it from the current folder.
+        start = Path.cwd().resolve()
+        found = find_project(start)
+        if found is None:
+            parser.error(f'no .clickthrough/ folder in {start} or above it (up to the Git root); install Clickthrough '
+                         'there (clickthrough init) or pass --project DIR')
+        root = found
+    else:
+        root = Path(args.project).resolve()
     if not root.is_dir() or args.timeout <= 0:
         parser.error('--project must be an existing directory and --timeout positive')
-    log(f'serving {root.name or root} (read-only)')
+    extras = load_extras(root)
+    log(f'serving {root.name or root} ' + ('(read-only)' if extras is None else '(with the tools .clickthrough/mcp.yaml turns on)'))
+    if extras is not None:
+        # A client that stops the server with a signal still gets its runs stopped (Server.shutdown).
+        def stop(signum, frame):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, stop)
+        if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, stop)
     try:
-        serve(Project(root, args.timeout))
+        serve(Project(root, args.timeout), extras)
     except BrokenPipeError:
         log('client closed the output stream')
     return 0
