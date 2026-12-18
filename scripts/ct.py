@@ -54,7 +54,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
     yaml = None
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
-                         document_unredacted, unredacted, SECRET_TEXT, ARTIFACT_TYPES,
+                         document_unredacted, unredacted, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
