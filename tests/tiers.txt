@@ -71,6 +71,7 @@ slow test_ct_github
 slow test_ct_graph
 slow test_ct_graph_cache
 slow test_ct_graph_diagnose
+slow test_ct_graph_efficiency
 slow test_ct_graph_evidence
 slow test_ct_graph_incremental
 slow test_ct_graph_memory

@@ -2,7 +2,7 @@
 """Build and query the product graph, a derived index of what Clickthrough knows (docs/graph.md).
 
 Usage:
-    ct-graph.py [--project DIR] build [--full]
+    ct-graph.py [--project DIR] build [--full] [--usage LOG] [--task LABEL]
     ct-graph.py [--project DIR] status
     ct-graph.py [--project DIR] validate
     ct-graph.py [--project DIR] show ID
@@ -21,6 +21,12 @@ build (the cache is .clickthrough/graph/, git-ignored) and reports what it reuse
 load .clickthrough/graph/graph.json, rebuild it when it is missing, invalid or out of date, and recompute every
 claim of proof from the receipts (a graph edited by hand cannot claim a flow verified).
 
+`build` ends with an `efficiency` block: files considered, re-analysed and reused, relationships updated,
+elapsed time and, with --usage (a Claude Code session log or a folder of them), the measured tokens and minutes.
+With --task, it is compared with the previous build of the same task label in this project; the comparison is
+valid only when both builds have complete measured usage, and only a valid comparison gives a saving. The last
+builds are kept in .clickthrough/graph/efficiency.json (counts only, derived, Git-ignored).
+
 `ask` gives a small answer for an agent (ct_graph_query.py): overview, path_to, impact, untested, explain,
 dependencies, api, changes, evidence, next, diagnose or resume, the same JSON the MCP `graph` tool returns.
 `--read-only` writes nothing (a stale graph is rebuilt in memory), as the MCP tool does.
@@ -38,12 +44,98 @@ Exit codes: 0 done, 1 not found or invalid input, 2 error.
 import argparse
 import json
 import os
+from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ct_graph  # noqa: E402
 import ct_graph_query  # noqa: E402
 import ct_graph_memory  # noqa: E402
+import ct_core  # noqa: E402
+
+EFFICIENCY_FILE = ct_graph.CACHE_DIR + '/efficiency.json'
+EFFICIENCY_KEPT = 20
+TASK_LABEL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$')
+USAGE_KEYS = ('input', 'output', 'cache_creation', 'cache_read', 'total', 'uncached', 'assistant_messages',
+              'wall_minutes', 'active_minutes')
+
+
+def measured_usage(target):
+    """Token kinds and minutes from Claude Code session logs (ct_usage, the rules ct-budget.py uses)."""
+    if not target:
+        return {'measured': False, 'reason': 'no usage log given (--usage): tokens, cost and agent time unknown'}
+    import ct_usage
+    paths = ct_usage.find_logs(target)
+    report = ct_usage.analyse(paths) if paths else None
+    if report is None:
+        return {'measured': False, 'reason': 'no Claude Code session log lines in the --usage target'}
+    out = {key: report.get(key) for key in USAGE_KEYS}
+    out['excluding_cache_reads'] = out.pop('uncached')
+    missing = [key for key in ('input', 'output', 'cache_creation', 'cache_read') if out[key] is None]
+    out.update(measured=not missing, logs=len(paths), skipped_lines=report.get('skipped_lines', 0))
+    if missing:
+        out['reason'] = 'the logs do not report: ' + ', '.join(missing)
+    return out
+
+
+def efficiency(root, stats, usage, task):
+    """The compact efficiency block of a build; compares only with a previous build of the same task label."""
+    entry = {
+        'files': {'considered': stats.get('files_considered'), 'reanalysed': stats.get('files_analyzed'),
+                  'reused': stats.get('files_reused'), 'added': stats.get('files_added'),
+                  'removed': stats.get('files_removed')},
+        'relationships': {'added': stats.get('edges_added'), 'changed': stats.get('edges_changed'),
+                          'removed': stats.get('edges_removed'),
+                          'invalidated': stats.get('invalidated_relationships')},
+        'cache_hit_rate': stats.get('cache_hit_rate'),
+        'full_rescan_reasons': stats.get('full_rescan_reasons') or [],
+        'elapsed_s': stats.get('elapsed_s'),
+        'usage': usage,
+        'task': task,
+        'project': ct_graph_memory.project_identity(root),
+        'schema': ct_graph.SCHEMA,
+        'at': ct_graph_memory._now(),
+    }
+    raw = None
+    try:
+        raw = json.loads((Path(root) / EFFICIENCY_FILE).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        pass
+    history = [e for e in (raw.get('builds') if isinstance(raw, dict) else None) or [] if isinstance(e, dict)]
+    previous = next((e for e in reversed(history) if task and e.get('task') == task
+                     and e.get('project') == entry['project']), None)
+    out = dict(entry)
+    out['previous'] = None if previous is None else {
+        'at': previous.get('at'), 'elapsed_s': previous.get('elapsed_s'),
+        'files_reanalysed': (previous.get('files') or {}).get('reanalysed'),
+        'excluding_cache_reads': (previous.get('usage') or {}).get('excluding_cache_reads'),
+        'total': (previous.get('usage') or {}).get('total')}
+    if not task:
+        valid, reason = False, 'no --task label: no earlier build is known to be the same task'
+    elif previous is None:
+        valid, reason = False, 'no earlier build of task %s in this project' % task
+    elif previous.get('schema') != entry['schema']:
+        valid, reason = False, 'the earlier build used another graph schema'
+    elif not (previous.get('usage') or {}).get('measured') or not usage.get('measured'):
+        valid, reason = False, 'measured usage is missing for %s build' % (
+            'this' if not usage.get('measured') else 'the earlier')
+    else:
+        valid, reason = True, 'same task label and project, both with complete measured usage'
+    out['comparison_valid'], out['comparison_reason'] = valid, reason
+    if valid:
+        change = {}
+        for key in ('excluding_cache_reads', 'total', 'active_minutes'):
+            before, after = previous['usage'].get(key), usage.get(key)
+            if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+                change[key] = {'before': before, 'after': after, 'difference': round(after - before, 2),
+                               'saving_percent': round(100.0 * (before - after) / before, 1) if before else None}
+        out['change'] = change
+    history = (history + [entry])[-EFFICIENCY_KEPT:]
+    with ct_graph.graph_lock(root):
+        ct_core.project_write_text(root, EFFICIENCY_FILE, json.dumps({'schema': 1, 'builds': history},
+                                                                     sort_keys=True, indent=1) + '\n')
+    return out
 
 
 def emit(data):
@@ -70,6 +162,8 @@ def main(argv=None):
     b = sub.add_parser('build')
     b.add_argument('--full', action='store_true', help='ignore the file cache and read every file again')
     b.add_argument('--json', action='store_true', help='accepted for symmetry; output is always JSON')
+    b.add_argument('--usage', help='a Claude Code session log (or a folder of them) whose usage to report')
+    b.add_argument('--task', help='a label: compare with the previous build of the same label (letters, digits, ._-)')
     sub.add_parser('status')
     sub.add_parser('validate')
     s = sub.add_parser('show')
@@ -120,10 +214,14 @@ def main(argv=None):
         return 1
     try:
         if args.command == 'build':
+            if args.task is not None and not TASK_LABEL.match(args.task):
+                emit({'error': '--task must be 1-60 letters, digits, dots, dashes or underscores'})
+                return 1
             graph, stats = ct_graph.build(root, full=args.full)
             memory = ct_graph_memory.record(root, graph)
+            summary = efficiency(root, stats, measured_usage(args.usage), args.task)
             emit({'graph': ct_graph.GRAPH_FILE, 'content_sha256': graph['content_sha256'], 'stats': stats,
-                  'memory': memory})
+                  'memory': memory, 'efficiency': summary})
             return 0
         if args.command == 'remember':
             try:

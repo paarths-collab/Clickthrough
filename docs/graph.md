@@ -20,6 +20,14 @@ python3 .clickthrough/bin/ct-graph.py ask impact --base main  # a small answer f
 Every command prints one JSON object. The query commands rebuild the graph first when it is
 missing, unreadable, edited by hand or out of date.
 
+`build` ends with an `efficiency` block: files considered, re-analysed and reused, relationships added, changed,
+removed and invalidated, the cache hit rate and the elapsed time. Give `--usage <session log or folder>` (Claude
+Code logs, counted as `ct-budget.py` counts them) to add the measured tokens (each kind, and the sum without cache
+reads) and minutes; without it they are reported as unknown, never 0. Give `--task <label>` to compare with the
+previous build of the same label in this project: `comparison_valid` is true only when both builds have complete
+measured usage, and only then does the block show before, after, difference and saving. Otherwise it says why
+not and shows no saving. The last 20 builds are kept in `.clickthrough/graph/efficiency.json` (counts only).
+
 ## What it is built from
 
 | Input | What becomes of it |
