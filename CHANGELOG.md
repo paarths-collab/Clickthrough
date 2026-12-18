@@ -138,6 +138,78 @@ exports. Receipts bind product content, flow expectations, test file, run,
 environment, command, observations and evidence hashes. Binary evidence stays
 private. Independent verification is still needed to judge assertion quality.
 
+`ct.py export` has two modes. Shareable, the default, removes local paths (the
+home, project and any other folder or file name, with spaces, brackets, quotes,
+Unicode, or under any top folder), the user, machine and project folder names,
+environment variable values, `Authorization` headers, cookies, API keys, session
+tokens, passwords, typed and chosen form values, URL user names, passwords and
+parameter values other than paging and sorting, email addresses and inline
+images, and lists what it removed with a reminder that a person must review the
+copy before sharing it; screenshots, traces and recordings are never included.
+It shows only text it recognises as safe instead of guessing where a folder
+name ends, so the words after a path, up to the end of its clause, go with it
+(a `; ` or ` | ` ends the clause only after a complete file name), and the home
+and project are no longer shown as `<home>/...` and `<project>/...` with the
+file names under them, in errors, kept URLs or configured step text. Routes
+such as `/dashboard` stay readable. A JSON export masks credential, card,
+form and environment values by their key, also in HAR-style name/value pairs,
+and counts them in its list of what was removed.
+The words in front of a path go with it back to a common word such as `wrote`
+or `see`, so a relative folder name with spaces, brackets or quotes
+(`Acme Merger Plan/...`, `Client (Jane Doe)/...`) is not shown in part. A
+URL's `#` fragment, a path encoded twice (`%252F`), matrix parameters
+(`;jsessionid=`), reset and verify tokens in a URL path, a HAR's
+`queryString`, every value of a submitted form, card numbers, and credentials
+written with a space (`--password VALUE`, `X-Api-Key VALUE`, `curl -u
+user:pass`) are removed too. So are relative Windows paths with a single
+backslash (`out\Final Report.pdf`), credential values in any key/value pair
+shape (`{"key": "Cookie", "value": ...}`, `{"field": "password", ...}`),
+environment values that are URLs (only scheme and host stay) or short values
+of credential-named variables, one-time tokens in request paths outside full
+URLs (`GET /reset/<redacted>`), `pass=`, unlabeled `Basic` credentials,
+`password is ...` without a digit, and card numbers stored as JSON numbers.
+Credential pairs written as text are masked as well: JSON inside a log line
+or a JSON string, HTML form markup (`<input name="password" value=...>`),
+`name=password value=...`, tuples (`['X-Session-Key', ...]`) and `=>` or `:=`
+pairs (`"password"=>...`, `[password] => ...`); a `.JSON` or `.Jsonl` file is
+cleaned as JSON.
+The shareable rules are now default-deny for the classes the last review still
+found: every rule uses one list of credential names (so `passcode=`, `pw=`,
+`JSESSIONID` and `PHPSESSID` are masked like `password=`); in JSON, a member
+naming a credential under any key masks every other value of its object
+(`{"paramName": "token", "paramValue": ...}`, `{"type": "password", "text":
+...}`, `{"name": "Api Key", "data": ...}`); a command stored as a list is
+cleaned as one command line; every path segment after a reset, verify, invite,
+token, auth, magic, confirm, unsubscribe, share or download step goes, whatever
+its letters; an environment URL is matched in any spelling (letter case,
+default port, repeated or trailing slashes), every URL on its host loses its
+path and parameters, and its path or password alone is removed; after
+`password`, `passcode`, `pw`, `pin`, `secret`, `token` or `key` in a sentence
+the next value goes, quoted or not (`Your password is now <redacted>`); and a
+backslash anywhere in a word, also at its end or before a space, makes it a
+path. The export docs list the known limits; a shareable export must still be
+reviewed before it is posted.
+A passphrase in curly or angle quotes (`password is “correct horse”`) now goes
+whole, an arrow, bar, dash or ellipsis between a secret word and its value
+(`password --> X`, `password→X`, `| password | X |`) is a link and never taken
+for the value, an everyday name on the list names a credential under any key
+but a status key (`{"kind": "secret", "payload": ...}`), a member that only
+mentions a credential masks every other plain value of its object (but names,
+ids, titles and statuses), a command list holding a number or an object loses
+the value after a credential's option, and a quoted environment URL is matched
+like an unquoted one. Ordinary prose such as `the password reset email` or
+`token usage` stays readable.
+Every name of the one list is now followed by its value in a sentence too
+(`the otp is now <redacted>`, `the session id is now <redacted>`), and the
+names `password`, `pwd`, `pw`, `pass`, `secret`, `token`, `auth` and their kin
+count without a separator (`adminpwd:`, `dbpass=`, `--dbpassword`, a
+`userpw` key or a `USERPW` variable); a modal or filler word (`will be`,
+`literally`), a list (`passwords are A and B`) or a `; ` no longer lets a said
+value through; and in a command stored as a list the argument after a
+credential's option goes whole, even with spaces, commas or quotes.
+`--private` keeps the full local evidence for the owner. Export never
+overwrites an existing file, in either mode.
+
 Installation validates markers, backs up managed paths, and restores them on
 installer errors. Run creation uses serialized JSON and unique IDs and supports
 all documented modes. Discovery adds missed Astro/SvelteKit/Next.js/Python/cron

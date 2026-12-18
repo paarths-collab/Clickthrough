@@ -1036,8 +1036,129 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
   --out .clickthrough/shared/request.json --redact-key email
 ```
 
-Comparisons include changed statuses, removed flows and the next action. Export
-redacts credential keys recursively and known credential patterns; add
+Comparisons include changed statuses, removed flows and the next action.
+
+Export has two modes. **Shareable** is the default: the copy is meant to leave
+the machine, so it removes, wherever it recognises them, local paths (the home
+and project folders, any other folder and file names under them, including
+names with spaces, brackets, quotes or any letters, and `file:`, `~/` and
+Windows paths), the local user name, machine name and project folder name,
+environment variable values (`NAME=value`, and the values set in the
+environment export runs in: a value of a variable named like a credential,
+such as `PGPASSWORD`, however short, and of a variable holding a URL, such as
+a webhook, everything after its scheme and host, shown as
+`https://hooks.example.com/<redacted>`, in any spelling: every URL on the same
+host, whatever its letter case, port, slashes or trailing `/`, loses its path
+and parameters (on a loopback host such as `localhost`, only on the same
+port), and the URL's path alone (`POST /<redacted>`), its password and its
+long path segments go wherever they stand), `Authorization` headers, cookies,
+API keys, session tokens, passwords and other credential fields (also
+`pass=VALUE`, a `Basic` credential with or without its `Authorization` label,
+and values written with a space, as in `--password VALUE`, `api_key VALUE` or
+`X-Api-Key VALUE` when the value holds a digit, `curl -u user:pass` and
+`-pVALUE`), a secret said in a sentence (after any name of the one list below,
+or `key`: straight after `password`, `passcode`, `pw`, `pwd`, `pin`, `secret`,
+`token` or `key`, and after any other name once a link says what it is, as in
+`the otp is now <redacted>`, `the session id is now <redacted>` or `the card
+number will be <redacted>`; the next word that is not a common word of
+a message, quoted or not (straight, curly or angle quotes, so a whole
+`“correct horse”` goes) and whatever its letters, with the plain lowercase
+words straight after it as a passphrase: `Your password is now <redacted>`,
+`password changed to <redacted>`, `password is '<redacted>'`; a modal or filler
+word is a link too (`password will be <redacted>`, `password is literally
+<redacted>`); after a plural name every value of a list goes (`passwords are
+<redacted> and <redacted>`); and the sentence goes on past `; ` (`password was
+reset; new one is <redacted>`); an arrow, bar,
+dash or other mark between the word and its value is a link, never the value,
+with or without spaces: `password --> <redacted>`, `| password | <redacted> |`,
+`password-><redacted>`, `password|<redacted>`; unless a word describing it
+comes first, as in `password is required`, `the token expired`, `the password
+reset email` or `token usage`), every path segment after a sensitive step (`reset`, `verify`,
+`invite`, `token`, `auth`, `magic`, `confirm`, `unsubscribe`, `share`,
+`download`, also joined as in `verify-email` or `password_resets`, and `/s/`,
+`/t/`) in any path, not only in a URL, whatever its letters and however many
+segments it takes (`GET /reset/<redacted>`, `GET /verify-email/<redacted>`
+for `/verify-email/42/abcdef`), except a single landing word of the product
+(`/verify-email/success`, `/invite/accept`, `/tokens/new`), payment card numbers (digits that pass
+the card checksum, also a JSON number), text the
+project's quick
+check journeys type or choose (from `clickthrough.json`) and values echoed by
+`fill(...)` and similar calls, URL user names and passwords and every URL
+parameter value except paging and sorting (`page`, `limit`, `sort`, ...), email
+addresses, and inline `data:` images. It prints what it removed, by class, with
+`review_required`: a person must review the copy before sharing it.
+One list of credential names is used by every rule, in text fields
+(`password=...`), JSON keys, pair shapes, command options, sentences and
+environment variable names: `password`,
+`passwd`, `pwd`, `pw`, `passphrase`, `passcode`, `pass`, `secret`, `token`,
+`api_key`, `access_key`, `private_key`, `auth`, `authorization`, `bearer`,
+`cookie`, `session`, `sessionid`, `PHPSESSID`, `JSESSIONID`, `sid`, `csrf`,
+`xsrf`, `jwt`, `credentials`, `card`, `card_number`, `cc_number`, `cvv`, `cvc`,
+`otp`, `pin` and `ssn`, also joined to other words (`X-Session-Key`,
+`db_pass`), and `password`, `passwd`, `pwd`, `pw`, `passphrase`, `passcode`,
+`pass`, `secret`, `token`, `api_key`, `auth`, `credential` and `jwt` also
+without a separator (`adminpwd`, `dbpass`, `userpw`, `authtoken`,
+`--dbpassword`, `PGPASSWORD`; `bypass`, `compass` and the like are no `pass`).
+An environment variable name also counts as a credential's when it holds
+`PASS`, `PWD`, `SECRET`, `TOKEN`, `AUTH`, `CREDENTIAL` or `PRIVATE` anywhere,
+or a `KEY` part. In a JSON or JSONL file the value of every key that is such a name,
+or an environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env`
+or `environment`), is masked whole. Shareable JSON is default-deny for pair
+shapes: in any object where a member's value, under any key, names a
+credential, every other value of that object is masked whole, whatever the
+pair shape (`{"name": "Cookie", "value": ...}` as a HAR stores headers,
+`{"key": "X-Session-Key", "value": ...}` as Postman does,
+`{"paramName": "token", "paramValue": ...}`, `{"attribute": "password",
+...}`, `{"type": "password", "text": ...}`, `{"name": "Api Key", "data":
+...}`, `{"selector": "#password", ...}`, and a name held in a small object of
+its own, `{"header": {"name": "Cookie"}, "value": ...}`), under any key
+(`{"kind": "secret", "payload": ...}`). The everyday words on the list
+(`pass`, `pin`, `card`, `auth`, `session`, `sid`, `secret`, `cookie`,
+`bearer`) name nothing only under a status key (`status`, `result`,
+`outcome`, `state`, ...), so a result such as `{"status": "pass"}` stays. A
+member that only mentions one (`"Reset password link"`, `"Type the
+password"`, or a small object such as `{"label": "Password", "action":
+"fill"}`) masks every other plain value of its object under any key
+(`{"step": "Fill in password", "input": ...}`), except a name, id, title or
+other naming key beside it and a status word under a status key
+(`{"status": "passed"}`); a URL or path that holds such a word
+(`/reset-password`) mentions nothing. A two-item list whose first item names
+one loses its second (`["X-Session-Key", ...]`). A command stored as a list of
+its arguments (under `command`, `cmd`, `argv` or `args`, or any list that
+holds an option such as `--password`) is cleaned as one command line, so
+`["mysql", "--password", "..."]` loses its password as the same text would,
+then split back; the argument after a credential's option (`--password`,
+`-u`) or a bare credential name (`password`, `/password`) is one argument and
+goes whole, whatever it holds (spaces, commas, quotes); a number in it is
+cleaned like the same word in text (`["app", "--password", 123456789]`), and
+an object or list after a credential's option goes whole; a list of such lists
+(`{"argv": [[...]]}`) is cleaned list by list; if the cleaned line no longer
+splits into as many arguments (a header or a path took the rest of its
+clause), each argument is cleaned on its own. The same pair shapes written as
+text are masked too: JSON inside a line of text or inside a JSON string (a
+logged `{"key": "Cookie", "value": ...}`, a HAR's response text) is cleaned as
+JSON; a `value=...` beside a `name`, `key`, `field` or `type` that names a
+credential in the same tag or line (`<input name="password" value="...">`,
+`name=password value=...`, `key: password, value: ...`); a two-item tuple
+(`['X-Session-Key', '...']`); and a credential written with `=>` or `:=`
+(`"password"=>"..."`, `[password] => ...`, `password := ...`). The file's
+extension is read in any letter case (`run.JSON` is cleaned as JSON).
+Every value of a submitted form (under `form`, `formData`, `postData`,
+`submitted` and similar keys) is masked, at any depth, except its fields'
+names and its media type; a form body in text (`email=...&card=...`, also
+`name=Jane Doe&card=...`) keeps only its paging and sorting values. URL
+parameters stored apart from their URL (a HAR's `queryString`, `params` or
+`query`) keep only paging and sorting values, like the URL itself. Every masked
+value is counted in the list of what was removed. Keys and values are
+otherwise cleaned as text, so a personal detail under an ordinary key (a
+`name` in a response body) is not recognised: that is what the human review is
+for.
+**`--private`** keeps the full local evidence as recorded (only your own
+`--redact-key` and `--redact-pattern` are applied); it is for the owner, not for
+sharing. In either mode export never overwrites a file: the destination must
+be new (not an existing file, evidence or link).
+
+Export redacts credential keys recursively and known credential patterns; add
 `--redact-key` or `--redact-pattern` for project-specific fields. In text
 (`.txt`, `.log`, `.md` and strings inside JSON), `--redact-key email` replaces
 the value in `email: value` and `email=value`, with or without quotes: a quoted
@@ -1046,9 +1167,9 @@ value alone, otherwise the rest of the line (after `=`, up to `&` or the next
 paragraph separator (U+2028, U+2029) or a no-break space inside the value does
 not end it, also when the same text holds another secret. It does not recognise
 other layouts, such as a table, XML or a value spread over several lines; use
-`--redact-pattern` for those. It copies only
-`.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
-and report pages stay private. It never overwrites an existing file.
+`--redact-pattern` for those. It copies only `.json`, `.jsonl`, `.txt`, `.log`
+and `.md` files, in both modes: screenshots, recordings, traces and report pages
+stay private. It never overwrites an existing file.
 
 The patterns are the ones listed in
 [retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and
@@ -1084,22 +1205,111 @@ python3 .clickthrough/bin/ct.py export --from-browser-run .clickthrough/runs/bro
 It writes Markdown from that folder's `summary.json`: the status and mode, the
 note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
-one. Captures are counted as withheld and never named or linked. Text typed
-into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>`, a `file:` URL and any other absolute path in error
-and warning text (one starting with a folder named exactly so at this machine's
-root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
-or a one-letter option such as `-I`, across spaces in folder names, and with a
-spaced file name of up to three words) as `<local path>`; the routes a journey's
-steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
-error and warnings, and credential patterns are masked as in any export. Videos
-are withheld like every capture. `--include-blurred-video` copies each journey's
-video and step timeline into a new `FILE-videos/` folder next to the Markdown
-and links them, but only a video whose hashed timeline confirms that sensitive
-fields were blurred at every step; any other is withheld with the reason
-([video](video.md)). Review the derivative for personal data
-and unknown secrets before sharing. No pattern-based scanner can guarantee all
-sensitive content is removed. Never commit raw traces or session logs.
+one. In the default shareable mode captures are counted as withheld and never
+named, linked or included, and text typed or chosen in the page (`fill`,
+`select`) is shown as `<entered text>` and attached files as `<local file>`.
+Videos are withheld like every capture. `--include-blurred-video` copies each
+journey's video and step timeline into a new `FILE-videos/` folder next to the
+Markdown and links them, but only a video whose hashed timeline confirms that
+sensitive fields were blurred at every step; any other is withheld with the
+reason ([video](video.md)).
+
+Paths are removed by showing only what is recognisably safe, not by guessing
+where a folder name ends (a name may hold spaces, brackets, quotes, commas or
+any letter, and a home may sit under any top folder, such as
+`/nonexistroot/al`). In a title, error or warning the report keeps words
+without a `/`, `http(s)` and `ws(s)` URLs (the product's pages, without their
+user, password or parameter values; a dev server's `/@fs/` file path is
+removed), the routes the run's journeys open (such as `/home/dashboard` or
+`/private/messages/1`), one-segment routes such as `/dashboard` and `/settings`,
+a request path right after an HTTP method (`GET /api/users/42`), and plain
+words such as `text/html` or `2/3`. Any other word with a `/` (an absolute or
+relative path, a `file:` URL, `-I/opt/...`), a percent-encoded path
+(`%2F`), or a Windows path (any word with a `\` anywhere, even one, as in
+`out\Final Report.pdf`, a folder with a trailing backslash such as
+`Acme Merger\` or `"Acme Merger\"`, or a backslash before a space as in
+`out\ Final Report.pdf`; only a backslash before a colon or an escaped quote,
+which no Windows file name holds, as in `.md\:flex` or `\"hi\"`, is not), is replaced together with the rest of its clause
+by `<local path>`, and so are the words in front of it back to the last word
+that says what happened to it (`wrote`, `see`, `saved to`, `Error:`, an HTTP
+method): a relative folder name may hold spaces, brackets or quotes, so
+`Error: wrote Acme Merger Plan/Final Report.pdf` and
+`could not read Client (Jane Doe)/notes.txt` become `Error: wrote <local path>`
+and `could not read <local path>`. Only a short list of such common words,
+labels ending in `:`, error codes and `.class` or `#id` selectors stay in front
+of a path; any other word there goes with it. A word without a `/` or `\`
+anywhere else is shown as it is, so a bare file name with no folder
+(`wrote Final Report.pdf`) is not recognised as private. A clause ends at a
+kept URL or at the end of the text, and
+at `; ` or ` | ` only where the path's name visibly ended: its last word looks
+like a file name (`x.txt`) and the words after it are not the rest of one. So
+`wrote /home/al/out/Final Report.pdf; retry at http://127.0.0.1:4318/login`
+becomes `wrote <local path>; retry at http://127.0.0.1:4318/login`, but in
+`wrote /home/al/out/Budget; Q3 merger plan.pdf` the whole name goes. The words
+after a path go with it, because they may still be part of its name, so an
+error can lose more than the private detail; the home and project are not
+shown as `<home>` or `<project>` either, since the file names under them are
+private too. A journey's route is kept only as a word of its own, never inside
+or after a path (`Projects (2024)/settings backup.json` goes whole). A path or
+route that matches the home or project folder is never kept; a one-segment
+word that ends like a file name, or is followed by one (`/Final Report.pdf`,
+`/secrets.env`), is not taken for a route; a path or request path that starts
+like a machine folder (`/home/NAME/...`, `/Users/NAME/...`, `/root/`, `/tmp/`,
+`/Volumes/`, `/mnt/`, a drive) or under the folder that holds the home (`POST
+/Users/alice/...` when the home is `/Users/al`) is not kept; and with the home
+at the root (`HOME=/`) a request path that ends like a file or starts with a
+home folder (`GET /Documents/taxes.pdf`) is not kept either. A kept URL is
+shown without the user or machine name, even inside a word
+(`http://<user>-laptop.local:3000`), without matrix parameter values
+(`;jsessionid=<redacted>`) and without the segments after a sensitive step
+(`/reset/<redacted>`), as in any other path. When its path or `#` fragment is the home
+or project, starts like a machine folder (`/#/home/NAME/...`) or is a path
+encoded twice (`%252F`), the URL is shown as `http://localhost:8000/<local path>`
+and the rest of its clause goes with it. The user name is also replaced where
+it is joined to another word (`bob-laptop`, `bob_backup`). A configured step's text keeps its
+routes (`/home/dashboard`) but not the home or project, nor a `~/`, drive or
+`file:` path. The
+report ends with what it removed, by class, and a reminder that a person must
+review it before it is shared: selectors and page text are copied as recorded,
+and no pattern-based scanner removes everything sensitive. Never commit raw
+traces or session logs.
+
+Known limits of the shareable export. Its rules are default-deny for the
+classes above, so it can remove more than the secret (a value beside any
+credential name in the same object, or beside a member that mentions one, ordinary words after `token` or `key` in a
+sentence, several words of a passphrase, the path of every URL on an
+environment URL's host). It can still miss rarer shapes outside those classes,
+among them: a secret after a word that is not on the list of credential names
+above (`temporary code 4821`, `verification code: 482193`, `mfa`, `2fa code`,
+`security answer`, `refresh` are kept; `pin 4821` is not); after a name of
+that list other than `password`, `passcode`, `pw`, `pwd`, `pin`, `secret`,
+`token` or `key` with no link word between them (`the otp 482193`); after a
+bracketed word between the name and its value (`password (temporary): ...`,
+`password [temp]: ...`); a later value of a list after a singular name
+(`password is A and B`); a secret before its word (`type "..." into password`), in the next
+sentence, after a user name (`password for bob: ...`) or joined by words
+(`password-is-now-...`); an unquoted passphrase whose later words are
+capitalised or hold digits (only plain lowercase words after the first are
+taken: quote it and it goes whole); a credential pair that is
+percent-encoded (`password%3D...` in a redirect parameter); the `-p` option of
+`docker login`, `sshpass` and similar tools; a list of arguments outside a
+command key that holds a bare credential name rather than an option
+(`["set", "password", "..."]`); a token after a step whose name is
+joined, in camelCase or spelt otherwise (`/passwordreset/`, `/verifyEmail/`,
+`/magiclink/`, `/shared/`, `/unsub/`) or kept in a list of segments (`["reset", "..."]`); an environment
+value that holds several URLs or a percent-encoded path (its full URL goes,
+its bare path may stay); an environment URL with no path or user
+(`APP_URL=https://app.example.com`) masks nothing on its host, since it holds
+no secret; a token path written with an encoded slash (`/reset%2F...`) or a step
+name that is not listed (`/otp/...`, `/login/...`); a card number written with
+dots, underscores or non-breaking spaces, or joined to a word; base64
+credentials without a `Basic` label; and personal details in page text,
+selectors or ordinary keys. A shareable export must still be reviewed by a
+person before it is posted.
+
+With `--private` the report is the full local evidence: errors as recorded,
+typed text, and the capture names (not the files). It says at the top that it
+is not for sharing.
 
 ## Upgrading older audits
 

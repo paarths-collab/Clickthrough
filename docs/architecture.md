@@ -103,7 +103,7 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
 | `scripts/ct-approve.py` | Records who approved case expectations or the plan, and pins a hash that `ct-check.py` compares on every run. |
 | `scripts/ct-guard.py` | Lists protected paths changed relative to a trusted base revision. The CI template's `protected-paths` job runs the base revision's copy. |
 | `scripts/ct_core.py` (`redact`) | Redacts credential-like keys and values in receipts and exports. |
-| `scripts/ct.py export` | Writes a redacted copy of a text or JSON file to a new path, or (`--from-browser-run`) a Markdown summary of a quick-check run. Binary files are refused, except blurred videos with `--include-blurred-video` ([video](video.md)). |
+| `scripts/ct.py export` | Writes a shareable copy (the default: local paths, user and machine names, environment values, credentials, typed text, URL parameter values and emails removed, and what was removed listed) or, with `--private`, the full local copy of a text or JSON file to a new path, or (`--from-browser-run`) a Markdown summary of a quick-check run. Binary files and captures are refused, except blurred videos with `--include-blurred-video` ([video](video.md)); existing files are never overwritten. |
 | `scripts/ct-install.py`, `install.sh` | Validate instruction markers, back up replaced files and roll back on error. |
 | `skills/ct-security/SKILL.md` | Tests what each user, key and agent can do that it must not. |
 
