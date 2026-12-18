@@ -25,7 +25,7 @@ from test_ct_mcp import Session, build_project, commit_everything, read_soon, tr
 import ct_mcp_extra  # noqa: E402
 
 PROVE_TOOLS = ['check_outcome', 'ready_check', 'rerun_affected', 'run_cancel', 'run_journey', 'run_status']
-READ_TOOLS = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status']
+READ_TOOLS = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_issue_draft', 'ct_resume', 'ct_reviews', 'ct_status']
 
 
 def prove_config(root, extra=''):

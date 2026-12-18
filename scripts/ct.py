@@ -2049,6 +2049,17 @@ REPORT_SIZES = {
 }
 
 
+def shareable_cleaner(root, captures=(), keys=(), patterns=()):
+    """The shareable-text cleaner of `ct.py export --from-browser-run` (Shareable.text), also used by
+    `clickthrough issue` (ct-issue.py): returns clean(value, paths=True, keep=()), which removes the named capture
+    files, local paths, credentials and the other SHAREABLE_CLASSES (keys and patterns are the caller's own)."""
+    share = Shareable(root, (), keys, patterns, captures)
+
+    def clean(value, paths=True, keep=()):
+        return share.text(value, paths=paths, keep=keep)
+    return clean
+
+
 def export_browser_run(root, args):
     """A Markdown summary of a quick-check result: statuses, steps and counts. Shareable (the default): captures
     withheld and everything in SHAREABLE_CLASSES removed. --private: the full local evidence, for the owner only."""
@@ -2110,17 +2121,6 @@ def export_browser_run(root, args):
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
     share = None if args.private else Shareable(root, [v for f in flows for v in typed_values(f.get('steps'))],
                                                 keys, patterns, captures)
-
-    def routes(steps):
-        """The /routes a journey's configured steps open or expect: pages of the product, not files."""
-        found = set()
-        for step in steps if isinstance(steps, list) else []:
-            if isinstance(step, dict):
-                for key in ('path', 'redirect_to'):
-                    if isinstance(step.get(key), str) and step[key].startswith('/') and not step[key].startswith('//'):
-                        found.add(step[key])
-                found |= routes(step.get('steps'))
-        return found
 
     def clean(value, paths=True, keep=()):
         """Text for the report: shareable (paths=False for a configured step, keep for the journey's own routes),

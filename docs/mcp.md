@@ -182,6 +182,7 @@ capped in size (see [Notes](#notes-on-results)).
 | `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Run these first; the gate still requires every flow rerun on the changed product. `exit_code` 0 or 3. |
 | `ct_history` | `flow_id` (string, optional) | `ct-history.py flows --json`: receipts and a stability label per flow (passing, flaky, regressed and so on). |
 | `ct_reviews` | `run_id` (string, optional) | `ct-review.py status --json`: review records and findings with their state (open, resolved, accepted) for a run; the current run by default. |
+| `ct_issue_draft` | `run_id` (string, required), `flow_id` (string, optional), `step` (integer, optional) | `ct-issue.py --json`: the title and sections of a draft GitHub issue for a failing receipt of the run, with this machine's folders and known credential shapes masked. Draft only: it never posts or saves. Posting is a person's `clickthrough issue RUN --post` ([github-issue.md](github-issue.md)). |
 
 The tools wrap the existing scripts; none adds logic of its own beyond
 `blocking_reasons`, which only restates what the checker reported. Together they
@@ -189,7 +190,8 @@ answer "what should I do next": `ct_check` says whether it is READY and why not
 (unapproved P0 expectations, plan approval, open review findings, flows that
 have not passed, open critical or high bugs), `ct_affected` which flows a diff
 touches (to run first: the gate still requires every flow rerun on the changed
-product), `ct_history` which flows are flaky, `ct_reviews` what a reviewer found.
+product), `ct_history` which flows are flaky, `ct_reviews` what a reviewer found,
+`ct_issue_draft` a bug report a person can post.
 Running a flow is a CLI action (`ct.py run`) so a person can see it.
 
 ### Notes on results
@@ -274,7 +276,8 @@ turns on, and its limits):
 
 ## Verified with Claude Code
 
-Claude Code 2.1.337 started the server over stdio and called all eight tools.
+Claude Code 2.1.337 started the server over stdio and called all eight tools it
+had then (`ct_issue_draft` came later and was not part of that check).
 Their results matched the same commands run through the CLI, and checksums of
 the project files taken before and after showed that nothing was written.
 
