@@ -206,9 +206,45 @@ def import_problem(root, relative):
     return None
 
 
+# What `clickthrough live check` writes (docs/live-checks.md): checks of a deployed site with recorded consent.
+# A live check is never journey evidence: a receipt, an artifact, observations or a capture under it is refused
+# wherever evidence is read or recorded, and its screenshots carry a PNG text chunk that marks them wherever
+# they are copied (capture_problem).
+LIVE_DIR = '.clickthrough/live'
+LIVE_PNG_MARK = b'clickthrough\0live check'
+
+
+def live_problem(root, relative):
+    """An error message when a project-relative path lies under .clickthrough/live/, else None."""
+    if not isinstance(relative, str) or not relative:
+        return None
+    try:
+        resolved = (Path(root) / relative).resolve()
+        live = (Path(root) / LIVE_DIR).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == live or resolved.is_relative_to(live):
+        return (f'{relative} is under {LIVE_DIR}/, which holds live checks of a deployed site; a live check is never '
+                'journey evidence. Prove the flow with ct.py run')
+    return None
+
+
 def not_evidence_problem(root, relative):
-    """explore_problem or import_problem: why a path can never be evidence, or None."""
-    return explore_problem(root, relative) or import_problem(root, relative)
+    """Why a path can never be evidence (exploration, an imported session or a live check), or None."""
+    return explore_problem(root, relative) or import_problem(root, relative) or live_problem(root, relative)
+
+
+def png_live_mark(head):
+    """True when PNG bytes carry the live check text chunk before their first image data."""
+    at = 8
+    while at + 8 <= len(head):
+        length, kind = int.from_bytes(head[at:at + 4], 'big'), head[at + 4:at + 8]
+        if kind == b'IDAT':
+            return False
+        if kind == b'tEXt' and head[at + 8:at + 8 + length] == LIVE_PNG_MARK:
+            return True
+        at += 12 + length
+    return False
 
 
 def local_file(root, relative, nonempty=True):
@@ -2304,8 +2340,12 @@ def capture_problem(root, run_id, relative):
             return f'{relative}: captures must be saved under .clickthrough/runs/{run_id}/'
         with open(path, 'rb') as stream:
             head = stream.read(12)
+            if suffix == '.png':
+                head += stream.read(65536)
     except (OSError, ValueError) as exc:
         return f'{relative}: {exc}'
+    if suffix == '.png' and png_live_mark(head):
+        return f'{relative}: a live check screenshot (docs/live-checks.md); a live check is never journey evidence'
     ok = {'.png': head.startswith(b'\x89PNG\r\n\x1a\n'),
           '.jpg': head.startswith(b'\xff\xd8\xff'), '.jpeg': head.startswith(b'\xff\xd8\xff'),
           '.gif': head[:6] in (b'GIF87a', b'GIF89a'),

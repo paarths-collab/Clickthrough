@@ -98,6 +98,33 @@ are never kept and query values are redacted. Drafts never count: copied into
 artifact under `.clickthrough/imports/` is refused as evidence. `link` records the
 Clickthrough run (an executed receipt, after the import) that reproduced it.
 
+Read-only live checks with recorded consent ([docs/live-checks.md](docs/live-checks.md)).
+`clickthrough live consent --origin URL --by NAME --scope read-only --expires DATE`
+writes a hashed record to `.clickthrough/live/consent.yaml`; `clickthrough live
+check --origin URL` runs only with an unexpired, unedited record for that exact
+origin, and otherwise refuses before any request. It loads the given pages in
+Chromium and reports page loads, console and page errors, failed requests,
+axe-core accessibility and same-origin broken links (HEAD, then GET), respecting
+robots.txt and spacing its own requests (`--interval`, a longer Crawl-delay
+wins). Read-only is enforced in the browser: every request that is not GET or
+HEAD, every form submission, navigations the page starts, WebSockets (from
+workers too, through an added connection policy), SharedWorkers and
+`fetchLater()` (whose requests Chromium does not route) are blocked and recorded;
+so are beacons and keepalive `fetch()` writes, which Chromium can send past routing
+while a page is being left. A second, browser-wide layer stops any write that still
+gets past routing at the network level, and the check then exits 1 (a CORS preflight
+is answered in the browser and is not a write). A redirect of a
+checked page is followed only on the origin, and never when its Location has a
+backslash, a user name or a control character; the URL the browser resolved is
+checked against the origin before it is requested.
+A site that is down (robots.txt unreadable), a page that ends away from the
+origin (a redirect, a script or meta refresh navigating at once) or a run that
+loads no page exits 1, never "no problems found". Optional screenshots mask the same sensitive elements as
+the browser run. Results are labelled "live check" and never count toward READY:
+the gate now refuses a receipt or artifact under `.clickthrough/live/`, `ct.py
+run` and `ct.py record` refuse files there, and a live check screenshot copied
+into a run folder is refused as a capture. Tested against a local server only.
+
 ## 2.0.0 (unreleased)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted

@@ -333,8 +333,8 @@ def preflight(root, registry, args):
         raise ValueError(f'flow {args.flow} is declared for target {declared} in .clickthrough/flows.yaml, not {args.target}; '
                          f'nothing was run and no receipt was written. Either {where}, or, if it is meant to be '
                          f'tested on {args.target}, change its target: there first')
-    # Exploration by the MCP explore tools (docs/one-mcp.md) and imported session recordings (docs/import.md) are
-    # never evidence, whatever file they left.
+    # Exploration by the MCP explore tools (docs/one-mcp.md), imported session recordings (docs/import.md) and
+    # live checks (docs/live-checks.md) are never evidence, whatever file they left.
     for path in [*getattr(args, 'artifact', []), *([args.observations] if getattr(args, 'observations', None) else [])]:
         if not_evidence_problem(root, path):
             raise ValueError(not_evidence_problem(root, path) + '; nothing was run or recorded')
