@@ -104,6 +104,11 @@ python3 .clickthrough/bin/ct-inventory.py --runtime routes.json --json --out .cl
 
 The runtime JSON is either OpenAPI `paths`, or `{ "items": [{ "kind": "route",
 "what": "GET /orders", "where": "runtime:1" }] }`. No URLs are fetched.
+The HAR files of the runs (under `.clickthrough/runs/`) and any given with
+`--har FILE` add the endpoints they show as observed entry points, with the
+differences from the scan both ways; traffic that shows an entry point the saved
+inventory does not list makes it out of date
+([API from traffic](api-from-traffic.md)).
 Review scan diagnostics, mounted routes, dynamic registrations and the product's
 menus/docs. Then record the review with `ct-approve.py inventory --by WHO --notes
 WHAT`: it writes `inventory_review` in flows.yaml with the reviewer, date, notes
@@ -161,6 +166,12 @@ The test must write a nonempty JSON array to `CT_ASSERTIONS_FILE`:
 Generate these observations in the test from actual assertions, never from a
 prewritten success fixture. Use `CT_EVIDENCE_DIR` for screenshots, transcripts,
 traces or video. The runner captures command output and hashes the artifacts.
+When the command runs Playwright Test (`npx playwright test FILE` and the other
+forms below), `ct.py run` also adds a hook to the test's `NODE_OPTIONS` that
+records every browser context on video, with sensitive fields blurred while it
+is recorded, and writes a step timeline next to it in `CT_EVIDENCE_DIR`; the
+receipt hashes and links both ([video](video.md)). Whether the command is bound
+is decided from your shell's environment before the hook is added.
 
 ```bash
 python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
@@ -963,7 +974,12 @@ root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
 or a one-letter option such as `-I`, across spaces in folder names, and with a
 spaced file name of up to three words) as `<local path>`; the routes a journey's
 steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
-error and warnings, and credential patterns are masked as in any export. Review the derivative for personal data
+error and warnings, and credential patterns are masked as in any export. Videos
+are withheld like every capture. `--include-blurred-video` copies each journey's
+video and step timeline into a new `FILE-videos/` folder next to the Markdown
+and links them, but only a video whose hashed timeline confirms that sensitive
+fields were blurred at every step; any other is withheld with the reason
+([video](video.md)). Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

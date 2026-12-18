@@ -57,7 +57,10 @@ SECRET_NOTE = ('A value read from the environment (value_env) is typed into the 
                'configuration, step log, events or report. A Playwright trace would store it, so that actor\'s trace '
                'stops at the first such step: the trace file holds the steps before it, and the steps from it on are '
                'recorded by screenshots, video, events and the step log only. Screenshots and video can show the value '
-               'if the field displays it: password fields are masked by the browser, text fields are not.')
+               'if the field displays it: password fields are masked by the browser, text fields are not. A field that '
+               'matches a sensitive selector (password, email, card and one-time-code fields, data-ct-sensitive and '
+               'the sensitive_selectors of .clickthrough/config.yaml) is blurred in the video and masked in '
+               'screenshots: docs/video.md.')
 MAX_VIEWPORTS = 4
 FITS_SCRIPT = '() => ({content: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth})'
 # Playwright refuses in-memory uploads above 50 MB in total; larger files need a fixture path.
@@ -102,6 +105,660 @@ AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result do
 MAX_DENIAL_BODY = 2 * 1024 * 1024
 # Statuses of a page's own fetch/XHR calls that are part of a correct denial (a single-page app asking its API).
 API_DENIAL_STATUSES = (401, 403, 404)
+
+
+# Video and screenshot privacy (docs/video.md). Before each step a style sheet that blurs these elements is put in
+# every actor's page, and a script added to the browser context puts it in every new document (frames too) as soon
+# as it starts, so the recording is blurred while it is made, never afterwards. Screenshots mask the same elements.
+# A project adds CSS selectors under sensitive_selectors in .clickthrough/config.yaml.
+# [data-ct-was-password] is set by the blur script on a field that was a password field and is not any more (a
+# show-password button), so its text stays blurred. '[data-ct-sensitive] *' covers what is inside a marked element;
+# for one that has no box of its own (display: contents), which a filter on the element itself would not reach, the
+# blur script also marks it (data-ct-boxless) and the boxes that paint what it shows, its shadow root and slots
+# included, or the element that holds its text (data-ct-blur-host).
+SENSITIVE_DEFAULTS = ('input[type="password" i]', 'input[type="email" i]', '[autocomplete*="cc-" i]',
+                      '[autocomplete~="email" i]', '[autocomplete~="one-time-code" i]', '[data-ct-sensitive]',
+                      '[data-ct-sensitive] *', '[data-ct-was-password]')
+SENSITIVE_CONFIG = '.clickthrough/config.yaml'
+SENSITIVE_KEYS = ('sensitive_selectors',)
+MAX_SENSITIVE = 50
+BLUR_STYLE = 'filter: blur(14px) !important;'
+TIMELINE = 'timeline.json'
+# The name of the function the blur script calls to tell the runner that the blur lapsed in a page (the sheet had
+# to be put back, or a sensitive element was found unblurred), with the page's time. The runner exposes it to every
+# page of the context, so a lapse is known even when the page navigates away before the next check.
+BLUR_REPORT = '__ctBlurReport'
+TIMELINE_NOTE = ('Offsets are milliseconds from the moment the actor\'s page was opened, which is when Playwright starts '
+                 'that video, measured on the runner\'s clock: expect them to be off by a few frames. A step\'s window '
+                 'runs from just before it starts to just after it ends, before its screenshot. "blurred" is true when '
+                 'the blur style was in the page and its shadow roots, every sensitive element found there was blurred '
+                 'before and after the step, and the page reported no lapse (the style removed and put back, an '
+                 'element seen unblurred, or a shadow root found late) since the check before. blur.final_check is '
+                 'true when the check of every page just before its context closed (the end of its video) passed and no '
+                 'lapse was reported after it. The result of each step comes from the step log; '
+                 'the video and this file are evidence of what the browser showed, never a result of their own.')
+# One function for both uses: the context's init script (every new document), and the call before and after each
+# step, which also reports selectors the browser cannot read and sensitive elements that are not blurred.
+# Run as the init script it keeps the style in place for the life of the document: a page that replaces its own
+# style sheets (document.adoptedStyleSheets = [...], as Lit and theme code do) keeps the blur sheet, every shadow
+# root the page attaches gets it too, a field that stops being a password field is marked, a subtree the page inserts
+# and the whole page before each frame are searched for open shadow roots (declarative ones, setHTMLUnsafe), a
+# sensitive element with no box (display: contents) has what it paints (shadow root and slots too) blurred through the
+# boxes that paint it, and before
+# each frame the sheet is put back if it was removed some other way; that is reported as a lapse, never hidden, and
+# so is a shadow root that only the check before or after a step finds.
+BLUR_SCRIPT = r'''(args) => {
+  const key = Symbol.for('clickthrough.sensitive-blur');
+  const report = (kind, detail) => {
+    try {
+      const send = window[args.report];
+      if (typeof send === 'function') send(Object.assign({kind, at: Date.now()}, detail || {}));
+    } catch (error) {}
+  };
+  let state = document[key];
+  const fresh = !state;
+  if (fresh) {
+    const invalid = [];
+    for (const selector of args.selectors) {
+      try { document.querySelector(selector); } catch (error) { invalid.push(selector); }
+    }
+    const valid = args.selectors.filter(s => !invalid.includes(s));
+    const sheet = new CSSStyleSheet();
+    // [data-ct-boxless] * and [data-ct-blur-host]: what a sensitive element with no box of its own (display:
+    // contents) shows, which a filter on the element itself never reaches (see boxless below).
+    sheet.replaceSync([...valid, '[data-ct-boxless] *', '[data-ct-blur-host]']
+      .map(s => s + ' { ' + args.style + ' }').join('\n'));
+    const radius = /blur\(\s*([\d.]+)px/.exec(args.style);
+    state = {sheet, invalid, valid, roots: [], known: new WeakSet(), restored: 0, unblurred: 0, last: 0, ready: false,
+             radius: radius ? Number(radius[1]) : 1, hosts: new Set(), closed: new WeakMap()};
+    Object.defineProperty(document, key, {value: state});
+  }
+  const holder = (root) => (root.nodeType === 9 ? root : root.ownerDocument);
+  const watch = (root) => {
+    // A field that was a password field stays blurred after a show-password button makes it a text field. And a
+    // subtree the page inserts is searched for shadow roots it already holds (setHTMLUnsafe, a parsed declarative
+    // shadow root), in the microtask after the insertion, so before the next frame is painted.
+    new MutationObserver((records) => {
+      let changed = false;
+      for (const record of records) {
+        if (record.type === 'childList') {
+          for (const node of record.addedNodes) reach(node);
+          changed = true;
+        } else if (record.attributeName !== 'type') {
+          changed = true;
+        } else if (String(record.oldValue).toLowerCase() === 'password' && record.target.setAttribute) {
+          record.target.setAttribute('data-ct-was-password', '');
+        }
+      }
+      // An element inserted, or a class or style changed, can leave a sensitive element without a box: its text
+      // gets a blurred box before the next frame is painted.
+      if (changed) boxless();
+    }).observe(root, {attributes: true, attributeFilter: ['type', 'class', 'style'], attributeOldValue: true,
+                      childList: true, subtree: true});
+  };
+  const adopt = (root) => {
+    if (!state.known.has(root)) {
+      state.known.add(root);
+      state.roots.push(root);
+      try { watch(root); } catch (error) {}
+    }
+    if (root.adoptedStyleSheets.includes(state.sheet)) return 0;
+    root.adoptedStyleSheets = [...root.adoptedStyleSheets, state.sheet];
+    return 1;
+  };
+  // Every open shadow root in node and below it (nested ones too) gets the sheet; returns how many were new.
+  const reach = (node) => {
+    let added = 0;
+    if (!node || (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11)) return added;
+    const queue = [node];
+    while (queue.length) {
+      const current = queue.pop();
+      const elements = current.nodeType === 1 ? [current, ...current.querySelectorAll('*')] : current.querySelectorAll('*');
+      for (const element of elements) {
+        const shadow = element.shadowRoot;
+        if (shadow && !state.known.has(shadow)) {
+          adopt(shadow);
+          added += 1;
+          queue.push(shadow);
+        }
+      }
+    }
+    return added;
+  };
+  // Run in every frame before it is painted, so a shadow root no insertion announced (a declarative shadow root the
+  // parser attaches while the page streams in) is blurred before it is ever shown.
+  const discover = () => {
+    let added = 0;
+    for (let i = 0; i < state.roots.length; i += 1) added += reach(state.roots[i]);
+    return added;
+  };
+  const live = (root) => root.nodeType === 9 || !!(root.host && root.host.isConnected);
+  // Blurred at least as much as the blur style asks (a page rule of blur(0px) does not count).
+  const strong = (filter) => {
+    let most = -1;
+    for (const match of String(filter).matchAll(/blur\(\s*([\d.]+)px/g)) most = Math.max(most, Number(match[1]));
+    return most >= state.radius;
+  };
+  const contents = (element) => getComputedStyle(element).display === 'contents';
+  // The flat tree (what is painted where): a shadow host shows its shadow root (an open one, or a closed one the
+  // page attached after this script ran), not its own children; a slot shows the nodes assigned to it, or its own
+  // children when none are; an assigned node is painted in its slot.
+  const shadowOf = (element) => element.shadowRoot || state.closed.get(element) || null;
+  const flatChildren = (element) => {
+    const shadow = shadowOf(element);
+    if (shadow) return shadow.childNodes;
+    if (element.localName === 'slot' && typeof element.assignedNodes === 'function') {
+      const assigned = element.assignedNodes();
+      if (assigned.length) return assigned;
+    }
+    return element.childNodes;
+  };
+  const flatParent = (node) => node.assignedSlot || node.parentElement || (node.parentNode && node.parentNode.host) || null;
+  // The nearest element that has a box and paints element's content (across slots and shadow roots), or null.
+  const boxOf = (element) => {
+    let node = element;
+    for (;;) {
+      node = flatParent(node);
+      if (!node || !contents(node)) return node;
+    }
+  };
+  const generated = (element) => ['::before', '::after'].some((pseudo) => {
+    const content = getComputedStyle(element, pseudo).content;
+    return !!content && content !== 'none' && content !== 'normal' && content !== '""' && content !== "''";
+  });
+  // What a sensitive element with no box of its own (display: contents) paints, walked through the flat tree:
+  // boxes, the elements that have a box and are painted right in it (through display: contents elements, slots and
+  // shadow roots), each of which a filter on it blurs whole; and text, whether text (also ::before / ::after
+  // content) or anything this script cannot see into (a custom element without a shadow root it knows: it may hold
+  // a closed one the page's HTML declared) is painted right in it, so that only a filter on the nearest element that
+  // has a box (boxOf) blurs it.
+  const paints = (element) => {
+    const boxes = [];
+    let text = false;
+    const seen = new Set();
+    const walk = (node) => {
+      if (seen.has(node)) return;
+      seen.add(node);
+      if (generated(node)) text = true;
+      if (!shadowOf(node) && node.localName.includes('-')) text = true;
+      for (const child of flatChildren(node)) {
+        if (child.nodeType === 3) {
+          if (child.data.trim()) text = true;
+        } else if (child.nodeType === 1) {
+          if (contents(child)) walk(child);
+          else boxes.push(child);
+        }
+      }
+    };
+    walk(element);
+    return {boxes, text};
+  };
+  // A sensitive element with display: contents has no box, so a filter on it has no effect. What it paints is
+  // blurred all the same: each box in it is marked [data-ct-blur-host] (blurred whole, in whatever tree it is: a
+  // shadow root, or the light tree a slot shows), and so is the nearest element that has a box when text is painted
+  // right in it. It is marked data-ct-boxless too. Returns how many marks are new.
+  const boxless = () => {
+    let added = 0;
+    const hosts = new Set();
+    const selector = state.valid.join(', ');
+    if (!selector) return added;
+    try {
+      for (const root of state.roots) {
+        if (!live(root)) continue;
+        for (const element of root.querySelectorAll(selector)) {
+          if (!contents(element)) continue;
+          if (!element.hasAttribute('data-ct-boxless')) {
+            element.setAttribute('data-ct-boxless', '');
+            added += 1;
+          }
+          const {boxes, text} = paints(element);
+          for (const box of boxes) hosts.add(box);
+          const host = text && boxOf(element);
+          if (host) hosts.add(host);
+        }
+      }
+    } catch (error) {
+      return added;
+    }
+    for (const host of hosts) {
+      if (!host.hasAttribute('data-ct-blur-host')) {
+        host.setAttribute('data-ct-blur-host', '');
+        added += 1;
+      }
+    }
+    for (const host of state.hosts) {
+      if (!hosts.has(host)) host.removeAttribute('data-ct-blur-host');
+    }
+    state.hosts = hosts;
+    return added;
+  };
+  // Whether what element paints is blurred: its own filter, or for an element with no box, that of each box it
+  // paints and, when it paints text, of the nearest element with a box (none: not blurred).
+  const covered = (element) => {
+    if (!contents(element)) return strong(getComputedStyle(element).filter);
+    const {boxes, text} = paints(element);
+    if (!boxes.every((box) => strong(getComputedStyle(box).filter))) return false;
+    if (!text) return true;
+    const host = boxOf(element);
+    return !!host && strong(getComputedStyle(host).filter);
+  };
+  const count = () => {
+    let found = 0, unblurred = 0;
+    for (const root of state.roots) {
+      if (!live(root)) continue;
+      for (const selector of state.valid) {
+        for (const element of root.querySelectorAll(selector)) {
+          found += 1;
+          if (!covered(element)) unblurred += 1;
+        }
+      }
+    }
+    return {found, unblurred};
+  };
+  const ensure = () => {
+    let missing = 0;
+    for (const root of state.roots) {
+      try { missing += adopt(root); } catch (error) {}
+    }
+    return missing;
+  };
+  if (fresh) {
+    adopt(document);
+    for (const proto of [Document.prototype, ShadowRoot.prototype]) {
+      const own = Object.getOwnPropertyDescriptor(proto, 'adoptedStyleSheets');
+      if (!own || !own.set || own.set[key]) continue;
+      const set = function (sheets) {
+        const mine = holder(this) && holder(this)[key];
+        let list = Array.from(sheets);
+        if (mine && mine.roots.includes(this) && !list.includes(mine.sheet)) list = [...list, mine.sheet];
+        return own.set.call(this, list);
+      };
+      set[key] = true;
+      Object.defineProperty(proto, 'adoptedStyleSheets', Object.assign({}, own, {set}));
+    }
+    const attach = Element.prototype.attachShadow;
+    if (attach && !attach[key]) {
+      const attachShadow = function (...rest) {
+        const root = attach.apply(this, rest);
+        const mine = holder(root) && holder(root)[key];
+        if (mine === state) {
+          state.closed.set(this, root);
+          try { adopt(root); } catch (error) {}
+        }
+        return root;
+      };
+      attachShadow[key] = true;
+      Element.prototype.attachShadow = attachShadow;
+    }
+    const tick = (now) => {
+      try {
+        discover();
+        boxless();
+        const missing = ensure();
+        if (missing) {
+          state.restored += missing;
+          report('restored', {count: missing});
+        }
+        if (!state.ready) {
+          state.ready = true;
+          report('ready');
+        }
+        if (now - state.last > 200) {
+          state.last = now;
+          const seen = count().unblurred;
+          if (seen && seen !== state.unblurred) report('unblurred', {count: seen});
+          state.unblurred = seen;
+        }
+      } catch (error) {}
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  if (!args.check) return {invalid: state.invalid, found: 0, unblurred: 0, restored: state.restored};
+  const finish = () => {
+    let restored = state.restored;
+    const missing = ensure();
+    if (missing && !fresh) {
+      state.restored += missing;
+      restored = state.restored;
+      report('restored', {count: missing});
+    }
+    // A shadow root found only now was missed by the check in each frame, so it may have been painted unblurred:
+    // a lapse, reported and never hidden.
+    const late = discover() + boxless();
+    if (late && !fresh) {
+      state.restored += late;
+      restored = state.restored;
+      report('late', {count: late});
+    }
+    // A document the init script never reached was not blurred until now (about:blank holds nothing to blur).
+    if (fresh && document.URL !== 'about:blank') restored += 1;
+    const {found, unblurred} = count();
+    return {invalid: state.invalid, found, unblurred, restored};
+  };
+  if (fresh) return finish();
+  // Wait for the next frame (at most 100 ms), whose check runs first: what is new since is then really late.
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      try { resolve(finish()); } catch (error) { reject(error); }
+    };
+    requestAnimationFrame(go);
+    setTimeout(go, 100);
+  });
+}'''
+
+
+def check_selectors(values, where):
+    """The extra sensitive selectors as a list of strings, or ValueError naming where they came from. They go into a
+    style sheet as CSS selectors, so text that could end a rule is refused."""
+    if not isinstance(values, list) or len(values) > MAX_SENSITIVE or not all(
+            isinstance(v, str) and v.strip() and len(v) <= 500 for v in values):
+        raise ValueError(f'{where}: sensitive_selectors must be a list of at most {MAX_SENSITIVE} CSS selectors (strings '
+                         'of at most 500 characters)')
+    for value in values:
+        if any(mark in value for mark in ('{', '}', ';', '/*', '<')):
+            raise ValueError(f'{where}: sensitive selector {value!r} is not a CSS selector (it contains {{, }}, ;, /* or <)')
+    return [v.strip() for v in values]
+
+
+def sensitive_config(root):
+    """The extra selectors listed in .clickthrough/config.yaml (none when the file is absent)."""
+    path = Path(root) / SENSITIVE_CONFIG
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding='utf-8')
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    try:
+        data = yaml.safe_load(text) if yaml else json.loads(text)    # JSON is YAML: readable without PyYAML
+    except ValueError as exc:
+        raise ValueError(f'{SENSITIVE_CONFIG} could not be read: {exc}'
+                         + ('' if yaml else ' (without PyYAML only JSON can be read: python3 -m pip install PyYAML)'))
+    except Exception as exc:
+        raise ValueError(f'{SENSITIVE_CONFIG} is not valid YAML: {exc}')
+    if data is None:
+        return []
+    if not isinstance(data, dict):
+        raise ValueError(f'{SENSITIVE_CONFIG} must be a mapping, such as sensitive_selectors: ["#account-number"]')
+    unknown = sorted(str(k) for k in data if k not in SENSITIVE_KEYS)
+    if unknown:
+        raise ValueError(f'{SENSITIVE_CONFIG}: unknown key {unknown[0]!r}; the keys it takes are: ' + ', '.join(SENSITIVE_KEYS))
+    return check_selectors(data.get('sensitive_selectors', []), SENSITIVE_CONFIG)
+
+
+def sensitive_selectors(extra=()):
+    """The defaults, then the project's own, each once."""
+    return list(dict.fromkeys([*SENSITIVE_DEFAULTS, *extra]))
+
+
+def blur_args(selectors, check):
+    return {'selectors': list(selectors), 'style': BLUR_STYLE, 'check': check, 'report': BLUR_REPORT}
+
+
+def blur_init_script(selectors):
+    return f'({BLUR_SCRIPT})({json.dumps(blur_args(selectors, False))});'
+
+
+def apply_blur(page, selectors):
+    """Put the blur style back in the page if it is missing, and say whether every sensitive element there (and in
+    its shadow roots) is blurred. Returns (blurred, found, invalid selectors); blurred is False whenever the page could
+    not be asked, and when the style had to be put back in this document at any time (the page went without it)."""
+    for attempt in (1, 2):
+        try:
+            answer = page.evaluate(BLUR_SCRIPT, blur_args(selectors, True))
+            blurred = not answer['unblurred'] and not answer['invalid'] and not answer.get('restored', 1)
+            return blurred, answer['found'], answer['invalid']
+        except Exception:
+            if attempt == 2:
+                return False, 0, []
+            try:
+                page.wait_for_load_state('domcontentloaded')    # a navigation was under way
+            except Exception:
+                return False, 0, []
+
+
+def blur_all(actors, selectors):
+    """(every actor's page is blurred, sensitive elements found in them)."""
+    blurred, found = True, 0
+    for _, page in actors.values():
+        ok, count, _ = apply_blur(page, selectors)
+        blurred, found = blurred and ok, found + count
+    return blurred, found
+
+
+def mask_locators(page, selectors):
+    """The screenshot mask: the same elements the video blurs."""
+    return [page.locator(selector) for selector in selectors]
+
+
+MASK_ATTEMPTS = 5
+
+
+def masked_screenshot(page, path, selectors):
+    """A full-page screenshot with the sensitive elements masked. Finding them fails while a frame is navigating
+    (a click that opens a page that redirects again), so the page is given time to settle, a few times; a screenshot
+    is never taken without the mask."""
+    for attempt in range(1, MASK_ATTEMPTS + 1):
+        try:
+            return page.screenshot(path=path, full_page=True, mask=mask_locators(page, selectors))
+        except Exception as exc:
+            if 'navigation' not in str(exc).lower() or attempt == MASK_ATTEMPTS:
+                raise
+            try:
+                page.wait_for_load_state('load')
+                page.wait_for_timeout(100 * attempt)
+            except Exception:
+                pass
+
+
+class VideoTimeline:
+    """Where each step of a journey is in its videos (one per actor), with its action and result. Written to
+    timeline.json next to the videos and hashed with the other evidence, so an edit shows."""
+
+    def __init__(self, selectors):
+        self.selectors, self.opened, self.windows = list(selectors), {}, {}
+        self.lapses, self.counted = [], 0
+        self.final = None
+
+    def video_started(self, actor):
+        self.opened[actor] = time.monotonic()
+
+    def report(self, actor, message):
+        """What the blur script in an actor's page reports (BLUR_REPORT): a lapse is kept, whatever page sent it."""
+        if isinstance(message, dict) and message.get('kind') in ('restored', 'unblurred', 'late'):
+            self.lapses.append({'actor': actor, 'kind': message['kind']})
+
+    def lapsed(self):
+        """Whether a page reported a lapse since the last check (each check before or after a step asks once)."""
+        new, self.counted = len(self.lapses) > self.counted, len(self.lapses)
+        return new
+
+    def begin(self, step, blurred):
+        self.windows[step] = {'start': time.monotonic(), 'blurred': blurred and not self.lapsed(), 'found': 0}
+
+    def end(self, step, blurred, found=0):
+        window = self.windows.get(step)
+        if window is not None and 'end' not in window:
+            window.update(end=time.monotonic(), blurred=window['blurred'] and blurred and not self.lapsed(), found=found)
+
+    def close(self, blurred):
+        """The check of every page just before the videos end (after the last screenshot and the trace, before the
+        contexts close): it covers what was recorded after the last step's check."""
+        self.final = blurred and not self.lapsed()
+
+    def confirmed_to_end(self):
+        """Whether the blur is confirmed up to the end of the videos: the check at the end passed and no page
+        reported a lapse after it (a lapse while the contexts closed belongs to no step)."""
+        return self.final is True and len(self.lapses) == self.counted
+
+    def document(self, flow_id, videos, log):
+        """videos: {actor: file name in the journey folder}. log: the journey's step log, whose status is the result."""
+        steps = []
+        for entry in log:
+            item = {'step': entry['step'], 'action': entry['action'], 'actor': entry['actor'], 'result': entry['status']}
+            window = self.windows.get(entry['step'])
+            if window is not None:
+                end = window.get('end', window['start'])
+                item.update(blurred=window['blurred'], sensitive_elements=window['found'],
+                            video={actor: {'start_ms': max(0, round((window['start'] - self.opened[actor]) * 1000)),
+                                           'end_ms': max(0, round((end - self.opened[actor]) * 1000))}
+                                   for actor in videos if actor in self.opened})
+            steps.append(item)
+        return {'version': 1, 'flow': flow_id, 'videos': videos, 'note': TIMELINE_NOTE,
+                'blur': {'selectors': self.selectors, 'style': BLUR_STYLE, 'screenshot_mask': True,
+                         'lapses': len(self.lapses), 'final_check': self.confirmed_to_end()}, 'steps': steps}
+
+
+# Playwright Test runs that ct.py run starts (docs/video.md): ct.py run writes this script next to the attempt's
+# evidence and loads it into every Node process of the test with NODE_OPTIONS=--require. It does nothing until
+# Playwright's own library (playwright-core) is loaded; then, through the hooks Playwright Test itself uses for its
+# fixtures, every browser context the test opens records a video into CT_EVIDENCE_DIR/playwright-video/, gets the
+# same blur script as the quick check before its first page, and when it closes, a timeline.json next to its videos
+# places each browser action (page.goto, locator.fill, ...) in them. Action names only, never their arguments.
+PLAYWRIGHT_HOOK = r'''"use strict";
+// Clickthrough video hook (docs/video.md). Written by ct.py run for one attempt; loaded with NODE_OPTIONS=--require.
+(() => {
+  const evidence = process.env.CT_EVIDENCE_DIR;
+  if (!evidence) return;
+  const fs = require("fs");
+  const path = require("path");
+  const Module = require("module");
+  const SPEC = __SPEC__;
+  const STEP_TYPES = new Set(["Frame", "Page", "ElementHandle"]);
+  const seen = new WeakSet();
+  const load = Module._load;
+  Module._load = function (request) {
+    const result = load.apply(this, arguments);
+    try {
+      if (request === "playwright-core" && result && !seen.has(result) && result._instrumentation &&
+          typeof result._instrumentation.addListener === "function") {
+        seen.add(result);
+        install(result._instrumentation);
+      }
+    } catch (error) {}
+    return result;
+  };
+
+  function mine(zone) {
+    return !!(zone && zone.frames && zone.frames[0] && zone.frames[0].file === __filename);
+  }
+
+  function install(instrumentation) {
+    const open = new Set();
+    instrumentation.addListener({
+      runBeforeCreateBrowserContext: async (options) => {
+        const base = path.join(evidence, "playwright-video");
+        fs.mkdirSync(base, {recursive: true});
+        const dir = fs.mkdtempSync(path.join(base, "context-"));
+        options.recordVideo = Object.assign({}, options.recordVideo || {}, {dir});
+      },
+      runAfterCreateBrowserContext: async (context) => {
+        const state = {context, pages: [], steps: [], lapses: 0, ready: 0, installed: false};
+        open.add(state);
+        try {
+          await context.exposeBinding(SPEC.report, (source, message) => {
+            if (message && (message.kind === "restored" || message.kind === "unblurred" || message.kind === "late")) state.lapses += 1;
+            if (message && message.kind === "ready") state.ready += 1;
+          });
+          await context.addInitScript(SPEC.init);
+          state.installed = true;
+        } catch (error) {}
+        const opened = (page) => {
+          const video = page.video();
+          const file = video ? video.path().catch(() => null) : Promise.resolve(null);
+          state.pages.push({page, opened: Date.now(), file});
+        };
+        context.pages().forEach(opened);
+        context.on("page", opened);
+      },
+      runBeforeCloseBrowserContext: async (context) => {
+        const state = [...open].find((s) => s.context === context);
+        if (!state) return;
+        open.delete(state);
+        let final = state.installed, found = 0;
+        for (const entry of state.pages) {
+          if (entry.page.isClosed()) continue;
+          try {
+            // A page that does not answer (a busy script) must not hold up the test's teardown: unconfirmed.
+            let timer;
+            const answer = await Promise.race([entry.page.evaluate(SPEC.check), new Promise((resolve, reject) => {
+              timer = setTimeout(() => reject(new Error("no answer")), 5000);
+            })]).finally(() => clearTimeout(timer));
+            found += answer.found;
+            if (answer.unblurred || answer.invalid.length || answer.restored) final = false;
+          } catch (error) {
+            final = false;
+          }
+        }
+        try { await write(state, final, found); } catch (error) {}
+      },
+      onApiCallBegin: (zone, channel) => {
+        if (!open.size || !channel || !STEP_TYPES.has(channel.type) || String(channel.method).startsWith("_") || mine(zone))
+          return;
+        const step = {action: String(zone.apiName || zone.title || channel.type + "." + channel.method),
+                      start: Date.now(), end: null, result: "not finished"};
+        zone.__clickthroughStep = step;
+        for (const state of open) state.steps.push(step);
+      },
+      onApiCallEnd: (zone) => {
+        const step = zone && zone.__clickthroughStep;
+        if (!step) return;
+        step.end = Date.now();
+        step.result = zone.error ? "failed" : "done";
+      },
+    });
+  }
+
+  async function write(state, final, found) {
+    const videos = {}, starts = {};
+    let folder = null;
+    for (const [index, entry] of state.pages.entries()) {
+      const file = await entry.file;
+      if (!file) continue;
+      const actor = "page-" + (index + 1);
+      folder = folder || path.dirname(file);
+      if (path.dirname(file) !== folder) continue;
+      videos[actor] = path.basename(file);
+      starts[actor] = entry.opened;
+    }
+    if (!folder) return;
+    const blurred = state.installed && state.ready > 0 && state.lapses === 0 && final;
+    const steps = state.steps.map((step, index) => {
+      const end = step.end === null ? Date.now() : step.end;
+      const video = {};
+      for (const [actor, opened] of Object.entries(starts)) {
+        if (end < opened) continue;
+        video[actor] = {start_ms: Math.max(0, step.start - opened), end_ms: Math.max(0, end - opened)};
+      }
+      return {step: index + 1, action: step.action, actor: "test", result: step.result, blurred, video};
+    });
+    const doc = {version: 1, flow: process.env.CT_FLOW_ID || null, runner: "playwright-test", videos, note: SPEC.note,
+                 blur: {selectors: SPEC.selectors, style: SPEC.style, screenshot_mask: false, lapses: state.lapses,
+                        final_check: final, sensitive_elements_at_end: found},
+                 steps};
+    fs.writeFileSync(path.join(folder, "timeline.json"), JSON.stringify(doc, null, 2));
+  }
+})();
+'''
+PLAYWRIGHT_NOTE = ('Written by the Clickthrough hook ct.py run loads into a Playwright test (docs/video.md). Each step is '
+                   'one browser action the test made, in the order it began; offsets are milliseconds from the moment '
+                   'each page (and its video) was opened, on the test\'s clock. While several contexts are open, each '
+                   'action is placed in every one of them. "blurred" is true only when the blur script was added to '
+                   'the context, reported from its pages, reported no lapse, and the check when the context closed '
+                   'found every sensitive element blurred. The result of the run comes from the test and its exit '
+                   'code; the video and this file are evidence of what the browser showed, never a result of their own.')
+
+
+def playwright_hook(selectors):
+    """The text of the hook ct.py run loads into a Playwright test run (PLAYWRIGHT_HOOK)."""
+    spec = {'init': blur_init_script(selectors), 'check': f'({BLUR_SCRIPT})({json.dumps(blur_args(selectors, True))})',
+            'selectors': list(selectors), 'style': BLUR_STYLE, 'report': BLUR_REPORT, 'note': PLAYWRIGHT_NOTE}
+    return PLAYWRIGHT_HOOK.replace('__SPEC__', json.dumps(spec))
 
 
 class Finding(Exception):
@@ -1300,9 +1957,11 @@ def save_report(out, report):
         + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p>' + (f'<p>Runner {esc(report["runner_sha256"][:12])}' + (f', image {esc(report.get("image"))} ({esc(str(report["image_id"])[:19])})' if report.get('image_id') else '') + '</p>' if report.get('runner_sha256') else '') + (f'<p>App isolation: {esc(report["isolation"])}. {esc(ISOLATION_NOTE.get(report["isolation"], ""))}</p>' if report.get('isolation') else '') + f'<p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
-def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
+def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None, selectors=SENSITIVE_DEFAULTS,
+               on_report=None):
     """A fresh browser context for one actor: own cookies, storage, clock, trace and video. The same origin rule
-    applies to every actor's context."""
+    applies to every actor's context. selectors: the sensitive elements blurred in every document the context opens.
+    on_report(actor, message): called with what the blur script in its pages reports (a lapse of the blur)."""
     options = {'viewport': flow.get('viewport', {'width': 1280, 'height': 800}), 'record_video_dir': str(folder),
                'service_workers': 'block'}
     if 'timezone' in flow:
@@ -1313,6 +1972,11 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
         options['storage_state'] = state     # a signed-in session, copied in memory; the context is still its own
     context = browser.new_context(**options)
     context.set_default_timeout(4000)
+    # Before the page exists, so the video never shows a document without the blur. The report function first, so
+    # the blur script in every document can say when the blur lapsed.
+    if on_report is not None:
+        context.expose_binding(BLUR_REPORT, lambda source, message: on_report(name, message))
+    context.add_init_script(blur_init_script(selectors))
     tag = {'actor': name} if 'actors' in flow else {}
     holder = {}
 
@@ -1551,10 +2215,12 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
 SETUP_FAILED = 'not checked: the journey could not be set up, so none of its steps ran'
 
 
-def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None, root=None):
+def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None, root=None,
+             selectors=None):
     """Run one journey. states: {session name: storage state} of the sessions signed in for this app process.
     results: the list the result joins (the report's flows unless this is a session sign-in). capture: called with
-    the storage state after a sign-in whose every step passed."""
+    the storage state after a sign-in whose every step passed. selectors: the sensitive elements blurred in the video
+    and masked in screenshots (default: SENSITIVE_DEFAULTS)."""
     multi = 'actors' in flow
     # Recorded before anything runs, so it must not read as a pass: it becomes one only once the journey is set up
     # and its steps are about to run. A crash in the setup leaves it not checked.
@@ -1582,11 +2248,21 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     trace_path = lambda name: folder / (f'trace-{name}.zip' if multi else 'trace.zip')
     actors, expected = {}, []
     memory = {'root': root or Path.cwd(), 'secrets': {}, 'trace_cut': {}, 'trace_path': trace_path}
+    selectors = sensitive_selectors(selectors or ())
+    timeline = VideoTimeline(selectors)
     try:
         folder.mkdir()
         for name in flow_actors(flow):
             actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
-                                      states[signed_in[name]] if name in signed_in else None)
+                                      states[signed_in[name]] if name in signed_in else None, selectors,
+                                      timeline.report)
+            timeline.video_started(name)
+        # A selector the browser cannot read would leave its elements unblurred and stop every screenshot: refused
+        # before any step runs, as a setup error.
+        invalid = apply_blur(next(iter(actors.values()))[1], selectors)[2]
+        if invalid:
+            raise ValueError(f'sensitive selector {invalid[0]!r} is not a CSS selector the browser can read; fix '
+                             f'sensitive_selectors in {SENSITIVE_CONFIG}')
     except Exception as exc:
         for context, _ in actors.values():
             context.close()
@@ -1601,12 +2277,15 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         for index, step in enumerate(flow['steps'], 1):
             faults.step, faults.action = index, step['action']
             faults.navigating = tuple(step_actors(flow, step)) if step['action'] in NAVIGATIONS else ()
+            timeline.begin(index, blur_all(actors, selectors)[0])
             try:
                 run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory)
             finally:
                 faults.navigating = ()
+            timeline.end(index, *blur_all(actors, selectors))
             for name in step_actors(flow, step):
-                actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
+                masked_screenshot(actors[name][1], str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')),
+                                  selectors)
             done = index
         for entry in expected:
             expect_status_events(faults.events, *entry)
@@ -1637,21 +2316,33 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         failed_at = index if index > done else None
         who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
         result['error'] = redact(f'Step {index}{who}: {exc}', memory['secrets'])
+        if failed_at:
+            timeline.end(index, *blur_all(actors, selectors))
         for name, (_, page) in actors.items():
             try:
-                page.screenshot(path=str(folder / (f'failure-{name}.png' if multi else 'failure.png')), full_page=True)
+                masked_screenshot(page, str(folder / (f'failure-{name}.png' if multi else 'failure.png')), selectors)
             except Exception:
                 pass   # the failure is already recorded; a missing screenshot is visible in the artifact list
     finally:
+        videos = {}
         for name, (context, page) in actors.items():
             if name in memory['trace_cut']:
                 context.tracing.stop()      # the part before the secret was saved when the trace was cut
             else:
                 context.tracing.stop(path=str(trace_path(name)))
+        # Each video goes on until its context closes: one more check of each page, just before its context closes,
+        # covers what the videos recorded after the last step's check (its screenshot, a failure screenshot, the
+        # trace being saved, another actor's context closing). A lapse reported while closing counts too.
+        final = True
+        for name, (context, page) in actors.items():
+            final = apply_blur(page, selectors)[0] and final
             video = page.video
             context.close()
             if multi and video:
                 Path(video.path()).rename(folder / f'video-{name}.webm')
+            if video:
+                videos[name] = f'video-{name}.webm' if multi else Path(video.path()).name
+        timeline.close(final)
         faults.resolve()
         result['faults'] = faults.summary()
         unchecked = write_denial_warnings(flow)
@@ -1671,11 +2362,22 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                     entry['trace'] = 'not recorded'
         (folder / 'events.json').write_text(json.dumps(redact(faults.events, memory['secrets']), indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
+        if videos:
+            unblurred = [w for w, window in sorted(timeline.windows.items()) if not window['blurred']]
+            if unblurred:
+                result.setdefault('warnings', []).append(
+                    f'Video: the blur of sensitive elements could not be confirmed at step {unblurred[0]}, so this '
+                    'journey\'s video is never included in a shared export (docs/video.md)')
+            elif not timeline.confirmed_to_end():
+                result.setdefault('warnings', []).append(
+                    'Video: the blur of sensitive elements could not be confirmed after the last step, up to the end '
+                    'of the video, so this journey\'s video is never included in a shared export (docs/video.md)')
+            (folder / TIMELINE).write_text(json.dumps(timeline.document(flow['id'], videos, result['step_log']), indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
         save_report(out, report)
 
 
-def sign_in(browser, expect, config, origin, out, report, axe_source, flows=None, tag=None, root=None):
+def sign_in(browser, expect, config, origin, out, report, axe_source, flows=None, tag=None, root=None, selectors=None):
     """Run each named sign-in that one of the given journeys (default: all selected) uses, once, and return
     {name: storage state} for those that passed. Each has its own evidence folder and its own entry under the
     report's sessions. tag: with per-flow isolation the sign-in is repeated for each app start, and the tag (the
@@ -1692,7 +2394,7 @@ def sign_in(browser, expect, config, origin, out, report, axe_source, flows=None
                  'steps': session['steps']}
         results = report.setdefault('sessions', [])
         run_flow(browser, expect, entry, origin, out, report, axe_source, results=results, root=root,
-                 capture=lambda state, name=name: states.__setitem__(name, state))
+                 capture=lambda state, name=name: states.__setitem__(name, state), selectors=selectors)
         results[-1].update(name=name, used_by=used[name], note=SESSION_NOTE)
     save_report(out, report)
     return states
@@ -1765,6 +2467,7 @@ def run_browser(config, root, out, report):
         raise ValueError(NO_PLAYWRIGHT)
     axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
     origin = config['base_url']
+    selectors = (report.get('blur') or {}).get('selectors')      # run() put the project's own there
     isolation = report['isolation'] = config.get('isolation', 'run')
     process = log = None
     try:
@@ -1773,15 +2476,16 @@ def run_browser(config, root, out, report):
         with sync_playwright() as pw:
             browser = launch(pw)
             if isolation == 'run':
-                states = sign_in(browser, expect, config, origin, out, report, axe_source, root=root)
+                states = sign_in(browser, expect, config, origin, out, report, axe_source, root=root, selectors=selectors)
                 for flow in config['flows']:
-                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root)
+                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root, selectors=selectors)
             for flow in config['flows'] if isolation == 'per_flow' else []:
                 # A fresh process and data folder per journey; sessions are signed in again on each fresh app.
                 process, log = start_app(config, root, out, f'server-{flow["id"]}.log', out / 'data' / flow['id'])
                 try:
-                    states = sign_in(browser, expect, config, origin, out, report, axe_source, [flow], flow['id'], root)
-                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root)
+                    states = sign_in(browser, expect, config, origin, out, report, axe_source, [flow], flow['id'], root,
+                                     selectors)
+                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root, selectors=selectors)
                 finally:
                     stop(process)
                     log.close()
@@ -1846,9 +2550,11 @@ def out_of_memory(name):
     return result.returncode == 0 and result.stdout.strip() == 'true'
 
 
-def docker_command(root, config, out, image, env_names=()):
+def docker_command(root, config, out, image, env_names=(), selectors=()):
     """env_names: variables read by value_env steps. Only the names go on the command line; docker reads each value
-    from this process's environment, so a credential never appears in the argument list."""
+    from this process's environment, so a credential never appears in the argument list. selectors: the project's
+    extra sensitive selectors, read on the host from .clickthrough/config.yaml and passed as an argument: the
+    container's copy of the project holds only the configuration and its sandbox_files."""
     passed = [arg for name in env_names for arg in ('-e', name)]
     # --memory-swap equal to --memory: no swap on top, so the stated limit is the real one.
     # No --rm: the caller reads OOMKilled from the stopped container, then removes it with docker rm -f on every path.
@@ -1858,7 +2564,8 @@ def docker_command(root, config, out, image, env_names=()):
             '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', *passed,
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
             'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
-            '--mode', 'local', '--sandboxed', '--output', '/evidence']
+            '--mode', 'local', '--sandboxed', '--output', '/evidence',
+            *(['--sensitive-selectors', json.dumps(list(selectors))] if selectors else [])]
 
 
 def mode_banner(sandboxed):
@@ -2025,6 +2732,8 @@ def run(argv=None):
     parser.add_argument('--flow', help='run one configured flow; partial coverage only')
     # Set by docker_command for the run inside the container, so its banner does not claim to be on the host.
     parser.add_argument('--sandboxed', action='store_true', help=argparse.SUPPRESS)
+    # Set by docker_command: the project's extra sensitive selectors, read from .clickthrough/config.yaml on the host.
+    parser.add_argument('--sensitive-selectors', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root = Path.cwd().resolve()
     path = Path(args.config).resolve()
@@ -2078,8 +2787,12 @@ def run(argv=None):
     if unset:
         raise ValueError(f'value_env: the environment variable {unset[0]} is not set (or is empty); set it before '
                          'running, it is never read from a file')
+    extra = (check_selectors(json.loads(args.sensitive_selectors), '--sensitive-selectors')
+             if args.sensitive_selectors is not None else sensitive_config(root))
     source_files = {}
-    for name in [str(path.relative_to(root)), *config.get('sandbox_files', [])]:
+    # The selectors decide what the video and screenshots hide: their file is part of what the run is bound to.
+    listed = [SENSITIVE_CONFIG] if args.sensitive_selectors is None and (root / SENSITIVE_CONFIG).is_file() else []
+    for name in [str(path.relative_to(root)), *config.get('sandbox_files', []), *listed]:
         file = (root / name).resolve()
         if not file.is_relative_to(root) or not file.is_file():
             raise ValueError('declared source file is missing or outside the project')
@@ -2092,7 +2805,8 @@ def run(argv=None):
     if list(out.iterdir()):
         raise ValueError('output directory must be empty; prior evidence is never overwritten')
     started = time.monotonic()
-    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root)), 'runner_sha256': runner_sha256()}
+    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root)), 'runner_sha256': runner_sha256(),
+              'blur': {'selectors': sensitive_selectors(extra), 'style': BLUR_STYLE, 'screenshot_mask': True}}
     if args.mode == 'docker':
         # Explicitly prebuilt image: no installs or credential forwarding during execution.
         snapshot = tempfile.TemporaryDirectory(prefix='ct-project-')
@@ -2105,7 +2819,7 @@ def run(argv=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
         staged = stage_runner(stage)
-        command = docker_command(stage, stage / path.relative_to(root), out, args.image, secret_names(config))
+        command = docker_command(stage, stage / path.relative_to(root), out, args.image, secret_names(config), extra)
         if args.flow:
             command += ['--flow', args.flow]
         name = 'ct-quick-' + uuid.uuid4().hex
@@ -2118,6 +2832,9 @@ def run(argv=None):
                 raise ValueError(f'the sandbox produced no results; check that Docker is running and the image is current: {BUILD_HINT}')
             if (out / 'summary.json').exists():
                 report = json.loads((out / 'summary.json').read_text())
+                # The container got the selectors, not their file: the host's hash of it is part of what ran.
+                if SENSITIVE_CONFIG in source_files and isinstance(report.get('source_files'), dict):
+                    report['source_files'][SENSITIVE_CONFIG] = source_files[SENSITIVE_CONFIG]
             report.update(mode='docker', image=args.image, image_id=image)
             if killed:
                 # Observed by this runner, not the run inside: a memory kill is a failure with its cause named.

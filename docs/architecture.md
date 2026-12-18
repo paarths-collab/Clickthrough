@@ -12,7 +12,8 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 
 | File | What it does |
 |---|---|
-| `scripts/ct-inventory.py` | Scans the source for pages, routes, commands, MCP tools, jobs, webhooks, outbound calls, email sends, data writes and env vars. |
+| `scripts/ct-inventory.py` | Scans the source for pages, routes, commands, MCP tools, jobs, webhooks, outbound calls, email sends, data writes and env vars. Adds the entry points seen in captured traffic (HAR) as observed items, with the differences both ways. |
+| `scripts/ct_traffic.py`, `scripts/ct-api.py` | Read HAR files into normalised endpoints for the inventory and the gate's out-of-date check; `ct-api.py` lists them and exports OpenAPI 3.1. Read only; nothing is fetched. |
 | `scripts/ct-affected.py` | Maps a Git diff to the flows it could affect, to run first (the gate still requires every flow rerun on the changed product), or exits 3 when it cannot narrow the change. |
 | `scripts/ct-pairs.py` | Prints an all-pairs (or full) set of combinations from a case card's `dimensions`; `--check` verifies a card's cases. |
 | `scripts/ct-intent.py` | Reports gaps, questions and conflicts between the registry and the intent sources it names. Never writes `flows.yaml`; `--record` writes the source hashes. |
@@ -46,6 +47,7 @@ judgment that must last is also written in the case card or an ADR.
 | `scripts/ct-history.py` | Per-flow stability and bug-fix verification from receipts (`flows`, `bugs`); `snapshot` appends what it saw to the ledger `.clickthrough/history.jsonl`, so facts survive pruning. |
 | `scripts/ct_compare.py` | What a flow's run observed compared with an earlier receipt: changed, added and removed assertions and changed steps. Used by `ct-dashboard.py` and `ct.py status --compare`; decides nothing. |
 | `scripts/ct-new-run.py` | Creates a private run folder with `run.json` recording the product identity. `scripts/new-run.sh` wraps it. |
+| `scripts/ct-import-session.py` | Reads a session-recorder ZIP or a HAR (in memory, never extracted) into a draft bug and a draft journey under `.clickthrough/imports/`, labelled reported, not proven; `link` records the run that reproduced it. Never evidence; not part of the gate. |
 | `scripts/ct-complaint.py` | Starts complaint records (`new`) and checks each one's outcome against validated receipts, the registry and the bug register (`check`). Prints no complaint text; not part of the gate. |
 | `scripts/ct-prune.py` | Lists old run folders, and removes them only with `--delete`. A run named by the registry or the bug register, the `CURRENT` run and a run with an open review record are kept; receipts must be in the ledger first. |
 | `scripts/ct_core.py` | Shared helpers: atomic JSON writes, registry reads, flow digests and the locked registry update. |
@@ -101,7 +103,7 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
 | `scripts/ct-approve.py` | Records who approved case expectations or the plan, and pins a hash that `ct-check.py` compares on every run. |
 | `scripts/ct-guard.py` | Lists protected paths changed relative to a trusted base revision. The CI template's `protected-paths` job runs the base revision's copy. |
 | `scripts/ct_core.py` (`redact`) | Redacts credential-like keys and values in receipts and exports. |
-| `scripts/ct.py export` | Writes a redacted copy of a text or JSON file to a new path, or (`--from-browser-run`) a Markdown summary of a quick-check run. Binary files are refused. |
+| `scripts/ct.py export` | Writes a redacted copy of a text or JSON file to a new path, or (`--from-browser-run`) a Markdown summary of a quick-check run. Binary files are refused, except blurred videos with `--include-blurred-video` ([video](video.md)). |
 | `scripts/ct-install.py`, `install.sh` | Validate instruction markers, back up replaced files and roll back on error. |
 | `skills/ct-security/SKILL.md` | Tests what each user, key and agent can do that it must not. |
 
@@ -197,6 +199,7 @@ data validated, not that the product is ready.
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |
 | `.clickthrough/runs/watch/` | `ct-watch.py`'s lock (`watch.lock`, holding its pid), its last cycle (`status.json`) and the last batch's output. |
 | `.clickthrough/runs/budget.json`, `runs/budget-state.json` | The cap a person set (with its history), and the budget hook's counters and the session logs it read. |
+| `.clickthrough/imports/<id>/` | Imported sessions: drafts and redacted requests, Git-ignored by their own `.gitignore`; never evidence ([import](import.md)). |
 | `.clickthrough/proof/<bug-id>/`, `.clickthrough/complaints/`, `.clickthrough/next.md` | Bug recordings, complaint records and the note for a long audit. |
 | `.clickthrough/bin/`, `.clickthrough/templates/`, `.clickthrough/guide.md` | Installed scripts, templates and guide. |
 | `clickthrough-tests/` | Flow test files. |

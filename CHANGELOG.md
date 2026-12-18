@@ -2,6 +2,30 @@
 
 ## Unreleased (2.1)
 
+Video of each browser run ([docs/video.md](docs/video.md)). Each journey the
+quick check runs, also under `ct.py run`, has a `timeline.json` next to its
+video: for each step its action, actor, result and window in each actor's
+video. Password, email, card and one-time-code fields, elements marked
+`data-ct-sensitive` and the `sensitive_selectors` of `.clickthrough/config.yaml`
+are blurred in the page while the video is recorded, checked before and after
+each step, and masked in every screenshot. The blur is kept in place when a page
+replaces its own style sheets, reaches shadow roots (declarative and
+streamed-in ones too, before they are painted), follows a password field a
+show-password button turns into a text field, blurs the text of a sensitive
+element that has no box of its own (`display: contents`), also what its
+shadow root, a slot or `::before`/`::after` content shows, through the elements
+that paint it, and any lapse leaves the step unconfirmed. Every page is checked
+once more just before its context closes, so a lapse after the last step's
+check also keeps the video out of a shared export. A Playwright test that
+`ct.py run` starts (`npx playwright test FILE`, adopted tests too) is recorded
+the same way: a hook loaded through
+`NODE_OPTIONS` records every browser context on video with the blur, and writes
+a timeline of its browser actions. The receipt hashes the video and the
+timeline and links them in `videos`; editing either invalidates it. The video
+never decides a result. `ct.py export --from-browser-run` still leaves videos
+out; `--include-blurred-video` copies only videos whose timeline confirms the
+blur at every step and up to the end of the video, with no lapse.
+
 Clickthrough is an installable Python package, `clickthrough` 2.1.0.dev0
 (built and installed locally; not published). It ships the pack
 (`install.sh`, `scripts/`, `skills/`, `templates/`, `hooks/`, `sandbox/`,
@@ -38,6 +62,68 @@ Exploration is never evidence: the gate now refuses a receipt or artifact under
 Without Node.js the explore tools are absent and `doctor` says why. Without
 `mcp.yaml` the server is the read-only v2.0 server. Not live-tested in Codex or
 Cursor.
+
+The API seen in captured traffic ([docs/api-from-traffic.md](docs/api-from-traffic.md)).
+The HAR files of the runs (`.clickthrough/runs/`) and any given with
+`ct-inventory.py --har FILE` become endpoints: method and path with ids, UUIDs,
+numbers and dates as `{param}`, the statuses seen and the query parameter
+names (no values). Static files, CORS preflights and other hosts are left out
+and counted. The inventory lists them as `source: observed` items next to the
+static scan and reports the differences both ways: seen at runtime but not found
+by the scanner, and found by the scanner but never exercised. They count in
+`items_sha256`; a run that shows an entry point the saved inventory does not list
+makes it out of date for `ct-check.py` and `ct-approve.py`, and once regenerated
+the recorded inventory review is stale, as with a new static route. `ct-api.py`
+(`clickthrough api`) lists the endpoints and `--openapi FILE` exports them as an
+OpenAPI 3.1 document. Nothing is fetched.
+
+Upgrading with HAR files already under `.clickthrough/runs/`: they are read
+from now on, with no option to skip them. The next `ct-check.py` reports the
+inventory as stale until it is regenerated; the regenerated inventory lists the
+observed endpoints, so the recorded inventory review is no longer current and
+each observed endpoint needs a surface `covers` pattern. An endpoint both
+scanned and observed is listed twice (`GET /api/orders/:id` from the code,
+`GET /api/orders/{param}` observed) and needs a pattern for each form. The host
+choice (`--host`, or the default) is recorded in the inventory's `traffic`
+section and reused by the staleness check.
+
+`clickthrough import-session FILE` ([docs/import.md](docs/import.md)) reads a
+session-recorder ZIP export (`report.md` and `network.har`; the export format
+only, no recorder code) or a plain HAR into a draft bug and a draft journey under
+`.clickthrough/imports/`, labelled reported, not proven. The archive is read in
+memory and never extracted or run; zip-slip and absolute paths, symlinks,
+encrypted, duplicate and oversize entries refuse it. Headers, cookies and bodies
+are never kept and query values are redacted. Drafts never count: copied into
+`flows.yaml` or `bugs.yaml` with `draft:` they are an error, and a receipt or
+artifact under `.clickthrough/imports/` is refused as evidence. `link` records the
+Clickthrough run (an executed receipt, after the import) that reproduced it.
+
+Read-only live checks with recorded consent ([docs/live-checks.md](docs/live-checks.md)).
+`clickthrough live consent --origin URL --by NAME --scope read-only --expires DATE`
+writes a hashed record to `.clickthrough/live/consent.yaml`; `clickthrough live
+check --origin URL` runs only with an unexpired, unedited record for that exact
+origin, and otherwise refuses before any request. It loads the given pages in
+Chromium and reports page loads, console and page errors, failed requests,
+axe-core accessibility and same-origin broken links (HEAD, then GET), respecting
+robots.txt and spacing its own requests (`--interval`, a longer Crawl-delay
+wins). Read-only is enforced in the browser: every request that is not GET or
+HEAD, every form submission, navigations the page starts, WebSockets (from
+workers too, through an added connection policy), SharedWorkers and
+`fetchLater()` (whose requests Chromium does not route) are blocked and recorded;
+so are beacons and keepalive `fetch()` writes, which Chromium can send past routing
+while a page is being left. A second, browser-wide layer stops any write that still
+gets past routing at the network level, and the check then exits 1 (a CORS preflight
+is answered in the browser and is not a write). A redirect of a
+checked page is followed only on the origin, and never when its Location has a
+backslash, a user name or a control character; the URL the browser resolved is
+checked against the origin before it is requested.
+A site that is down (robots.txt unreadable), a page that ends away from the
+origin (a redirect, a script or meta refresh navigating at once) or a run that
+loads no page exits 1, never "no problems found". Optional screenshots mask the same sensitive elements as
+the browser run. Results are labelled "live check" and never count toward READY:
+the gate now refuses a receipt or artifact under `.clickthrough/live/`, `ct.py
+run` and `ct.py record` refuse files there, and a live check screenshot copied
+into a run folder is refused as a capture. Tested against a local server only.
 
 ## 2.0.0 (unreleased)
 

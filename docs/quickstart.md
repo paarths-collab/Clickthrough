@@ -291,8 +291,11 @@ CT_TEST_PASSWORD='...' python3 .clickthrough/bin/ct.py check --mode local
   the steps from it on are recorded by screenshots, video, events and the step
   log, and are marked "not in the trace". Put the sign-in in a `sessions` entry
   and the journeys that reuse it keep their full traces.
-- Screenshots and video show the page. The browser masks a password field; a
-  secret typed into a plain text field is visible in them.
+- Screenshots and video show the page. Password, email, card and one-time-code
+  fields, elements marked `data-ct-sensitive` and the `sensitive_selectors` of
+  `.clickthrough/config.yaml` are blurred in the video while it is recorded and
+  masked in screenshots ([video](video.md)); a secret typed into any other plain
+  text field is visible in them.
 - In Docker mode only the variable's name is passed (`-e CT_TEST_PASSWORD`);
   Docker reads the value from your environment, so it is not in the argument
   list. The configuration, and its hash in the report, contain only the name.
@@ -828,7 +831,9 @@ only configured checks ran, and for each journey its status, error, warnings,
 steps and accessibility counts, plus the comparison when there is one. Captures
 are counted as withheld, never named or linked; text typed into the page becomes
 `<entered text>`, the project and home folders `<project>` and `<home>`, and
-credential patterns are masked. It never overwrites a file. Review it for personal
+credential patterns are masked. It never overwrites a file. Videos are left out
+unless you pass `--include-blurred-video`, and then only those whose timeline
+confirms the blur at every step are copied ([video](video.md)). Review it for personal
 data and unknown secrets before sharing: no pattern-based scanner removes
 everything sensitive. See "Compare reports and share evidence" in [the runner guide](runner.md).
 
@@ -871,8 +876,11 @@ failure. `not_checked` is never a pass: `verify` rejects it.
 `verify` rejects incomplete/failed runs, missing evidence types and artifact hash
 mismatches. Hashes detect drift, not fabricated assertions or a rewritten summary.
 Raw screenshots/traces/video/logs can contain sensitive information. Keep the run
-folder private and ignored; never publish it automatically. Redaction/retention
-for binary artifacts and independent AI reviewers are not provided by this CLI.
+folder private and ignored; never publish it automatically. Each journey's video
+has a step timeline (`timeline.json`), and sensitive fields are blurred while it
+is recorded and masked in screenshots; the rest of the page, the trace and the
+logs are not redacted ([video](video.md)). Retention for binary artifacts and
+independent AI reviewers are not provided by this CLI.
 
 ## Count a journey as flow evidence
 

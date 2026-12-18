@@ -185,6 +185,68 @@ def explore_problem(root, relative):
     return None
 
 
+# What `clickthrough import-session` (scripts/ct-import-session.py, docs/import.md) writes: a draft bug and a draft
+# journey from someone else's session recording, labelled "reported, not proven". An import is never evidence: a
+# receipt, an artifact or observations under it is refused wherever explore_problem refuses exploration.
+IMPORTS_DIR = '.clickthrough/imports'
+
+
+def import_problem(root, relative):
+    """An error message when a project-relative path lies under .clickthrough/imports/, else None."""
+    if not isinstance(relative, str) or not relative:
+        return None
+    try:
+        resolved = (Path(root) / relative).resolve()
+        imports = (Path(root) / IMPORTS_DIR).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == imports or resolved.is_relative_to(imports):
+        return (f'{relative} is under {IMPORTS_DIR}/, which holds imported session recordings: reported, not proven, '
+                'and never evidence. Reproduce the bug with ct.py run and link the run (ct-import-session.py link)')
+    return None
+
+
+# What `clickthrough live check` writes (docs/live-checks.md): checks of a deployed site with recorded consent.
+# A live check is never journey evidence: a receipt, an artifact, observations or a capture under it is refused
+# wherever evidence is read or recorded, and its screenshots carry a PNG text chunk that marks them wherever
+# they are copied (capture_problem).
+LIVE_DIR = '.clickthrough/live'
+LIVE_PNG_MARK = b'clickthrough\0live check'
+
+
+def live_problem(root, relative):
+    """An error message when a project-relative path lies under .clickthrough/live/, else None."""
+    if not isinstance(relative, str) or not relative:
+        return None
+    try:
+        resolved = (Path(root) / relative).resolve()
+        live = (Path(root) / LIVE_DIR).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved == live or resolved.is_relative_to(live):
+        return (f'{relative} is under {LIVE_DIR}/, which holds live checks of a deployed site; a live check is never '
+                'journey evidence. Prove the flow with ct.py run')
+    return None
+
+
+def not_evidence_problem(root, relative):
+    """Why a path can never be evidence (exploration, an imported session or a live check), or None."""
+    return explore_problem(root, relative) or import_problem(root, relative) or live_problem(root, relative)
+
+
+def png_live_mark(head):
+    """True when PNG bytes carry the live check text chunk before their first image data."""
+    at = 8
+    while at + 8 <= len(head):
+        length, kind = int.from_bytes(head[at:at + 4], 'big'), head[at + 4:at + 8]
+        if kind == b'IDAT':
+            return False
+        if kind == b'tEXt' and head[at + 8:at + 8 + length] == LIVE_PNG_MARK:
+            return True
+        at += 12 + length
+    return False
+
+
 def local_file(root, relative, nonempty=True):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError('expected a project-relative file path')
@@ -2278,8 +2340,12 @@ def capture_problem(root, run_id, relative):
             return f'{relative}: captures must be saved under .clickthrough/runs/{run_id}/'
         with open(path, 'rb') as stream:
             head = stream.read(12)
+            if suffix == '.png':
+                head += stream.read(65536)
     except (OSError, ValueError) as exc:
         return f'{relative}: {exc}'
+    if suffix == '.png' and png_live_mark(head):
+        return f'{relative}: a live check screenshot (docs/live-checks.md); a live check is never journey evidence'
     ok = {'.png': head.startswith(b'\x89PNG\r\n\x1a\n'),
           '.jpg': head.startswith(b'\xff\xd8\xff'), '.jpeg': head.startswith(b'\xff\xd8\xff'),
           '.gif': head[:6] in (b'GIF87a', b'GIF89a'),
@@ -2354,6 +2420,41 @@ def walk_binding_problems(root, flow, run_id, steps, assertions, artifact_paths)
 
 def hash_artifacts(root, paths):
     return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
+
+
+VIDEO_TIMELINE = 'timeline.json'
+
+
+def video_links(root, folder, hashed):
+    """The videos of a run and their step timelines (docs/video.md): one {actor, video, timeline} for each video a
+    timeline.json under folder names, when both files are among the hashed artifacts. A link adds nothing to the
+    verdict; it says which hashed timeline places the steps in which hashed video."""
+    links = []
+    for timeline in sorted(Path(folder).rglob(VIDEO_TIMELINE)):
+        relative = str(timeline.relative_to(root))
+        try:
+            videos = json.loads(timeline.read_text(encoding='utf-8')).get('videos')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if relative not in hashed or not isinstance(videos, dict):
+            continue
+        for actor, name in sorted(videos.items()):
+            if not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(('.webm', '.mp4')):
+                continue
+            video = str((timeline.parent / name).relative_to(root))
+            if video in hashed:
+                links.append({'actor': str(actor), 'video': video, 'timeline': relative})
+    return links
+
+
+def video_link_problems(receipt, paths):
+    """A receipt's video links must name hashed artifacts of the same receipt, or an edit could point them anywhere."""
+    links = receipt.get('videos', [])
+    if not isinstance(links, list):
+        return ['videos is not a list']
+    return [f'video link {link!r} does not name a video and timeline among the hashed artifacts'
+            for link in links if not isinstance(link, dict) or link.get('video') not in paths
+            or link.get('timeline') not in paths]
 
 
 FAILED_FINDING = 'Execution failed; inspect the receipt, classify product versus test defect, and register the cause.'
@@ -2867,8 +2968,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
     fid = flow.get('id')
     last = flow.get('last_run') or {}
     try:
-        if explore_problem(root, last.get('result')):
-            raise ValueError(explore_problem(root, last.get('result')))
+        if not_evidence_problem(root, last.get('result')):
+            raise ValueError(not_evidence_problem(root, last.get('result')))
         receipt = json.loads(local_file(root, last.get('result')).read_text())
         if not isinstance(receipt, dict) or receipt.get('version') != 1:
             raise ValueError('result must be a version 1 execution receipt')
@@ -2934,8 +3035,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             raise ValueError('result needs hashed artifacts')
         paths = set()
         for artifact in artifacts:
-            if explore_problem(root, artifact['path']):
-                errors.append(f'{fid}: {explore_problem(root, artifact["path"])}')
+            if not_evidence_problem(root, artifact['path']):
+                errors.append(f'{fid}: {not_evidence_problem(root, artifact["path"])}')
             path = local_file(root, artifact['path'])
             paths.add(artifact['path'])
             if path.suffix.lower() not in ARTIFACT_TYPES or digest(path) != artifact.get('sha256'):
@@ -2950,6 +3051,7 @@ def evidence_errors(root, flow, current, registry=None, support=None):
                           walk_binding_problems(root, flow, receipt.get('run_id'), receipt.get('steps'), assertions, paths))
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
+        errors.extend(f'{fid}: {problem}' for problem in video_link_problems(receipt, paths))
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         errors.append(f'{fid}: invalid execution result: {exc}')
     return errors

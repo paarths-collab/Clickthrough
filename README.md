@@ -199,12 +199,16 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Which check categories apply to this repository, from framework and dependency signals, with the evidence (databases and services are identified by the agent, not this tool) | `ct-applicable.py` | [applicability](docs/applicability.md) |
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
 | Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
+| The API the runs were seen to call, from captured traffic (HAR): normalised endpoints in the inventory next to the static scan, differences both ways, OpenAPI 3.1 export | `ct-api.py`, `ct-inventory.py --har` | [API from traffic](docs/api-from-traffic.md) |
+| Video of each browser journey and Playwright test run with a step timeline; password, email, card and marked fields blurred while recording | `ct.py check`, `ct.py run`, `ct.py export --include-blurred-video` | [video](docs/video.md) |
 | Four runnable browser demos | `examples/` | [demos](docs/demos.md) |
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+| Read-only checks of a live site after a person records consent: page loads, broken links, console errors, failed requests, basic accessibility; robots.txt and pacing respected, writes blocked in the browser; never counts toward READY | `ct-live.py` (`clickthrough live`) | [live checks](docs/live-checks.md) |
 | Record stated requirements as checked quotes and map each to a flow | `ct-requirements.py` | [requirements import](docs/requirements-import.md) |
 | Turn a user complaint into a reproduction (`ct-repro` skill) and check its outcome against the receipts | `ct-complaint.py` | [complaints](docs/complaints.md) |
+| Import a recorded session (session-recorder ZIP or HAR) as a draft bug and a draft journey, reported, not proven, and link the run that reproduces it | `clickthrough import-session` (`ct-import-session.py`) | [importing a session](docs/import.md) |
 | Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (env-only is a hygiene filter, not a secret boundary; no sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |
 | A token or minute cap a person sets, counted from the session log; an optional Claude Code hook stops new work at it | `ct-budget.py` | [budgets](docs/budgets.md) |
 | Which changed files are consequential (path rules), and a gate that then requires a current independent review | `ct-risk.py` | [consequential changes](docs/risk.md) |

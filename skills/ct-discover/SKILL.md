@@ -180,7 +180,10 @@ stop and record that the map was not reviewed.
 ## Reconcile the inventory
 
 Review diagnostics and merge a local runtime/OpenAPI export with `--runtime` when
-available. When the reviewer has gone through it, record the review with
+available. The HAR files of the runs are read as observed entry points (add an
+exported HAR with `--har FILE`); reconcile both lists of differences, "Seen at
+runtime, not found by the scanner" and "Found by the scanner, never exercised"
+(docs/api-from-traffic.md). When the reviewer has gone through it, record the review with
 `python3 .clickthrough/bin/ct-approve.py inventory --by "<who reviewed>" --notes "<what was reconciled>"`
 (never by hand): it pins the entry points reviewed, so a later change that adds,
 removes or renames one needs a new review, and `ct-approve.py list` shows

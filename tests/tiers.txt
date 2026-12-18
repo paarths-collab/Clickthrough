@@ -9,6 +9,7 @@
 # With no option, scripts/verify runs both tiers. Re-time before moving a module.
 fast test_benchmark_workflow
 fast test_collect_run
+fast test_ct_api_traffic
 fast test_ct_approve
 fast test_ct_approve_list
 fast test_ct_cli
@@ -70,6 +71,7 @@ slow test_ct_guard
 slow test_ct_guard_flows
 slow test_ct_history
 slow test_ct_hook
+slow test_ct_import_session
 slow test_ct_imported_helpers
 slow test_ct_install
 slow test_ct_lifecycle
@@ -85,6 +87,7 @@ slow test_ct_review_gate
 slow test_ct_run_all
 slow test_ct_run_receipt
 slow test_ct_trace
+slow test_ct_video
 slow test_integrations
 slow test_run_cohort
 slow test_score_run
@@ -110,3 +113,4 @@ slow test_ct_risk
 slow test_ci_risk_template
 slow test_ct_budget
 slow test_package
+slow test_ct_live

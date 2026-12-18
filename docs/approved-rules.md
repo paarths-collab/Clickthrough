@@ -320,7 +320,10 @@ reconciled `.clickthrough/inventory.json` (its scan limits, the runtime and the
 docs) as `inventory_review` in flows.yaml. It pins the entry points the reviewer
 saw (`items_sha256`, `items_count`), so the review stays current across product
 edits that change no entry point, and the gate asks for a new one when an entry
-point is added, removed or renamed.
+point is added, removed or renamed. Entry points observed in captured traffic
+count too: a run that shows one the inventory does not list makes the inventory
+out of date, and once regenerated the review is stale
+([API from traffic](api-from-traffic.md)).
 
 ## What this does not protect against
 
