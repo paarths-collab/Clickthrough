@@ -1,0 +1,304 @@
+{
+  "label": "baseline afe28aa",
+  "pack_commit": "82cfa0ff58c295269649f7c75e9c4d76ac54fcf1",
+  "pack_dirty": false,
+  "runs": 7,
+  "environment": {
+    "python": "3.13.18",
+    "platform": "Linux-6.18.44-fc-v2836-x86_64-with-glibc2.39",
+    "cpus": 4,
+    "git": "git version 2.43.0"
+  },
+  "token_method": "ESTIMATE: characters/4 (no tokenizer installed; tiktoken unavailable)",
+  "timing_method": "time.monotonic around a fresh child process (includes interpreter start-up); OS page cache not dropped, so 'first run' is first-process, not cold-disk",
+  "apps": {
+    "sample-app": {
+      "inventory": {
+        "command": ".clickthrough/bin/ct-inventory.py --json",
+        "first_run_s": 0.1828,
+        "repeat_unchanged": {
+          "n": 7,
+          "p50_s": 0.1275,
+          "p95_s": 0.129,
+          "min_s": 0.1239,
+          "max_s": 0.1291,
+          "mean_s": 0.1273
+        },
+        "after_one_file_change": {
+          "n": 7,
+          "p50_s": 0.1263,
+          "p95_s": 0.1382,
+          "min_s": 0.124,
+          "max_s": 0.1422,
+          "mean_s": 0.1285
+        },
+        "output_bytes": 2874,
+        "output_tokens_estimate": 718,
+        "peak_rss_kib": 40300,
+        "exit_codes": [
+          0
+        ],
+        "files": {
+          "walked": 24,
+          "read": 14,
+          "in_process_scan_s": 0.0209,
+          "items": 19
+        },
+        "items": 19
+      },
+      "mcp_tools_list": {
+        "tools": 8,
+        "names": [
+          "ct_status",
+          "ct_resume",
+          "ct_doctor",
+          "ct_check",
+          "ct_flow",
+          "ct_affected",
+          "ct_history",
+          "ct_reviews"
+        ],
+        "bytes": 4510,
+        "tokens_estimate": 1128
+      },
+      "graph": null
+    },
+    "sample-app-hard": {
+      "inventory": {
+        "command": ".clickthrough/bin/ct-inventory.py --json",
+        "first_run_s": 0.2156,
+        "repeat_unchanged": {
+          "n": 7,
+          "p50_s": 0.178,
+          "p95_s": 0.2032,
+          "min_s": 0.1757,
+          "max_s": 0.2051,
+          "mean_s": 0.1856
+        },
+        "after_one_file_change": {
+          "n": 7,
+          "p50_s": 0.183,
+          "p95_s": 0.1999,
+          "min_s": 0.1724,
+          "max_s": 0.2016,
+          "mean_s": 0.1836
+        },
+        "output_bytes": 10043,
+        "output_tokens_estimate": 2511,
+        "peak_rss_kib": 41276,
+        "exit_codes": [
+          0
+        ],
+        "files": {
+          "walked": 36,
+          "read": 26,
+          "in_process_scan_s": 0.0731,
+          "items": 80
+        },
+        "items": 78
+      },
+      "mcp_tools_list": {
+        "tools": 8,
+        "names": [
+          "ct_status",
+          "ct_resume",
+          "ct_doctor",
+          "ct_check",
+          "ct_flow",
+          "ct_affected",
+          "ct_history",
+          "ct_reviews"
+        ],
+        "bytes": 4510,
+        "tokens_estimate": 1128
+      },
+      "graph": null,
+      "affected": {
+        "autoclose-last-activity": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.346,
+            "p95_s": 0.3512,
+            "min_s": 0.3256,
+            "max_s": 0.3518,
+            "mean_s": 0.3411
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 7,
+          "output_bytes": 3957,
+          "output_tokens_estimate": 989
+        },
+        "email-check-and-indexes": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3318,
+            "p95_s": 0.3363,
+            "min_s": 0.3262,
+            "max_s": 0.3368,
+            "mean_s": 0.3316
+          },
+          "verdict": "CANNOT NARROW",
+          "run_all": true,
+          "flows_to_run": 79,
+          "output_bytes": 2673,
+          "output_tokens_estimate": 668
+        },
+        "invite-expiry": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3351,
+            "p95_s": 0.3548,
+            "min_s": 0.3311,
+            "max_s": 0.357,
+            "mean_s": 0.3411
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2323,
+          "output_tokens_estimate": 581
+        },
+        "reply-email-setting": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3345,
+            "p95_s": 0.3491,
+            "min_s": 0.333,
+            "max_s": 0.3507,
+            "mean_s": 0.3394
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2323,
+          "output_tokens_estimate": 581
+        },
+        "search-ignores-case": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3299,
+            "p95_s": 0.3326,
+            "min_s": 0.3288,
+            "max_s": 0.3329,
+            "mean_s": 0.3305
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2323,
+          "output_tokens_estimate": 581
+        },
+        "signup-form-tidy": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3265,
+            "p95_s": 0.3368,
+            "min_s": 0.3242,
+            "max_s": 0.3379,
+            "mean_s": 0.3295
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 4,
+          "output_bytes": 3439,
+          "output_tokens_estimate": 860
+        },
+        "ticket-lookup-helper": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3504,
+            "p95_s": 0.3554,
+            "min_s": 0.3473,
+            "max_s": 0.356,
+            "mean_s": 0.3512
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2323,
+          "output_tokens_estimate": 581
+        },
+        "ticket-messages-helper": {
+          "graph_impact": null,
+          "time": {
+            "n": 3,
+            "p50_s": 0.3386,
+            "p95_s": 0.3389,
+            "min_s": 0.3263,
+            "max_s": 0.339,
+            "mean_s": 0.3346
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2323,
+          "output_tokens_estimate": 581
+        }
+      }
+    }
+  },
+  "skills": {
+    "ct-discover": {
+      "bytes": 10571,
+      "tokens_estimate": 2643
+    },
+    "ct-run": {
+      "bytes": 21906,
+      "tokens_estimate": 5476
+    },
+    "ct-fix": {
+      "bytes": 6519,
+      "tokens_estimate": 1630
+    },
+    "ct-ready-check": {
+      "bytes": 6877,
+      "tokens_estimate": 1719
+    }
+  },
+  "large_fixture": {
+    "files": 301,
+    "routes": 2000,
+    "pages": 200,
+    "inventory": {
+      "command": ".clickthrough/bin/ct-inventory.py --json",
+      "first_run_s": 0.3355,
+      "repeat_unchanged": {
+        "n": 7,
+        "p50_s": 0.2927,
+        "p95_s": 0.3155,
+        "min_s": 0.2893,
+        "max_s": 0.3157,
+        "mean_s": 0.2985
+      },
+      "after_one_file_change": {
+        "n": 7,
+        "p50_s": 0.2941,
+        "p95_s": 0.322,
+        "min_s": 0.2905,
+        "max_s": 0.3292,
+        "mean_s": 0.2999
+      },
+      "output_bytes": 284619,
+      "output_tokens_estimate": 71155,
+      "peak_rss_kib": 42036,
+      "exit_codes": [
+        0
+      ],
+      "files": {
+        "walked": 306,
+        "read": 301,
+        "in_process_scan_s": 0.1793,
+        "items": 2200
+      }
+    },
+    "graph": null
+  }
+}

@@ -1,0 +1,363 @@
+{
+ "method": "Stage-5 measurements: diagnose and resume answer sizes and latency (in-process, CLI read-only), the cost of the\nct-history read, memory recording, and the MCP tool-definition size. Token counts are ESTIMATES (no tokenizer):\nchars/4 and chars/3 of the compact JSON. Monotonic clock, memos cleared before each in-process run.\n\nFixtures (copied, never modified in place): s5fix (stage-5 checkout fixture: 11 failing flows of every class,\nreal runner receipts), s4/bench-sample-app (40 flows) and s4/bench-sample-app-hard (79 flows), each with one fake\nsuccess and one failed flow from the stage-4 bench.",
+ "fixtures": {
+  "checkout-s5": {
+   "flows": 11,
+   "failing_flows": 11,
+   "diagnose_target": "F4",
+   "sizes": {
+    "diagnose all L1": {
+     "chars": 3371,
+     "tokens_est_chars4": 843,
+     "tokens_est_chars3": 1124,
+     "blockers": 11,
+     "paged": true
+    },
+    "diagnose all L2": {
+     "chars": 10983,
+     "tokens_est_chars4": 2746,
+     "tokens_est_chars3": 3661,
+     "blockers": 11,
+     "paged": false
+    },
+    "diagnose all L3": {
+     "chars": 13333,
+     "tokens_est_chars4": 3334,
+     "tokens_est_chars3": 4445,
+     "blockers": 11,
+     "paged": false
+    },
+    "diagnose one flow L1": {
+     "chars": 1131,
+     "tokens_est_chars4": 283,
+     "tokens_est_chars3": 377,
+     "blockers": 1,
+     "paged": false
+    },
+    "diagnose one flow L2": {
+     "chars": 2298,
+     "tokens_est_chars4": 575,
+     "tokens_est_chars3": 766,
+     "blockers": 1,
+     "paged": false
+    },
+    "diagnose one flow L3": {
+     "chars": 2563,
+     "tokens_est_chars4": 641,
+     "tokens_est_chars3": 855,
+     "blockers": 1,
+     "paged": false
+    },
+    "resume L1": {
+     "chars": 1176,
+     "tokens_est_chars4": 294,
+     "tokens_est_chars3": 392,
+     "blockers": 11,
+     "paged": false
+    },
+    "resume L2": {
+     "chars": 1857,
+     "tokens_est_chars4": 465,
+     "tokens_est_chars3": 619,
+     "blockers": 11,
+     "paged": false
+    },
+    "resume L3": {
+     "chars": 1857,
+     "tokens_est_chars4": 465,
+     "tokens_est_chars3": 619,
+     "blockers": 11,
+     "paged": false
+    }
+   },
+   "latency_inproc": {
+    "diagnose all": {
+     "p50_s": 0.0482,
+     "p95_s": 0.0506,
+     "runs": 15
+    },
+    "diagnose one flow": {
+     "p50_s": 0.0449,
+     "p95_s": 0.0463,
+     "runs": 15
+    },
+    "resume": {
+     "p50_s": 0.0506,
+     "p95_s": 0.0542,
+     "runs": 15
+    },
+    "flow_history (ct-history read, failing flows)": {
+     "p50_s": 0.0054,
+     "p95_s": 0.0059,
+     "runs": 15
+    },
+    "memory.record (no change)": {
+     "p50_s": 0.006,
+     "p95_s": 0.0072,
+     "runs": 5
+    }
+   },
+   "latency_cli_read_only": {
+    "diagnose all": {
+     "p50_s": 0.142,
+     "p95_s": 0.1554,
+     "runs": 5
+    },
+    "diagnose one flow": {
+     "p50_s": 0.1333,
+     "p95_s": 0.1469,
+     "runs": 5
+    },
+    "resume": {
+     "p50_s": 0.1424,
+     "p95_s": 0.1515,
+     "runs": 5
+    }
+   },
+   "memory_file_bytes": 1032
+  },
+  "sample-app": {
+   "flows": 40,
+   "failing_flows": 2,
+   "diagnose_target": "F006",
+   "sizes": {
+    "diagnose all L1": {
+     "chars": 1413,
+     "tokens_est_chars4": 354,
+     "tokens_est_chars3": 471,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose all L2": {
+     "chars": 3230,
+     "tokens_est_chars4": 808,
+     "tokens_est_chars3": 1077,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose all L3": {
+     "chars": 3641,
+     "tokens_est_chars4": 911,
+     "tokens_est_chars3": 1214,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose one flow L1": {
+     "chars": 1044,
+     "tokens_est_chars4": 261,
+     "tokens_est_chars3": 348,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose one flow L2": {
+     "chars": 1920,
+     "tokens_est_chars4": 480,
+     "tokens_est_chars3": 640,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose one flow L3": {
+     "chars": 2077,
+     "tokens_est_chars4": 520,
+     "tokens_est_chars3": 693,
+     "blockers": 2,
+     "paged": false
+    },
+    "resume L1": {
+     "chars": 954,
+     "tokens_est_chars4": 239,
+     "tokens_est_chars3": 318,
+     "blockers": 2,
+     "paged": false
+    },
+    "resume L2": {
+     "chars": 1146,
+     "tokens_est_chars4": 287,
+     "tokens_est_chars3": 382,
+     "blockers": 2,
+     "paged": false
+    },
+    "resume L3": {
+     "chars": 1146,
+     "tokens_est_chars4": 287,
+     "tokens_est_chars3": 382,
+     "blockers": 2,
+     "paged": false
+    }
+   },
+   "latency_inproc": {
+    "diagnose all": {
+     "p50_s": 0.0679,
+     "p95_s": 0.0787,
+     "runs": 15
+    },
+    "diagnose one flow": {
+     "p50_s": 0.0689,
+     "p95_s": 0.0777,
+     "runs": 15
+    },
+    "resume": {
+     "p50_s": 0.0812,
+     "p95_s": 0.0893,
+     "runs": 15
+    },
+    "flow_history (ct-history read, failing flows)": {
+     "p50_s": 0.0173,
+     "p95_s": 0.0177,
+     "runs": 15
+    },
+    "memory.record (no change)": {
+     "p50_s": 0.0117,
+     "p95_s": 0.013,
+     "runs": 5
+    }
+   },
+   "latency_cli_read_only": {
+    "diagnose all": {
+     "p50_s": 0.1455,
+     "p95_s": 0.1477,
+     "runs": 5
+    },
+    "diagnose one flow": {
+     "p50_s": 0.1529,
+     "p95_s": 0.1743,
+     "runs": 5
+    },
+    "resume": {
+     "p50_s": 0.1696,
+     "p95_s": 0.1835,
+     "runs": 5
+    }
+   },
+   "memory_file_bytes": 0
+  },
+  "sample-app-hard": {
+   "flows": 79,
+   "failing_flows": 2,
+   "diagnose_target": "F004",
+   "sizes": {
+    "diagnose all L1": {
+     "chars": 1344,
+     "tokens_est_chars4": 336,
+     "tokens_est_chars3": 448,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose all L2": {
+     "chars": 3116,
+     "tokens_est_chars4": 779,
+     "tokens_est_chars3": 1039,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose all L3": {
+     "chars": 3527,
+     "tokens_est_chars4": 882,
+     "tokens_est_chars3": 1176,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose one flow L1": {
+     "chars": 1044,
+     "tokens_est_chars4": 261,
+     "tokens_est_chars3": 348,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose one flow L2": {
+     "chars": 1869,
+     "tokens_est_chars4": 468,
+     "tokens_est_chars3": 623,
+     "blockers": 2,
+     "paged": false
+    },
+    "diagnose one flow L3": {
+     "chars": 2026,
+     "tokens_est_chars4": 507,
+     "tokens_est_chars3": 676,
+     "blockers": 2,
+     "paged": false
+    },
+    "resume L1": {
+     "chars": 957,
+     "tokens_est_chars4": 240,
+     "tokens_est_chars3": 319,
+     "blockers": 2,
+     "paged": false
+    },
+    "resume L2": {
+     "chars": 1149,
+     "tokens_est_chars4": 288,
+     "tokens_est_chars3": 383,
+     "blockers": 2,
+     "paged": false
+    },
+    "resume L3": {
+     "chars": 1149,
+     "tokens_est_chars4": 288,
+     "tokens_est_chars3": 383,
+     "blockers": 2,
+     "paged": false
+    }
+   },
+   "latency_inproc": {
+    "diagnose all": {
+     "p50_s": 0.1435,
+     "p95_s": 0.1681,
+     "runs": 15
+    },
+    "diagnose one flow": {
+     "p50_s": 0.1335,
+     "p95_s": 0.1407,
+     "runs": 15
+    },
+    "resume": {
+     "p50_s": 0.1619,
+     "p95_s": 0.2247,
+     "runs": 15
+    },
+    "flow_history (ct-history read, failing flows)": {
+     "p50_s": 0.0353,
+     "p95_s": 0.0366,
+     "runs": 15
+    },
+    "memory.record (no change)": {
+     "p50_s": 0.0205,
+     "p95_s": 0.0279,
+     "runs": 5
+    }
+   },
+   "latency_cli_read_only": {
+    "diagnose all": {
+     "p50_s": 0.2071,
+     "p95_s": 0.2301,
+     "runs": 5
+    },
+    "diagnose one flow": {
+     "p50_s": 0.2146,
+     "p95_s": 0.2617,
+     "runs": 5
+    },
+    "resume": {
+     "p50_s": 0.2636,
+     "p95_s": 0.265,
+     "runs": 5
+    }
+   },
+   "memory_file_bytes": 0
+  }
+ },
+ "tools_list": {
+  "all": {
+   "chars": 6246,
+   "tokens_est_chars4": 1562,
+   "tokens_est_chars3": 2082
+  },
+  "graph_tool": {
+   "chars": 1745,
+   "tokens_est_chars4": 437,
+   "tokens_est_chars3": 582
+  },
+  "tools": 9
+ }
+}

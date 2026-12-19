@@ -1,0 +1,961 @@
+{
+  "label": "candidate stage 2 0f58019",
+  "pack_commit": "0f58019c7a60e96b380720d0e74ba34b53f19d4d",
+  "pack_dirty": false,
+  "runs": 7,
+  "environment": {
+    "python": "3.13.18",
+    "platform": "Linux-6.18.44-fc-v2836-x86_64-with-glibc2.39",
+    "cpus": 4,
+    "git": "git version 2.43.0"
+  },
+  "token_method": "ESTIMATE: characters/4 (no tokenizer installed; tiktoken unavailable)",
+  "timing_method": "time.monotonic around a fresh child process (includes interpreter start-up); OS page cache not dropped, so 'first run' is first-process, not cold-disk",
+  "apps": {
+    "sample-app": {
+      "inventory": {
+        "command": ".clickthrough/bin/ct-inventory.py --json",
+        "first_run_s": 0.202,
+        "repeat_unchanged": {
+          "n": 7,
+          "p50_s": 0.1458,
+          "p95_s": 0.1515,
+          "min_s": 0.1279,
+          "max_s": 0.1524,
+          "mean_s": 0.1434
+        },
+        "after_one_file_change": {
+          "n": 7,
+          "p50_s": 0.1291,
+          "p95_s": 0.1413,
+          "min_s": 0.1272,
+          "max_s": 0.1441,
+          "mean_s": 0.1321
+        },
+        "output_bytes": 2874,
+        "output_tokens_estimate": 718,
+        "peak_rss_kib": 41956,
+        "exit_codes": [
+          0
+        ],
+        "files": {
+          "walked": 24,
+          "read": 14,
+          "in_process_scan_s": 0.0236,
+          "items": 19
+        },
+        "items": 19
+      },
+      "mcp_tools_list": {
+        "tools": 8,
+        "names": [
+          "ct_status",
+          "ct_resume",
+          "ct_doctor",
+          "ct_check",
+          "ct_flow",
+          "ct_affected",
+          "ct_history",
+          "ct_reviews"
+        ],
+        "bytes": 4510,
+        "tokens_estimate": 1128
+      },
+      "graph": {
+        "cold": {
+          "n": 7,
+          "p50_s": 0.1216,
+          "p95_s": 0.1552,
+          "min_s": 0.1201,
+          "max_s": 0.1618,
+          "mean_s": 0.1314
+        },
+        "unchanged": {
+          "n": 7,
+          "p50_s": 0.1154,
+          "p95_s": 0.1209,
+          "min_s": 0.0986,
+          "max_s": 0.1212,
+          "mean_s": 0.1145
+        },
+        "one_file_change": {
+          "n": 7,
+          "p50_s": 0.1274,
+          "p95_s": 0.1298,
+          "min_s": 0.1102,
+          "max_s": 0.13,
+          "mean_s": 0.1243
+        },
+        "cold_stats": {
+          "cache_hit_rate": 0.0,
+          "edges": 60,
+          "edges_added": 60,
+          "edges_changed": 0,
+          "edges_removed": 0,
+          "elapsed_s": 0.0621,
+          "files_added": 15,
+          "files_analyzed": 15,
+          "files_changed": 0,
+          "files_considered": 15,
+          "files_removed": 0,
+          "files_reused": 0,
+          "full_rescan_reasons": [
+            "no file cache"
+          ],
+          "invalidated_relationships": 0,
+          "invalidated_sample": [],
+          "nodes": 52,
+          "nodes_added": 52,
+          "nodes_changed": 0,
+          "nodes_removed": 0,
+          "previous_graph": "no graph yet",
+          "renamed": [],
+          "timings": {
+            "graph_s": 0.0084,
+            "scan_s": 0.0359,
+            "verification_s": 0.0152,
+            "write_s": 0.001
+          }
+        },
+        "unchanged_stats": {
+          "cache_hit_rate": 1.0,
+          "edges": 60,
+          "edges_added": 0,
+          "edges_changed": 0,
+          "edges_removed": 0,
+          "elapsed_s": 0.0468,
+          "files_added": 0,
+          "files_analyzed": 0,
+          "files_changed": 0,
+          "files_considered": 15,
+          "files_removed": 0,
+          "files_reused": 15,
+          "full_rescan_reasons": [],
+          "invalidated_relationships": 0,
+          "invalidated_sample": [],
+          "nodes": 52,
+          "nodes_added": 0,
+          "nodes_changed": 0,
+          "nodes_removed": 0,
+          "previous_graph": "read",
+          "renamed": [],
+          "timings": {
+            "graph_s": 0.0088,
+            "scan_s": 0.0161,
+            "verification_s": 0.0165,
+            "write_s": 0.0018
+          }
+        },
+        "change_stats": {
+          "cache_hit_rate": 0.9333,
+          "edges": 60,
+          "edges_added": 0,
+          "edges_changed": 0,
+          "edges_removed": 0,
+          "elapsed_s": 0.0518,
+          "files_added": 0,
+          "files_analyzed": 1,
+          "files_changed": 1,
+          "files_considered": 15,
+          "files_removed": 0,
+          "files_reused": 14,
+          "full_rescan_reasons": [],
+          "invalidated_relationships": 0,
+          "invalidated_sample": [],
+          "nodes": 52,
+          "nodes_added": 0,
+          "nodes_changed": 0,
+          "nodes_removed": 0,
+          "previous_graph": "read",
+          "renamed": [],
+          "timings": {
+            "graph_s": 0.0082,
+            "scan_s": 0.0241,
+            "verification_s": 0.0151,
+            "write_s": 0.0016
+          }
+        },
+        "graph_bytes": 38297,
+        "cache_bytes": 6077,
+        "peak_rss_kib": 33452,
+        "cli_queries": {
+          "show": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0771,
+              "p95_s": 0.0857,
+              "min_s": 0.0742,
+              "max_s": 0.0871,
+              "mean_s": 0.079
+            },
+            "output_bytes": 1237,
+            "output_tokens_estimate": 309,
+            "exit": 0
+          },
+          "neighbors_depth2": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0746,
+              "p95_s": 0.088,
+              "min_s": 0.0728,
+              "max_s": 0.0898,
+              "mean_s": 0.0778
+            },
+            "output_bytes": 1434,
+            "output_tokens_estimate": 358,
+            "exit": 0
+          },
+          "gaps": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0726,
+              "p95_s": 0.0735,
+              "min_s": 0.0724,
+              "max_s": 0.0736,
+              "mean_s": 0.0728
+            },
+            "output_bytes": 1441,
+            "output_tokens_estimate": 360,
+            "exit": 0
+          },
+          "status": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0739,
+              "p95_s": 0.0813,
+              "min_s": 0.0721,
+              "max_s": 0.0842,
+              "mean_s": 0.0749
+            },
+            "output_bytes": 614,
+            "output_tokens_estimate": 154,
+            "exit": 0
+          }
+        }
+      }
+    },
+    "sample-app-hard": {
+      "inventory": {
+        "command": ".clickthrough/bin/ct-inventory.py --json",
+        "first_run_s": 0.2172,
+        "repeat_unchanged": {
+          "n": 7,
+          "p50_s": 0.1964,
+          "p95_s": 0.2068,
+          "min_s": 0.1799,
+          "max_s": 0.2077,
+          "mean_s": 0.1949
+        },
+        "after_one_file_change": {
+          "n": 7,
+          "p50_s": 0.1831,
+          "p95_s": 0.2017,
+          "min_s": 0.1779,
+          "max_s": 0.2022,
+          "mean_s": 0.1888
+        },
+        "output_bytes": 10043,
+        "output_tokens_estimate": 2511,
+        "peak_rss_kib": 41472,
+        "exit_codes": [
+          0
+        ],
+        "files": {
+          "walked": 36,
+          "read": 26,
+          "in_process_scan_s": 0.0743,
+          "items": 80
+        },
+        "items": 78
+      },
+      "mcp_tools_list": {
+        "tools": 8,
+        "names": [
+          "ct_status",
+          "ct_resume",
+          "ct_doctor",
+          "ct_check",
+          "ct_flow",
+          "ct_affected",
+          "ct_history",
+          "ct_reviews"
+        ],
+        "bytes": 4510,
+        "tokens_estimate": 1128
+      },
+      "graph": {
+        "cold": {
+          "n": 7,
+          "p50_s": 0.1839,
+          "p95_s": 0.1963,
+          "min_s": 0.1809,
+          "max_s": 0.1993,
+          "mean_s": 0.1864
+        },
+        "unchanged": {
+          "n": 7,
+          "p50_s": 0.1122,
+          "p95_s": 0.1331,
+          "min_s": 0.1112,
+          "max_s": 0.1346,
+          "mean_s": 0.1193
+        },
+        "one_file_change": {
+          "n": 7,
+          "p50_s": 0.1412,
+          "p95_s": 0.1587,
+          "min_s": 0.1395,
+          "max_s": 0.1596,
+          "mean_s": 0.1458
+        },
+        "cold_stats": {
+          "cache_hit_rate": 0.0,
+          "edges": 165,
+          "edges_added": 165,
+          "edges_changed": 0,
+          "edges_removed": 0,
+          "elapsed_s": 0.126,
+          "files_added": 27,
+          "files_analyzed": 27,
+          "files_changed": 0,
+          "files_considered": 27,
+          "files_removed": 0,
+          "files_reused": 0,
+          "full_rescan_reasons": [
+            "no file cache"
+          ],
+          "invalidated_relationships": 0,
+          "invalidated_sample": [],
+          "nodes": 105,
+          "nodes_added": 105,
+          "nodes_changed": 0,
+          "nodes_removed": 0,
+          "previous_graph": "no graph yet",
+          "renamed": [],
+          "timings": {
+            "graph_s": 0.0156,
+            "scan_s": 0.0915,
+            "verification_s": 0.015,
+            "write_s": 0.0024
+          }
+        },
+        "unchanged_stats": {
+          "cache_hit_rate": 1.0,
+          "edges": 165,
+          "edges_added": 0,
+          "edges_changed": 0,
+          "edges_removed": 0,
+          "elapsed_s": 0.0532,
+          "files_added": 0,
+          "files_analyzed": 0,
+          "files_changed": 0,
+          "files_considered": 27,
+          "files_removed": 0,
+          "files_reused": 27,
+          "full_rescan_reasons": [],
+          "invalidated_relationships": 0,
+          "invalidated_sample": [],
+          "nodes": 105,
+          "nodes_added": 0,
+          "nodes_changed": 0,
+          "nodes_removed": 0,
+          "previous_graph": "read",
+          "renamed": [],
+          "timings": {
+            "graph_s": 0.0154,
+            "scan_s": 0.0125,
+            "verification_s": 0.0154,
+            "write_s": 0.0024
+          }
+        },
+        "change_stats": {
+          "cache_hit_rate": 0.963,
+          "edges": 165,
+          "edges_added": 0,
+          "edges_changed": 0,
+          "edges_removed": 0,
+          "elapsed_s": 0.0818,
+          "files_added": 0,
+          "files_analyzed": 1,
+          "files_changed": 1,
+          "files_considered": 27,
+          "files_removed": 0,
+          "files_reused": 26,
+          "full_rescan_reasons": [],
+          "invalidated_relationships": 0,
+          "invalidated_sample": [],
+          "nodes": 105,
+          "nodes_added": 0,
+          "nodes_changed": 0,
+          "nodes_removed": 0,
+          "previous_graph": "read",
+          "renamed": [],
+          "timings": {
+            "graph_s": 0.0155,
+            "scan_s": 0.0406,
+            "verification_s": 0.0158,
+            "write_s": 0.0022
+          }
+        },
+        "graph_bytes": 97986,
+        "cache_bytes": 16559,
+        "peak_rss_kib": 37164,
+        "cli_queries": {
+          "show": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0776,
+              "p95_s": 0.0831,
+              "min_s": 0.0765,
+              "max_s": 0.0846,
+              "mean_s": 0.0787
+            },
+            "output_bytes": 2016,
+            "output_tokens_estimate": 504,
+            "exit": 0
+          },
+          "neighbors_depth2": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0889,
+              "p95_s": 0.0931,
+              "min_s": 0.0769,
+              "max_s": 0.0944,
+              "mean_s": 0.0853
+            },
+            "output_bytes": 2059,
+            "output_tokens_estimate": 515,
+            "exit": 0
+          },
+          "gaps": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0806,
+              "p95_s": 0.0877,
+              "min_s": 0.075,
+              "max_s": 0.088,
+              "mean_s": 0.0819
+            },
+            "output_bytes": 2465,
+            "output_tokens_estimate": 616,
+            "exit": 0
+          },
+          "status": {
+            "time": {
+              "n": 7,
+              "p50_s": 0.0853,
+              "p95_s": 0.0933,
+              "min_s": 0.0785,
+              "max_s": 0.0951,
+              "mean_s": 0.0856
+            },
+            "output_bytes": 616,
+            "output_tokens_estimate": 154,
+            "exit": 0
+          }
+        }
+      },
+      "affected": {
+        "autoclose-last-activity": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3629,
+              "p95_s": 0.3743,
+              "min_s": 0.3597,
+              "max_s": 0.3755,
+              "mean_s": 0.366
+            },
+            "run_all": false,
+            "flows_to_run": 45,
+            "added_by_graph": 38,
+            "attribution": {
+              "worker.js": "whole-file"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 2277,
+            "output_tokens_estimate": 569
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3226,
+            "p95_s": 0.3328,
+            "min_s": 0.3212,
+            "max_s": 0.334,
+            "mean_s": 0.3259
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 7,
+          "output_bytes": 3957,
+          "output_tokens_estimate": 989
+        },
+        "email-check-and-indexes": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3539,
+              "p95_s": 0.3567,
+              "min_s": 0.3532,
+              "max_s": 0.3571,
+              "mean_s": 0.3547
+            },
+            "run_all": true,
+            "flows_to_run": 79,
+            "added_by_graph": 0,
+            "attribution": {
+              "db.js": "whole-file"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 2731,
+            "output_tokens_estimate": 683
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3247,
+            "p95_s": 0.3299,
+            "min_s": 0.3226,
+            "max_s": 0.3305,
+            "mean_s": 0.3259
+          },
+          "verdict": "CANNOT NARROW",
+          "run_all": true,
+          "flows_to_run": 79,
+          "output_bytes": 2910,
+          "output_tokens_estimate": 728
+        },
+        "invite-expiry": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3992,
+              "p95_s": 0.4129,
+              "min_s": 0.3967,
+              "max_s": 0.4145,
+              "mean_s": 0.4034
+            },
+            "run_all": false,
+            "flows_to_run": 10,
+            "added_by_graph": 8,
+            "attribution": {
+              "server.js": "route-span"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 1056,
+            "output_tokens_estimate": 264
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3334,
+            "p95_s": 0.353,
+            "min_s": 0.329,
+            "max_s": 0.3552,
+            "mean_s": 0.3392
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2560,
+          "output_tokens_estimate": 640
+        },
+        "reply-email-setting": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3672,
+              "p95_s": 0.3883,
+              "min_s": 0.3663,
+              "max_s": 0.3906,
+              "mean_s": 0.3747
+            },
+            "run_all": false,
+            "flows_to_run": 33,
+            "added_by_graph": 31,
+            "attribution": {
+              "server.js": "route-span"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 1469,
+            "output_tokens_estimate": 367
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3317,
+            "p95_s": 0.3341,
+            "min_s": 0.3185,
+            "max_s": 0.3344,
+            "mean_s": 0.3282
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2560,
+          "output_tokens_estimate": 640
+        },
+        "search-ignores-case": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3888,
+              "p95_s": 0.3967,
+              "min_s": 0.3814,
+              "max_s": 0.3975,
+              "mean_s": 0.3892
+            },
+            "run_all": false,
+            "flows_to_run": 33,
+            "added_by_graph": 31,
+            "attribution": {
+              "server.js": "route-span"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 1408,
+            "output_tokens_estimate": 352
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3357,
+            "p95_s": 0.3434,
+            "min_s": 0.334,
+            "max_s": 0.3442,
+            "mean_s": 0.338
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2560,
+          "output_tokens_estimate": 640
+        },
+        "signup-form-tidy": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3613,
+              "p95_s": 0.3627,
+              "min_s": 0.3594,
+              "max_s": 0.3628,
+              "mean_s": 0.3612
+            },
+            "run_all": false,
+            "flows_to_run": 4,
+            "added_by_graph": 0,
+            "attribution": {
+              "public/signup.html": "whole-file"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 784,
+            "output_tokens_estimate": 196
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3428,
+            "p95_s": 0.347,
+            "min_s": 0.3259,
+            "max_s": 0.3474,
+            "mean_s": 0.3387
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 4,
+          "output_bytes": 3676,
+          "output_tokens_estimate": 919
+        },
+        "ticket-lookup-helper": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3973,
+              "p95_s": 0.4068,
+              "min_s": 0.3847,
+              "max_s": 0.4078,
+              "mean_s": 0.3966
+            },
+            "run_all": false,
+            "flows_to_run": 48,
+            "added_by_graph": 46,
+            "attribution": {
+              "server.js": "route-span"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 2283,
+            "output_tokens_estimate": 571
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3332,
+            "p95_s": 0.3337,
+            "min_s": 0.3294,
+            "max_s": 0.3338,
+            "mean_s": 0.3321
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2560,
+          "output_tokens_estimate": 640
+        },
+        "ticket-messages-helper": {
+          "graph_impact": {
+            "time": {
+              "n": 3,
+              "p50_s": 0.3948,
+              "p95_s": 0.4002,
+              "min_s": 0.3712,
+              "max_s": 0.4008,
+              "mean_s": 0.3889
+            },
+            "run_all": false,
+            "flows_to_run": 33,
+            "added_by_graph": 31,
+            "attribution": {
+              "server.js": "route-span"
+            },
+            "superset_of_ct_affected": true,
+            "output_bytes": 1726,
+            "output_tokens_estimate": 432
+          },
+          "time": {
+            "n": 3,
+            "p50_s": 0.3355,
+            "p95_s": 0.3535,
+            "min_s": 0.3286,
+            "max_s": 0.3555,
+            "mean_s": 0.3399
+          },
+          "verdict": "SELECTED",
+          "run_all": false,
+          "flows_to_run": 2,
+          "output_bytes": 2560,
+          "output_tokens_estimate": 640
+        }
+      }
+    }
+  },
+  "skills": {
+    "ct-discover": {
+      "bytes": 10571,
+      "tokens_estimate": 2643
+    },
+    "ct-run": {
+      "bytes": 21906,
+      "tokens_estimate": 5476
+    },
+    "ct-fix": {
+      "bytes": 6519,
+      "tokens_estimate": 1630
+    },
+    "ct-ready-check": {
+      "bytes": 6877,
+      "tokens_estimate": 1719
+    }
+  },
+  "large_fixture": {
+    "files": 301,
+    "routes": 2000,
+    "pages": 200,
+    "inventory": {
+      "command": ".clickthrough/bin/ct-inventory.py --json",
+      "first_run_s": 0.3305,
+      "repeat_unchanged": {
+        "n": 7,
+        "p50_s": 0.3011,
+        "p95_s": 0.3089,
+        "min_s": 0.2876,
+        "max_s": 0.3096,
+        "mean_s": 0.2989
+      },
+      "after_one_file_change": {
+        "n": 7,
+        "p50_s": 0.3076,
+        "p95_s": 0.3195,
+        "min_s": 0.2905,
+        "max_s": 0.3242,
+        "mean_s": 0.3067
+      },
+      "output_bytes": 284619,
+      "output_tokens_estimate": 71155,
+      "peak_rss_kib": 42628,
+      "exit_codes": [
+        0
+      ],
+      "files": {
+        "walked": 306,
+        "read": 301,
+        "in_process_scan_s": 0.1734,
+        "items": 2200
+      }
+    },
+    "graph": {
+      "cold": {
+        "n": 7,
+        "p50_s": 0.5623,
+        "p95_s": 0.6044,
+        "min_s": 0.543,
+        "max_s": 0.6113,
+        "mean_s": 0.5718
+      },
+      "unchanged": {
+        "n": 7,
+        "p50_s": 0.4598,
+        "p95_s": 0.4833,
+        "min_s": 0.4541,
+        "max_s": 0.4866,
+        "mean_s": 0.4648
+      },
+      "one_file_change": {
+        "n": 7,
+        "p50_s": 0.4637,
+        "p95_s": 0.4962,
+        "min_s": 0.4563,
+        "max_s": 0.5031,
+        "mean_s": 0.4718
+      },
+      "cold_stats": {
+        "cache_hit_rate": 0.0,
+        "edges": 2600,
+        "edges_added": 2600,
+        "edges_changed": 0,
+        "edges_removed": 0,
+        "elapsed_s": 0.5121,
+        "files_added": 301,
+        "files_analyzed": 301,
+        "files_changed": 0,
+        "files_considered": 301,
+        "files_removed": 0,
+        "files_reused": 0,
+        "full_rescan_reasons": [
+          "no file cache"
+        ],
+        "invalidated_relationships": 0,
+        "invalidated_sample": [],
+        "nodes": 2500,
+        "nodes_added": 2500,
+        "nodes_changed": 0,
+        "nodes_removed": 0,
+        "previous_graph": "no graph yet",
+        "renamed": [],
+        "timings": {
+          "graph_s": 0.2605,
+          "scan_s": 0.2067,
+          "verification_s": 0.0228,
+          "write_s": 0.018
+        }
+      },
+      "unchanged_stats": {
+        "cache_hit_rate": 1.0,
+        "edges": 2600,
+        "edges_added": 0,
+        "edges_changed": 0,
+        "edges_removed": 0,
+        "elapsed_s": 0.3858,
+        "files_added": 0,
+        "files_analyzed": 0,
+        "files_changed": 0,
+        "files_considered": 301,
+        "files_removed": 0,
+        "files_reused": 301,
+        "full_rescan_reasons": [],
+        "invalidated_relationships": 0,
+        "invalidated_sample": [],
+        "nodes": 2500,
+        "nodes_added": 0,
+        "nodes_changed": 0,
+        "nodes_removed": 0,
+        "previous_graph": "read",
+        "renamed": [],
+        "timings": {
+          "graph_s": 0.2464,
+          "scan_s": 0.0206,
+          "verification_s": 0.0201,
+          "write_s": 0.0187
+        }
+      },
+      "change_stats": {
+        "cache_hit_rate": 0.9967,
+        "edges": 2600,
+        "edges_added": 0,
+        "edges_changed": 0,
+        "edges_removed": 0,
+        "elapsed_s": 0.3901,
+        "files_added": 0,
+        "files_analyzed": 1,
+        "files_changed": 1,
+        "files_considered": 301,
+        "files_removed": 0,
+        "files_reused": 300,
+        "full_rescan_reasons": [],
+        "invalidated_relationships": 0,
+        "invalidated_sample": [],
+        "nodes": 2500,
+        "nodes_added": 0,
+        "nodes_changed": 0,
+        "nodes_removed": 0,
+        "previous_graph": "read",
+        "renamed": [],
+        "timings": {
+          "graph_s": 0.2461,
+          "scan_s": 0.0222,
+          "verification_s": 0.0206,
+          "write_s": 0.0193
+        }
+      },
+      "graph_bytes": 1682450,
+      "cache_bytes": 361500,
+      "peak_rss_kib": 61892,
+      "cli_queries": {
+        "show": {
+          "time": {
+            "n": 7,
+            "p50_s": 0.1747,
+            "p95_s": 0.1803,
+            "min_s": 0.1713,
+            "max_s": 0.1813,
+            "mean_s": 0.1749
+          },
+          "output_bytes": 59,
+          "output_tokens_estimate": 15,
+          "exit": 1
+        },
+        "neighbors_depth2": {
+          "time": {
+            "n": 7,
+            "p50_s": 0.1747,
+            "p95_s": 0.1801,
+            "min_s": 0.1478,
+            "max_s": 0.1802,
+            "mean_s": 0.1725
+          },
+          "output_bytes": 59,
+          "output_tokens_estimate": 15,
+          "exit": 1
+        },
+        "gaps": {
+          "time": {
+            "n": 7,
+            "p50_s": 0.1696,
+            "p95_s": 0.1737,
+            "min_s": 0.1502,
+            "max_s": 0.1738,
+            "mean_s": 0.1655
+          },
+          "output_bytes": 54932,
+          "output_tokens_estimate": 13733,
+          "exit": 0
+        },
+        "status": {
+          "time": {
+            "n": 7,
+            "p50_s": 0.1837,
+            "p95_s": 0.1895,
+            "min_s": 0.1709,
+            "max_s": 0.1899,
+            "mean_s": 0.1823
+          },
+          "output_bytes": 620,
+          "output_tokens_estimate": 155,
+          "exit": 0
+        }
+      }
+    }
+  }
+}

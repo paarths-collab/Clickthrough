@@ -1,0 +1,209 @@
+== shell: passed
+20 skills ok
+== frontmatter: passed
+test_ai_app_demo: ok, 8 tests
+test_benchmark_workflow: ok, 5 tests
+test_ci_guard_template: ok, 21 tests
+test_ci_risk_template: ok, 13 tests
+test_ci_template: ok, 6 tests
+test_claude_runner_example: ok, 12 tests
+test_collect_run: ok, 7 tests
+test_ct_adopt: ok, 72 tests
+test_ct_affected: ok, 88 tests
+test_ct_affected_gate: ok, 2 tests
+test_ct_affected_receipts: ok, 11 tests
+test_ct_api_traffic: ok, 20 tests
+test_ct_applicable: ok, 102 tests
+test_ct_approve: ok, 14 tests
+test_ct_approve_list: ok, 12 tests
+test_ct_benchmark: ok, 31 tests
+test_ct_budget: ok, 29 tests
+test_ct_cancel_lifecycle: ok, 4 tests
+test_ct_changes: ok, 19 tests
+test_ct_check: ok, 219 tests
+test_ct_cli: ok, 12 tests
+test_ct_compare: ok, 7 tests
+test_ct_complaint: ok, 39 tests
+test_ct_dashboard: ok, 27 tests
+test_ct_doctor: ok, 19 tests
+test_ct_double: ok, 22 tests
+test_ct_env: ok, 30 tests
+test_ct_env_accounts: ok, 13 tests
+test_ct_env_clock: ok, 19 tests
+test_ct_env_prod_guard: ok, 66 tests
+test_ct_env_prove: ok, 16 tests
+test_ct_env_snapshot: ok, 12 tests
+test_ct_evals: ok, 2 tests
+test_ct_export: ok, 14 tests
+test_ct_github: ok, 101 tests
+test_ct_github_app: ok, 28 tests
+test_ct_graph: ok, 23 tests
+test_ct_graph_cache: ok, 9 tests
+test_ct_graph_diagnose: ok, 18 tests
+test_ct_graph_evidence: ok, 14 tests
+test_ct_graph_incremental: ok, 12 tests
+test_ct_graph_memory: ok, 18 tests
+test_ct_graph_query: ok, 22 tests
+test_ct_graph_view: ok, 21 tests
+test_ct_guard: ok, 35 tests
+test_ct_guard_flows: ok, 23 tests
+test_ct_history: ok, 72 tests
+test_ct_hook: ok, 39 tests
+test_ct_identity_submodule: ok, 8 tests
+test_ct_import_session: ok, 14 tests
+test_ct_imported_helpers: ok, 24 tests
+test_ct_install: ok, 61 tests
+test_ct_intent: ok, 20 tests
+test_ct_intent_context: ok, 9 tests
+test_ct_inventory: ok, 111 tests
+test_ct_inventory_review: ok, 15 tests
+test_ct_isolate: ok, 42 tests
+test_ct_isolate_real: ok, 4 tests
+test_ct_lifecycle: ok, 13 tests
+test_ct_live: ok, 39 tests
+test_ct_mcp: ok, 40 tests
+test_ct_mcp_graph: ok, 6 tests
+test_ct_mcp_one: ok, 38 tests
+test_ct_mcp_wording: ok, 4 tests
+test_ct_mutate: ok, 35 tests
+test_ct_new_run: ok, 11 tests
+test_ct_pairs: ok, 42 tests
+test_ct_parallel: ok, 38 tests
+test_ct_parallel_supersede: ok, 9 tests
+test_ct_probe: ok, 44 tests
+test_ct_prune: ok, 39 tests
+test_ct_quick: ok, 135 tests
+test_ct_quick_docker_real: ok, 2 tests
+test_ct_quick_oom: ok, 5 tests
+test_ct_quick_stop: ok, 6 tests
+test_ct_receipt_binding: ok, 9 tests
+test_ct_receipt_fail_closed: ok, 37 tests
+test_ct_record: ok, 36 tests
+test_ct_redaction_corpus: ok, 41 tests
+test_ct_redaction_never_worse: ok, 27 tests
+test_ct_repeat: ok, 35 tests
+test_ct_requirements: ok, 57 tests
+test_ct_review: ok, 10 tests
+test_ct_review_gate: ok, 27 tests
+test_ct_risk: ok, 42 tests
+test_ct_run_all: ok, 28 tests
+test_ct_run_process_group: ok, 2 tests
+test_ct_run_quick_binding: ok, 2 tests
+test_ct_run_quick_stop: ok, 11 tests
+test_ct_run_receipt: ok, 110 tests
+test_ct_signals: ok, 7 tests
+test_ct_summary: ok, 55 tests
+test_ct_target_contract: ok, 12 tests
+test_ct_trace: ok, 26 tests
+test_ct_trace_file_after_run: ok, 17 tests
+test_ct_trace_rules: ok, 4 tests
+test_ct_video: ok, 38 tests
+test_ct_visual: ok, 96 tests
+test_ct_watch: ok, 25 tests
+test_demo_docs: ok, 2 tests
+test_doc_references: ok, 12 tests
+test_exit_codes: ok, 10 tests
+test_install_python: ok, 5 tests
+test_integrations: ok, 32 tests
+test_multi_user_demo: ok, 4 tests
+test_named_paths: ok, 8 tests
+test_pack_workflow: ok, 12 tests
+test_package: ok, 27 tests
+test_plugin_manifest: ok, 4 tests
+test_quickstart_recipes: ok, 2 tests
+test_release_limits_docs: ok, 6 tests
+test_report_template: ok, 3 tests
+test_responsive_demo: ok, 7 tests
+test_run_cohort: ok, 12 tests
+test_run_cost: ok, 12 tests
+test_score_run: ok, 37 tests
+test_skill_guidance: ok, 39 tests
+test_skill_references: ok, 12 tests
+test_support: ok, 6 tests
+test_verify: ok, 22 tests
+test_verify_installer: ok, 2 tests
+test_workflow_pins: ok, 1 tests
+
+122 modules, 3273 tests, 0 modules failed
+== unittest: passed
+skills   -> .claude/skills/ (ct-ai ct-cases ct-catalog ct-code ct-discover ct-env ct-evaluate ct-fix ct-flows ct-parallel ct-patterns ct-preflight ct-ready-check ct-repro ct-review ct-run ct-score ct-security ct-setup ct-test )
+rules    -> appended to CLAUDE.md
+skills   -> .agents/skills/ (ct-ai ct-cases ct-catalog ct-code ct-discover ct-env ct-evaluate ct-fix ct-flows ct-parallel ct-patterns ct-preflight ct-ready-check ct-repro ct-review ct-run ct-score ct-security ct-setup ct-test )
+rules    -> appended to AGENTS.md
+folder   -> .clickthrough/ (guide, templates, bin)
+created  -> .clickthrough/flows.yaml
+created  -> .clickthrough/tool-gaps.md
+created  -> .clickthrough/bugs.yaml
+created  -> .clickthrough/coverage.yaml
+ignore   -> added .clickthrough/runs/ to .gitignore
+ignore   -> added .clickthrough/proof/ to .gitignore
+ignore   -> added .clickthrough/complaints/ to .gitignore
+ignore   -> added .clickthrough-backups/ to .gitignore
+ignore   -> added .ct-install.lock to .gitignore
+ignore   -> added clickthrough-tests/.results/ to .gitignore
+ignore   -> added clickthrough-tests/stack/env.test to .gitignore
+
+Installed. Next:
+  1. Check the runner can start (needs Python 3.11+ and PyYAML):
+       python3 .clickthrough/bin/ct.py doctor
+     It exits 0 on a fresh install and names the next step in next_action.
+  2. Review the installed files. If you choose to publish them:
+       git add .claude/skills CLAUDE.md .agents/skills AGENTS.md .clickthrough .gitignore
+     Sessions only see what is on the branch they start from: merge it
+     into your default branch (or start sessions on this branch).
+  3. Open a NEW session (skills load when a session starts), one that did
+     not build the product, and ask:
+       "Is this project ready for real users? Use ct-run."
+     Add "auto" to run without stopping for your review.
+
+From now on, building sessions run ct-ready-check before saying "done".
+Cursor picks up the skills from .agents/skills/ and the rules from AGENTS.md
+(installed by the codex, cursor and both modes).
+Optional: if no README or spec says what the product is for, write it in
+.clickthrough/flows.yaml (product.purpose).
+Backup of replaced files: /tmp/ct-verify.t86HnY/target/.clickthrough-backups/e128572315e6413aa9b966025a452b74
+skills   -> .claude/skills/ (ct-ai ct-cases ct-catalog ct-code ct-discover ct-env ct-evaluate ct-fix ct-flows ct-parallel ct-patterns ct-preflight ct-ready-check ct-repro ct-review ct-run ct-score ct-security ct-setup ct-test )
+rules    -> CLAUDE.md already up to date
+skills   -> .agents/skills/ (ct-ai ct-cases ct-catalog ct-code ct-discover ct-env ct-evaluate ct-fix ct-flows ct-parallel ct-patterns ct-preflight ct-ready-check ct-repro ct-review ct-run ct-score ct-security ct-setup ct-test )
+rules    -> AGENTS.md already up to date
+folder   -> .clickthrough/ (guide, templates, bin)
+kept     -> .clickthrough/flows.yaml (already there)
+kept     -> .clickthrough/tool-gaps.md (already there)
+kept     -> .clickthrough/bugs.yaml (already there)
+kept     -> .clickthrough/coverage.yaml (already there)
+ignore   -> .gitignore already has .clickthrough/runs/
+ignore   -> .gitignore already has .clickthrough/proof/
+ignore   -> .gitignore already has .clickthrough/complaints/
+ignore   -> .gitignore already has .clickthrough-backups/
+ignore   -> .gitignore already has .ct-install.lock
+ignore   -> .gitignore already has clickthrough-tests/.results/
+ignore   -> .gitignore already has clickthrough-tests/stack/env.test
+
+Installed. Next:
+  1. Check the runner can start (needs Python 3.11+ and PyYAML):
+       python3 .clickthrough/bin/ct.py doctor
+     It exits 0 on a fresh install and names the next step in next_action.
+  2. Review the installed files. If you choose to publish them:
+       git add .claude/skills .agents/skills .clickthrough
+     Sessions only see what is on the branch they start from: merge it
+     into your default branch (or start sessions on this branch).
+  3. Open a NEW session (skills load when a session starts), one that did
+     not build the product, and ask:
+       "Is this project ready for real users? Use ct-run."
+     Add "auto" to run without stopping for your review.
+
+From now on, building sessions run ct-ready-check before saying "done".
+Cursor picks up the skills from .agents/skills/ and the rules from AGENTS.md
+(installed by the codex, cursor and both modes).
+Optional: if no README or spec says what the product is for, write it in
+.clickthrough/flows.yaml (product.purpose).
+Backup of replaced files: /tmp/ct-verify.t86HnY/target/.clickthrough-backups/43f196c8d09244f9a38b996f95857ba4
+== installer: passed
+All checks passed!
+== lint: passed
+
+verify summary
+  passed:  shell frontmatter unittest installer lint
+  skipped: none
+  failed:  none
+verify: OK

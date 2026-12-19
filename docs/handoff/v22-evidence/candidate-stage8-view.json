@@ -1,0 +1,67 @@
+{
+ "checkout": {
+  "page_bytes": 109228,
+  "data_bytes": 60350,
+  "script_css_bytes": 45029,
+  "graph_nodes": 69,
+  "graph_edges": 122,
+  "embedded_nodes": 69,
+  "embedded_edges": 122,
+  "build_page_p50_s": 0.114,
+  "build_page_max_s": 0.161,
+  "impact_shown": true,
+  "diagnose_groups": 10
+ },
+ "sample-app": {
+  "page_bytes": 279414,
+  "data_bytes": 230872,
+  "script_css_bytes": 45029,
+  "graph_nodes": 238,
+  "graph_edges": 878,
+  "embedded_nodes": 238,
+  "embedded_edges": 874,
+  "build_page_p50_s": 0.201,
+  "build_page_max_s": 0.207,
+  "impact_shown": false,
+  "diagnose_groups": 0
+ },
+ "sample-app-hard": {
+  "page_bytes": 510688,
+  "data_bytes": 462143,
+  "script_css_bytes": 45029,
+  "graph_nodes": 462,
+  "graph_edges": 1696,
+  "embedded_nodes": 462,
+  "embedded_edges": 1687,
+  "build_page_p50_s": 0.42,
+  "build_page_max_s": 0.431,
+  "impact_shown": false,
+  "diagnose_groups": 0
+ },
+ "hard-changed": {
+  "page_bytes": 510527,
+  "data_bytes": 461975,
+  "script_css_bytes": 45029,
+  "graph_nodes": 462,
+  "graph_edges": 1696,
+  "embedded_nodes": 462,
+  "embedded_edges": 1687,
+  "build_page_p50_s": 1.199,
+  "build_page_max_s": 1.233,
+  "impact_shown": true,
+  "diagnose_groups": 0
+ },
+ "large": {
+  "page_bytes": 305778,
+  "data_bytes": 257273,
+  "script_css_bytes": 45029,
+  "graph_nodes": 2763,
+  "graph_edges": 1220,
+  "embedded_nodes": 600,
+  "embedded_edges": 974,
+  "build_page_p50_s": 0.257,
+  "build_page_max_s": 0.281,
+  "impact_shown": false,
+  "diagnose_groups": 0
+ }
+}

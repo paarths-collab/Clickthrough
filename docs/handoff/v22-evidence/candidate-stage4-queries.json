@@ -1,0 +1,1019 @@
+{
+ "tool_list": {
+  "head_8_tools": {
+   "chars": 4510,
+   "tokens_est_chars4": 1128,
+   "tokens_est_chars3": 1504
+  },
+  "now_9_tools": {
+   "chars": 6185,
+   "tokens_est_chars4": 1547,
+   "tokens_est_chars3": 2062
+  },
+  "graph_tool_alone": {
+   "chars": 1674,
+   "tokens_est_chars4": 419,
+   "tokens_est_chars3": 558
+  },
+  "alternative_10_graph_tools_alone": {
+   "chars": 8281,
+   "tokens_est_chars4": 2071,
+   "tokens_est_chars3": 2761
+  },
+  "note": "compact JSON of the tools/list result; the client may re-serialize it"
+ },
+ "apps": {
+  "sample-app": {
+   "meta": {
+    "fake_success": "F004",
+    "failed": "F006",
+    "flows": 40,
+    "root": "<scratch>/s4/bench-sample-app",
+    "post_route": "POST /api/login",
+    "deep_screen": "screen:/settings.html"
+   },
+   "sizes_failures_no_change": {
+    "overview L1": {
+     "chars": 673,
+     "tokens_est_chars4": 169,
+     "tokens_est_chars3": 225,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "overview L2": {
+     "chars": 1795,
+     "tokens_est_chars4": 449,
+     "tokens_est_chars3": 599,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "overview L3": {
+     "chars": 2044,
+     "tokens_est_chars4": 511,
+     "tokens_est_chars3": 682,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next L1": {
+     "chars": 714,
+     "tokens_est_chars4": 179,
+     "tokens_est_chars3": 238,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next L2": {
+     "chars": 714,
+     "tokens_est_chars4": 179,
+     "tokens_est_chars3": 238,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next L3": {
+     "chars": 714,
+     "tokens_est_chars4": 179,
+     "tokens_est_chars3": 238,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "untested L1": {
+     "chars": 1101,
+     "tokens_est_chars4": 276,
+     "tokens_est_chars3": 367,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "untested L2": {
+     "chars": 2017,
+     "tokens_est_chars4": 505,
+     "tokens_est_chars3": 673,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "untested L3": {
+     "chars": 2017,
+     "tokens_est_chars4": 505,
+     "tokens_est_chars3": 673,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "explain failed flow L1": {
+     "chars": 1102,
+     "tokens_est_chars4": 276,
+     "tokens_est_chars3": 368,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain failed flow L2": {
+     "chars": 1210,
+     "tokens_est_chars4": 303,
+     "tokens_est_chars3": 404,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain failed flow L3": {
+     "chars": 1341,
+     "tokens_est_chars4": 336,
+     "tokens_est_chars3": 447,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain fake success L1": {
+     "chars": 1403,
+     "tokens_est_chars4": 351,
+     "tokens_est_chars3": 468,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain fake success L2": {
+     "chars": 1513,
+     "tokens_est_chars4": 379,
+     "tokens_est_chars3": 505,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain fake success L3": {
+     "chars": 1644,
+     "tokens_est_chars4": 411,
+     "tokens_est_chars3": 548,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "evidence failed flow L1": {
+     "chars": 761,
+     "tokens_est_chars4": 191,
+     "tokens_est_chars3": 254,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "evidence failed flow L2": {
+     "chars": 761,
+     "tokens_est_chars4": 191,
+     "tokens_est_chars3": 254,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "evidence failed flow L3": {
+     "chars": 761,
+     "tokens_est_chars4": 191,
+     "tokens_est_chars3": 254,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "api POST route L1": {
+     "chars": 1110,
+     "tokens_est_chars4": 278,
+     "tokens_est_chars3": 370,
+     "blockers": 3,
+     "paged": false,
+     "truncated": false
+    },
+    "api POST route L2": {
+     "chars": 1110,
+     "tokens_est_chars4": 278,
+     "tokens_est_chars3": 370,
+     "blockers": 3,
+     "paged": false,
+     "truncated": false
+    },
+    "api POST route L3": {
+     "chars": 1917,
+     "tokens_est_chars4": 480,
+     "tokens_est_chars3": 639,
+     "blockers": 3,
+     "paged": false,
+     "truncated": false
+    },
+    "dependencies screen L1": {
+     "chars": 837,
+     "tokens_est_chars4": 210,
+     "tokens_est_chars3": 279,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "dependencies screen L2": {
+     "chars": 1734,
+     "tokens_est_chars4": 434,
+     "tokens_est_chars3": 578,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "dependencies screen L3": {
+     "chars": 1734,
+     "tokens_est_chars4": 434,
+     "tokens_est_chars3": 578,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "path_to deep screen L1": {
+     "chars": 608,
+     "tokens_est_chars4": 152,
+     "tokens_est_chars3": 203,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "path_to deep screen L2": {
+     "chars": 738,
+     "tokens_est_chars4": 185,
+     "tokens_est_chars3": 246,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "path_to deep screen L3": {
+     "chars": 738,
+     "tokens_est_chars4": 185,
+     "tokens_est_chars3": 246,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    }
+   },
+   "latency_inprocess_read_only": {
+    "overview": {
+     "p50_s": 0.0506,
+     "p95_s": 0.0552,
+     "runs": 15
+    },
+    "next": {
+     "p50_s": 0.0507,
+     "p95_s": 0.0593,
+     "runs": 15
+    },
+    "untested": {
+     "p50_s": 0.0474,
+     "p95_s": 0.054,
+     "runs": 15
+    },
+    "explain failed flow": {
+     "p50_s": 0.0505,
+     "p95_s": 0.0539,
+     "runs": 15
+    },
+    "explain fake success": {
+     "p50_s": 0.049,
+     "p95_s": 0.0533,
+     "runs": 15
+    }
+   },
+   "latency_cli_read_only": {
+    "overview": {
+     "p50_s": 0.1258,
+     "p95_s": 0.1362,
+     "runs": 15
+    },
+    "next": {
+     "p50_s": 0.1354,
+     "p95_s": 0.1385,
+     "runs": 15
+    },
+    "explain failed flow": {
+     "p50_s": 0.1285,
+     "p95_s": 0.144,
+     "runs": 15
+    }
+   },
+   "latency_mcp_stdio": {
+    "overview": {
+     "p50_s": 0.1263,
+     "p95_s": 0.136,
+     "runs": 15
+    },
+    "next": {
+     "p50_s": 0.1222,
+     "p95_s": 0.1247,
+     "runs": 15
+    },
+    "explain failed flow": {
+     "p50_s": 0.1321,
+     "p95_s": 0.1459,
+     "runs": 15
+    }
+   },
+   "mcp_text_sizes_L1": {
+    "overview": {
+     "chars": 798,
+     "tokens_est_chars4": 200,
+     "tokens_est_chars3": 266
+    },
+    "next": {
+     "chars": 839,
+     "tokens_est_chars4": 210,
+     "tokens_est_chars3": 280
+    },
+    "explain failed flow": {
+     "chars": 1227,
+     "tokens_est_chars4": 307,
+     "tokens_est_chars3": 409
+    },
+    "overview L2 repeated with since (delta)": {
+     "chars": 432,
+     "tokens_est_chars4": 108,
+     "tokens_est_chars3": 144
+    }
+   },
+   "change": "one statement added inside the POST /api/tasks handler (server.js)",
+   "sizes_after_change": {
+    "impact localized L1": {
+     "chars": 1270,
+     "tokens_est_chars4": 318,
+     "tokens_est_chars3": 424,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "impact localized L2": {
+     "chars": 3417,
+     "tokens_est_chars4": 855,
+     "tokens_est_chars3": 1139,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "impact localized L3": {
+     "chars": 5790,
+     "tokens_est_chars4": 1448,
+     "tokens_est_chars3": 1930,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "changes since previous build L1": {
+     "chars": 1793,
+     "tokens_est_chars4": 449,
+     "tokens_est_chars3": 598,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "changes since previous build L2": {
+     "chars": 3112,
+     "tokens_est_chars4": 778,
+     "tokens_est_chars3": 1038,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "changes since previous build L3": {
+     "chars": 3112,
+     "tokens_est_chars4": 778,
+     "tokens_est_chars3": 1038,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "next after change L1": {
+     "chars": 990,
+     "tokens_est_chars4": 248,
+     "tokens_est_chars3": 330,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next after change L2": {
+     "chars": 1074,
+     "tokens_est_chars4": 269,
+     "tokens_est_chars3": 358,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next after change L3": {
+     "chars": 1074,
+     "tokens_est_chars4": 269,
+     "tokens_est_chars3": 358,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "overview after change L1": {
+     "chars": 846,
+     "tokens_est_chars4": 212,
+     "tokens_est_chars3": 282,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "overview after change L2": {
+     "chars": 1994,
+     "tokens_est_chars4": 499,
+     "tokens_est_chars3": 665,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "overview after change L3": {
+     "chars": 4367,
+     "tokens_est_chars4": 1092,
+     "tokens_est_chars3": 1456,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    }
+   },
+   "impact_answer_L1": {
+    "ask": "impact",
+    "blockers": [
+     "F004 contradicted: the test passed while an outcome or request failed (last run; its evidence is now stale) (P0)",
+     "F006 failed (last run; its evidence is now stale) (P0)"
+    ],
+    "warnings": [],
+    "uncertainty": [
+     "effects (email, data writes, outbound calls) are attributed to routes by position (low confidence)"
+    ],
+    "answer": {
+     "changed": [
+      "data:table:sessions",
+      "data:table:tasks"
+     ],
+     "changed_files": [
+      "server.js"
+     ],
+     "affected_flows": [
+      "F004",
+      "F001",
+      "F006",
+      "F010",
+      "F015",
+      "F016",
+      "F020",
+      "F022"
+     ],
+     "critical_requirements": [],
+     "reason": "2 other changed node(s), 1 file(s) changed as a whole (no narrower span); reached through 0 screen(s) and 0 flow(s); shared effects: data:table:sessions, data:table:tasks; cannot be narrowed: run every flow",
+     "first_test": "F004",
+     "unknown_dependencies": [],
+     "run_all": true,
+     "run_all_required_for_ready": true
+    },
+    "counts": {
+     "flows": 40,
+     "of": 40,
+     "changed": 2,
+     "from_ct_affected": 40,
+     "added_by_graph": 0
+    },
+    "confidence": "low",
+    "next": {
+     "do": "run",
+     "flows": [
+      "F004",
+      "F001",
+      "F006"
+     ],
+     "why": "affected by the change, most important first",
+     "via": "ct.py run --flow ID (or run_journey)"
+    },
+    "fresh": {
+     "graph": "a24cb9121775",
+     "product": "594122c500b9",
+     "rebuilt": false
+    },
+    "page": {
+     "list": "answer.affected_flows",
+     "total": 40,
+     "next_cursor": "OC5hYjk3NGVmYw"
+    },
+    "etag": "7568353096f3"
+   },
+   "latency_inprocess_impact": {
+    "impact localized": {
+     "p50_s": 0.1772,
+     "p95_s": 0.1846,
+     "runs": 15
+    }
+   },
+   "latency_mcp_impact": {
+    "impact localized": {
+     "p50_s": 0.2764,
+     "p95_s": 0.3101,
+     "runs": 15
+    }
+   },
+   "mcp_impact_text": {
+    "impact localized": {
+     "chars": 1395,
+     "tokens_est_chars4": 349,
+     "tokens_est_chars3": 465
+    },
+    "overview L2 repeated with since (delta)": {
+     "chars": 586,
+     "tokens_est_chars4": 147,
+     "tokens_est_chars3": 196
+    }
+   }
+  },
+  "sample-app-hard": {
+   "meta": {
+    "fake_success": "F003",
+    "failed": "F004",
+    "flows": 79,
+    "root": "<scratch>/s4/bench-sample-app-hard",
+    "post_route": "POST /api/canned",
+    "deep_screen": "screen:/new-ticket.html"
+   },
+   "sizes_failures_no_change": {
+    "overview L1": {
+     "chars": 676,
+     "tokens_est_chars4": 169,
+     "tokens_est_chars3": 226,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "overview L2": {
+     "chars": 2313,
+     "tokens_est_chars4": 579,
+     "tokens_est_chars3": 771,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "overview L3": {
+     "chars": 2562,
+     "tokens_est_chars4": 641,
+     "tokens_est_chars3": 854,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next L1": {
+     "chars": 714,
+     "tokens_est_chars4": 179,
+     "tokens_est_chars3": 238,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next L2": {
+     "chars": 714,
+     "tokens_est_chars4": 179,
+     "tokens_est_chars3": 238,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next L3": {
+     "chars": 714,
+     "tokens_est_chars4": 179,
+     "tokens_est_chars3": 238,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "untested L1": {
+     "chars": 1079,
+     "tokens_est_chars4": 270,
+     "tokens_est_chars3": 360,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "untested L2": {
+     "chars": 1901,
+     "tokens_est_chars4": 476,
+     "tokens_est_chars3": 634,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "untested L3": {
+     "chars": 1901,
+     "tokens_est_chars4": 476,
+     "tokens_est_chars3": 634,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "explain failed flow L1": {
+     "chars": 1004,
+     "tokens_est_chars4": 251,
+     "tokens_est_chars3": 335,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain failed flow L2": {
+     "chars": 1105,
+     "tokens_est_chars4": 277,
+     "tokens_est_chars3": 369,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain failed flow L3": {
+     "chars": 1236,
+     "tokens_est_chars4": 309,
+     "tokens_est_chars3": 412,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain fake success L1": {
+     "chars": 1179,
+     "tokens_est_chars4": 295,
+     "tokens_est_chars3": 393,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain fake success L2": {
+     "chars": 1289,
+     "tokens_est_chars4": 323,
+     "tokens_est_chars3": 430,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "explain fake success L3": {
+     "chars": 1420,
+     "tokens_est_chars4": 355,
+     "tokens_est_chars3": 474,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "evidence failed flow L1": {
+     "chars": 761,
+     "tokens_est_chars4": 191,
+     "tokens_est_chars3": 254,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "evidence failed flow L2": {
+     "chars": 761,
+     "tokens_est_chars4": 191,
+     "tokens_est_chars3": 254,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "evidence failed flow L3": {
+     "chars": 761,
+     "tokens_est_chars4": 191,
+     "tokens_est_chars3": 254,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "api POST route L1": {
+     "chars": 832,
+     "tokens_est_chars4": 208,
+     "tokens_est_chars3": 278,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "api POST route L2": {
+     "chars": 832,
+     "tokens_est_chars4": 208,
+     "tokens_est_chars3": 278,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "api POST route L3": {
+     "chars": 1306,
+     "tokens_est_chars4": 327,
+     "tokens_est_chars3": 436,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "dependencies screen L1": {
+     "chars": 867,
+     "tokens_est_chars4": 217,
+     "tokens_est_chars3": 289,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "dependencies screen L2": {
+     "chars": 1923,
+     "tokens_est_chars4": 481,
+     "tokens_est_chars3": 641,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "dependencies screen L3": {
+     "chars": 1923,
+     "tokens_est_chars4": 481,
+     "tokens_est_chars3": 641,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "path_to deep screen L1": {
+     "chars": 592,
+     "tokens_est_chars4": 148,
+     "tokens_est_chars3": 198,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "path_to deep screen L2": {
+     "chars": 785,
+     "tokens_est_chars4": 197,
+     "tokens_est_chars3": 262,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "path_to deep screen L3": {
+     "chars": 785,
+     "tokens_est_chars4": 197,
+     "tokens_est_chars3": 262,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    }
+   },
+   "latency_inprocess_read_only": {
+    "overview": {
+     "p50_s": 0.0925,
+     "p95_s": 0.1052,
+     "runs": 15
+    },
+    "next": {
+     "p50_s": 0.0906,
+     "p95_s": 0.1003,
+     "runs": 15
+    },
+    "untested": {
+     "p50_s": 0.098,
+     "p95_s": 0.101,
+     "runs": 15
+    },
+    "explain failed flow": {
+     "p50_s": 0.0976,
+     "p95_s": 0.1026,
+     "runs": 15
+    },
+    "explain fake success": {
+     "p50_s": 0.0872,
+     "p95_s": 0.0951,
+     "runs": 15
+    }
+   },
+   "latency_cli_read_only": {
+    "overview": {
+     "p50_s": 0.1575,
+     "p95_s": 0.1599,
+     "runs": 15
+    },
+    "next": {
+     "p50_s": 0.157,
+     "p95_s": 0.1642,
+     "runs": 15
+    },
+    "explain failed flow": {
+     "p50_s": 0.1566,
+     "p95_s": 0.1597,
+     "runs": 15
+    }
+   },
+   "latency_mcp_stdio": {
+    "overview": {
+     "p50_s": 0.1556,
+     "p95_s": 0.1665,
+     "runs": 15
+    },
+    "next": {
+     "p50_s": 0.1552,
+     "p95_s": 0.1577,
+     "runs": 15
+    },
+    "explain failed flow": {
+     "p50_s": 0.1778,
+     "p95_s": 0.1835,
+     "runs": 15
+    }
+   },
+   "mcp_text_sizes_L1": {
+    "overview": {
+     "chars": 801,
+     "tokens_est_chars4": 201,
+     "tokens_est_chars3": 267
+    },
+    "next": {
+     "chars": 839,
+     "tokens_est_chars4": 210,
+     "tokens_est_chars3": 280
+    },
+    "explain failed flow": {
+     "chars": 1129,
+     "tokens_est_chars4": 283,
+     "tokens_est_chars3": 377
+    },
+    "overview L2 repeated with since (delta)": {
+     "chars": 432,
+     "tokens_est_chars4": 108,
+     "tokens_est_chars3": 144
+    }
+   },
+   "change": "experiment/change-sets/invite-expiry.patch",
+   "sizes_after_change": {
+    "impact localized L1": {
+     "chars": 931,
+     "tokens_est_chars4": 233,
+     "tokens_est_chars3": 311,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "impact localized L2": {
+     "chars": 1521,
+     "tokens_est_chars4": 381,
+     "tokens_est_chars3": 507,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "impact localized L3": {
+     "chars": 2124,
+     "tokens_est_chars4": 531,
+     "tokens_est_chars3": 708,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "changes since previous build L1": {
+     "chars": 1397,
+     "tokens_est_chars4": 350,
+     "tokens_est_chars3": 466,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "changes since previous build L2": {
+     "chars": 2020,
+     "tokens_est_chars4": 505,
+     "tokens_est_chars3": 674,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "changes since previous build L3": {
+     "chars": 2020,
+     "tokens_est_chars4": 505,
+     "tokens_est_chars3": 674,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "next after change L1": {
+     "chars": 990,
+     "tokens_est_chars4": 248,
+     "tokens_est_chars3": 330,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next after change L2": {
+     "chars": 1074,
+     "tokens_est_chars4": 269,
+     "tokens_est_chars3": 358,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "next after change L3": {
+     "chars": 1074,
+     "tokens_est_chars4": 269,
+     "tokens_est_chars3": 358,
+     "blockers": 2,
+     "paged": false,
+     "truncated": false
+    },
+    "overview after change L1": {
+     "chars": 849,
+     "tokens_est_chars4": 213,
+     "tokens_est_chars3": 283,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "overview after change L2": {
+     "chars": 2488,
+     "tokens_est_chars4": 622,
+     "tokens_est_chars3": 830,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    },
+    "overview after change L3": {
+     "chars": 4861,
+     "tokens_est_chars4": 1216,
+     "tokens_est_chars3": 1621,
+     "blockers": 2,
+     "paged": true,
+     "truncated": false
+    }
+   },
+   "impact_answer_L1": {
+    "ask": "impact",
+    "blockers": [
+     "F003 contradicted: the test passed while an outcome or request failed (last run; its evidence is now stale) (P0)",
+     "F004 failed (last run; its evidence is now stale) (P0)"
+    ],
+    "warnings": [],
+    "uncertainty": [],
+    "answer": {
+     "changed": [
+      "GET /api/invites/:id",
+      "POST /api/invites/accept"
+     ],
+     "changed_files": [
+      "server.js"
+     ],
+     "affected_flows": [
+      "F066",
+      "F052",
+      "F053",
+      "F065",
+      "F056"
+     ],
+     "critical_requirements": [],
+     "reason": "2 changed route(s); reached through 1 screen(s) and 3 flow(s)",
+     "first_test": "F066",
+     "unknown_dependencies": [],
+     "run_all": false,
+     "run_all_required_for_ready": true
+    },
+    "counts": {
+     "flows": 5,
+     "of": 79,
+     "changed": 2,
+     "from_ct_affected": 2,
+     "added_by_graph": 3
+    },
+    "confidence": "high",
+    "next": {
+     "do": "run",
+     "flows": [
+      "F066",
+      "F052",
+      "F053"
+     ],
+     "why": "affected by the change, most important first",
+     "via": "ct.py run --flow ID (or run_journey)"
+    },
+    "fresh": {
+     "graph": "884e2ec48dfa",
+     "product": "4efce0c2b1ef",
+     "rebuilt": false
+    },
+    "etag": "420e57b496f3"
+   },
+   "latency_inprocess_impact": {
+    "impact localized": {
+     "p50_s": 0.3704,
+     "p95_s": 0.3938,
+     "runs": 15
+    }
+   },
+   "latency_mcp_impact": {
+    "impact localized": {
+     "p50_s": 0.4472,
+     "p95_s": 0.4615,
+     "runs": 15
+    }
+   },
+   "mcp_impact_text": {
+    "impact localized": {
+     "chars": 1056,
+     "tokens_est_chars4": 264,
+     "tokens_est_chars3": 352
+    },
+    "overview L2 repeated with since (delta)": {
+     "chars": 586,
+     "tokens_est_chars4": 147,
+     "tokens_est_chars3": 196
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,232 @@
+{
+ "diagnose_F4_L2": {
+  "ask": "diagnose",
+  "blockers": [
+   "F4 failed; contradicted (P0)"
+  ],
+  "warnings": [],
+  "uncertainty": [
+   "classes are likely explanations from recorded signals; a cause is \"confirmed\" only when a 5xx in the run's own capture and a failed outcome probe agree, and then only at that route"
+  ],
+  "answer": {
+   "target": "flow:F4",
+   "failing_flows": 1,
+   "groups": [
+    {
+     "id": "D99b003",
+     "cause_at": "POST /api/orders",
+     "class": "product_failure",
+     "confidence": "high",
+     "confirmed": true,
+     "status": 500,
+     "flows": [
+      "F4"
+     ],
+     "requirements": [
+      "R12"
+     ],
+     "first_failure": "POST /api/orders 500 (capture)",
+     "secondary": [
+      "F4 expected outcome not found (probe order_saved)"
+     ],
+     "ui_inconsistency": "F4: success shown (test checks passed) despite POST /api/orders 500 (capture)",
+     "run_first": "F4"
+    }
+   ],
+   "final_gate": "after a fix the product has changed: every flow must be rerun before ct-check.py --require-ready can say READY"
+  },
+  "counts": {
+   "failing_flows": 1,
+   "groups": 1,
+   "confirmed": 1
+  },
+  "confidence": "high",
+  "next": {
+   "do": "rerun after fixing",
+   "flows": [
+    "F4"
+   ],
+   "first": "F4",
+   "why": "product_failure at POST /api/orders"
+  },
+  "context": {
+   "D99b003": {
+    "next": {
+     "run": [
+      "F4"
+     ],
+     "first": "F4",
+     "via": "ct.py run --flow ID",
+     "also_reach_it": 1
+    },
+    "observations": [
+     "POST /api/orders 500 (capture)",
+     "effect:F4/ace1c115ee7c not found (probe order_saved)",
+     "test checks passed: 1"
+    ],
+    "likely": [
+     {
+      "class": "product_failure",
+      "confidence": "high",
+      "because": "POST /api/orders answered 500 (server error) in this run"
+     }
+    ],
+    "verified": [
+     {
+      "class": "product_failure",
+      "at": "POST /api/orders",
+      "status": 500,
+      "proof": [
+       "POST /api/orders 500 in the run's own capture",
+       "probe order_saved found no outcome after the run"
+      ],
+      "scope": "the failure is at this route; the cause inside its code is not established",
+      "current": true,
+      "revision": "661cb6834b41"
+     }
+    ],
+    "upstream": {
+     "requires": [
+      "state:auth:signed_in",
+      "state:persona:P1"
+     ],
+     "action": "action:/cart.html#POST /api/orders",
+     "screen": "screen:/cart.html",
+     "before": [
+      "GET /api/cart 200"
+     ]
+    },
+    "downstream": [
+     "F4 expected outcome not found (probe order_saved)"
+    ],
+    "repro": [
+     "given state:auth:signed_in",
+     "given state:persona:P1",
+     "open screen:/cart.html",
+     "do action:/cart.html#POST /api/orders",
+     "see POST /api/orders -> 500 (expected success)"
+    ],
+    "source": [
+     "server.js:6-9",
+     "public/cart.html:3-end"
+    ]
+   }
+  },
+  "labels": {
+   "F4": "F4"
+  },
+  "fresh": {
+   "graph": "cbe52e16a92a",
+   "product": "661cb6834b41",
+   "rebuilt": false
+  },
+  "etag": "7e9a0fe86731"
+ },
+ "resume_L1": {
+  "ask": "resume",
+  "blockers": [
+   "F4 failed; contradicted (P0)",
+   "F5 failed (P1)",
+   "F6 failed (P1)",
+   "F7 failed (P1)",
+   "F8 failed (P1)",
+   "F9 failed (P1)",
+   "F10 failed (P1)",
+   "F11 failed (P1)",
+   "F12 failed (P1)",
+   "F13 failed (P1)",
+   "F14 failed (P1)"
+  ],
+  "warnings": [],
+  "uncertainty": [],
+  "answer": {
+   "understood": {
+    "flow": 11,
+    "screen": 10,
+    "action": 4,
+    "api": 11,
+    "requirement": 2,
+    "proof": {
+     "failed": 11
+    },
+    "p0_verified": "0/1"
+   },
+   "changed": {
+    "since": "cbe52e16a92a",
+    "nodes": "+0 -0 ~0"
+   },
+   "still_valid": {
+    "verified_flows": 0,
+    "facts": [
+     [
+      "M72e35add",
+      "verified_cause",
+      "POST /api/orders"
+     ]
+    ]
+   },
+   "stale": {
+    "flows": []
+   },
+   "failed_previously": [
+    {
+     "at": "POST /api/orders",
+     "class": "product_failure",
+     "flows": [
+      "F4",
+      "F7"
+     ],
+     "confirmed": true
+    },
+    {
+     "at": "GET /api/profile",
+     "class": "authentication",
+     "flows": [
+      "F5"
+     ]
+    },
+    {
+     "at": "GET /api/search",
+     "class": "network_failure",
+     "flows": [
+      "F6"
+     ]
+    },
+    {
+     "more": 7,
+     "ask": "diagnose"
+    }
+   ],
+   "unresolved": {
+    "open_bugs": [
+     "B001"
+    ],
+    "requirements_without_verified_journey": 2
+   }
+  },
+  "counts": {
+   "facts": 1,
+   "valid": 1,
+   "stale": 0
+  },
+  "confidence": "high",
+  "next": {
+   "do": "investigate",
+   "flows": [
+    "F4",
+    "F5",
+    "F6"
+   ],
+   "why": "failed or contradicted",
+   "ask": "diagnose",
+   "n": 11
+  },
+  "fresh": {
+   "graph": "cbe52e16a92a",
+   "product": "661cb6834b41",
+   "rebuilt": false
+  },
+  "etag": "7172be0ed1c3"
+ },
+ "note": "stage-5 checkout fixture (11 failing flows, real runner receipts); token estimates = chars/3 compact JSON"
+}

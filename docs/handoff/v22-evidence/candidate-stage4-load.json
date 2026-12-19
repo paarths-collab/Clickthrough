@@ -1,0 +1,19 @@
+{
+ "scripts": "v22/scripts",
+ "sample-app": {
+  "flows": 40,
+  "runs": 15,
+  "p50_s": 0.0512,
+  "p95_s": 0.0553,
+  "rebuilt": false,
+  "verification_cache": "hit"
+ },
+ "sample-app-hard": {
+  "flows": 79,
+  "runs": 15,
+  "p50_s": 0.1008,
+  "p95_s": 0.111,
+  "rebuilt": false,
+  "verification_cache": "hit"
+ }
+}

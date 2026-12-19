@@ -1,0 +1,19 @@
+{
+ "scripts": "s4/head/scripts",
+ "sample-app": {
+  "flows": 40,
+  "runs": 15,
+  "p50_s": 0.1315,
+  "p95_s": 0.1461,
+  "rebuilt": false,
+  "verification_cache": null
+ },
+ "sample-app-hard": {
+  "flows": 79,
+  "runs": 15,
+  "p50_s": 0.2489,
+  "p95_s": 0.268,
+  "rebuilt": false,
+  "verification_cache": null
+ }
+}

@@ -1,0 +1,2451 @@
+{
+ "claude_cli": {
+  "credentials": "no ANTHROPIC_API_KEY in the environment; the hosted session has its own credentials file, which the example runner does not hand over by environment, but a nested claude could still find it in HOME. Not tested: no session was started.",
+  "headless": "claude -p / --print with --output-format json, --max-budget-usd, --mcp-config, --strict-mcp-config, --effort, --session-id, --settings, --permission-mode, --permission-prompts are listed in claude --help",
+  "version": "2.1.352 (Claude Code)"
+ },
+ "live_cohorts_dry_run": {
+  "full": {
+   "basis": "every session at its hard cap (--max-run-usd, passed to the runner as the session budget); the cohort budget refuses a plan it cannot cover",
+   "cap_usd_per_session": 5.0,
+   "claude_command": [
+    "claude",
+    "-p",
+    "<step prompt>",
+    "--output-format",
+    "json",
+    "--max-budget-usd",
+    "5",
+    "--model",
+    "<CT_MODEL>",
+    "--permission-mode",
+    "acceptEdits",
+    "--permission-prompts",
+    "none",
+    "--settings",
+    "<settings.json>",
+    "--strict-mcp-config",
+    "--no-chrome",
+    "--session-id",
+    "<session id>",
+    "--mcp-config",
+    "<mcp.json>"
+   ],
+   "pairs": 5,
+   "projected_max_spend_usd": 1150.0,
+   "projected_max_spend_usd_at_cap": {
+    "10": 2300,
+    "2": 460,
+    "5": 1150
+   },
+   "revisions": {
+    "revision-a": "afe28aaa483ac6c2063677c3cc1b836dcebecb54",
+    "revision-b": "56b196b26ebed78a4443c0ff860391f98c82d3ea"
+   },
+   "runner_request": {
+    "condition": "<condition>",
+    "deny_read": [
+     "<pack exports>",
+     "<results folder>"
+    ],
+    "fresh_session": true,
+    "max_cost_usd": 5.0,
+    "mcp_servers": {
+     "clickthrough": "<the clickthrough entry of the workspace .mcp.json>"
+    },
+    "prompt": "<step prompt>",
+    "timeout_seconds": 3600.0,
+    "workspace": "<workspace>"
+   },
+   "runs": 140,
+   "scenarios": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "sessions": 230,
+   "sessions_per_scenario": {
+    "1": 10,
+    "10": 20,
+    "11": 10,
+    "12": 20,
+    "13": 10,
+    "14": 20,
+    "2": 20,
+    "3": 20,
+    "4": 20,
+    "5": 20,
+    "6": 20,
+    "7": 10,
+    "8": 10,
+    "9": 20
+   }
+  },
+  "minimal": {
+   "basis": "every session at its hard cap (--max-run-usd, passed to the runner as the session budget); the cohort budget refuses a plan it cannot cover",
+   "cap_usd_per_session": 5.0,
+   "claude_command": [
+    "claude",
+    "-p",
+    "<step prompt>",
+    "--output-format",
+    "json",
+    "--max-budget-usd",
+    "5",
+    "--model",
+    "<CT_MODEL>",
+    "--permission-mode",
+    "acceptEdits",
+    "--permission-prompts",
+    "none",
+    "--settings",
+    "<settings.json>",
+    "--strict-mcp-config",
+    "--no-chrome",
+    "--session-id",
+    "<session id>",
+    "--mcp-config",
+    "<mcp.json>"
+   ],
+   "pairs": 3,
+   "projected_max_spend_usd": 270.0,
+   "projected_max_spend_usd_at_cap": {
+    "10": 540,
+    "2": 108,
+    "5": 270
+   },
+   "revisions": {
+    "revision-a": "afe28aaa483ac6c2063677c3cc1b836dcebecb54",
+    "revision-b": "56b196b26ebed78a4443c0ff860391f98c82d3ea"
+   },
+   "runner_request": {
+    "condition": "<condition>",
+    "deny_read": [
+     "<pack exports>",
+     "<results folder>"
+    ],
+    "fresh_session": true,
+    "max_cost_usd": 5.0,
+    "mcp_servers": {
+     "clickthrough": "<the clickthrough entry of the workspace .mcp.json>"
+    },
+    "prompt": "<step prompt>",
+    "timeout_seconds": 3600.0,
+    "workspace": "<workspace>"
+   },
+   "runs": 30,
+   "scenarios": [
+    2,
+    3,
+    7,
+    9,
+    14
+   ],
+   "sessions": 54,
+   "sessions_per_scenario": {
+    "14": 12,
+    "2": 12,
+    "3": 12,
+    "7": 6,
+    "9": 12
+   }
+  }
+ },
+ "live_cohorts_status": "NOT RUN: paid live model runs are not authorized. Harness built and dry-run only.",
+ "local_benchmark": {
+  "S1": {
+   "sample-app": {
+    "A": {
+     "bytes": 2874,
+     "calls": 1,
+     "items": [
+      {
+       "bytes": 2874,
+       "tokens_est": 719,
+       "what": "ct-inventory.py --json output"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 719,
+     "with_overhead_tokens_est": 4489
+    },
+    "A_tools": {
+     "inventory": {
+      "bytes": 2874,
+      "exit": 0,
+      "peak_rss_kib": 40128,
+      "time": {
+       "max_s": 0.1781,
+       "min_s": 0.122,
+       "n": 5,
+       "p50_s": 0.1389,
+       "p95_s": 0.1714
+      }
+     }
+    },
+    "B": {
+     "bytes": 2874,
+     "calls": 1,
+     "items": [
+      {
+       "bytes": 2874,
+       "tokens_est": 719,
+       "what": "ct-inventory.py --json output"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 719,
+     "with_overhead_tokens_est": 4781
+    },
+    "B_tools": {
+     "graph_build_cold": {
+      "bytes": 1369,
+      "exit": 0,
+      "peak_rss_kib": 38088,
+      "time": {
+       "max_s": 0.26,
+       "min_s": 0.1631,
+       "n": 5,
+       "p50_s": 0.1745,
+       "p95_s": 0.2451
+      }
+     },
+     "inventory": {
+      "bytes": 2874,
+      "exit": 0,
+      "peak_rss_kib": 42260,
+      "time": {
+       "max_s": 0.1626,
+       "min_s": 0.1226,
+       "n": 5,
+       "p50_s": 0.1256,
+       "p95_s": 0.1557
+      }
+     }
+    },
+    "B_with_overview": {
+     "bytes": 4920,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 2874,
+       "tokens_est": 719,
+       "what": "ct-inventory.py --json output"
+      },
+      {
+       "bytes": 2046,
+       "tokens_est": 512,
+       "what": "ask overview --detail 2"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 1230,
+     "with_overhead_tokens_est": 5292
+    },
+    "mechanical_s_p50": {
+     "A": 0.1389,
+     "B": 0.3001
+    },
+    "note": "B reads the inventory as A does (the ct-discover skill asks the graph only on re-discovery); the cold graph build is charged to B in time even though the first answer would build it later. B_with_overview is the stage-7 method (an overview read on top). First discovery is never a saving for B."
+   },
+   "sample-app-hard": {
+    "A": {
+     "bytes": 10043,
+     "calls": 1,
+     "items": [
+      {
+       "bytes": 10043,
+       "tokens_est": 2511,
+       "what": "ct-inventory.py --json output"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 2511,
+     "with_overhead_tokens_est": 6281
+    },
+    "A_tools": {
+     "inventory": {
+      "bytes": 10043,
+      "exit": 0,
+      "peak_rss_kib": 40336,
+      "time": {
+       "max_s": 0.2323,
+       "min_s": 0.1831,
+       "n": 5,
+       "p50_s": 0.1902,
+       "p95_s": 0.2241
+      }
+     }
+    },
+    "B": {
+     "bytes": 10300,
+     "calls": 1,
+     "items": [
+      {
+       "bytes": 10300,
+       "tokens_est": 2575,
+       "what": "ct-inventory.py --json output"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 2575,
+     "with_overhead_tokens_est": 6637
+    },
+    "B_tools": {
+     "graph_build_cold": {
+      "bytes": 1373,
+      "exit": 0,
+      "peak_rss_kib": 42880,
+      "time": {
+       "max_s": 0.3518,
+       "min_s": 0.2511,
+       "n": 5,
+       "p50_s": 0.2749,
+       "p95_s": 0.3417
+      }
+     },
+     "inventory": {
+      "bytes": 10300,
+      "exit": 0,
+      "peak_rss_kib": 41188,
+      "time": {
+       "max_s": 0.2276,
+       "min_s": 0.1785,
+       "n": 5,
+       "p50_s": 0.187,
+       "p95_s": 0.2208
+      }
+     }
+    },
+    "B_with_overview": {
+     "bytes": 13091,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 10300,
+       "tokens_est": 2575,
+       "what": "ct-inventory.py --json output"
+      },
+      {
+       "bytes": 2791,
+       "tokens_est": 698,
+       "what": "ask overview --detail 2"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 3273,
+     "with_overhead_tokens_est": 7335
+    },
+    "mechanical_s_p50": {
+     "A": 0.1902,
+     "B": 0.4619
+    },
+    "note": "B reads the inventory as A does (the ct-discover skill asks the graph only on re-discovery); the cold graph build is charged to B in time even though the first answer would build it later. B_with_overview is the stage-7 method (an overview read on top). First discovery is never a saving for B."
+   }
+  },
+  "S10": {
+   "A": {
+    "bytes": 4258,
+    "calls": 2,
+    "items": [
+     {
+      "bytes": 3956,
+      "tokens_est": 989,
+      "what": "ct-history flows (text, all flows)"
+     },
+     {
+      "bytes": 302,
+      "tokens_est": 76,
+      "what": "bugs.yaml"
+     }
+    ],
+    "overhead_tokens_est": 3080,
+    "tokens_est": 1065,
+    "with_overhead_tokens_est": 4144
+   },
+   "A_shows_F10_pass_to_fail": true,
+   "A_tools": {
+    "max_s": 0.1145,
+    "min_s": 0.0903,
+    "n": 5,
+    "p50_s": 0.1018,
+    "p95_s": 0.1127
+   },
+   "B": {
+    "bytes": 3372,
+    "calls": 1,
+    "items": [
+     {
+      "bytes": 3372,
+      "tokens_est": 843,
+      "what": "ask diagnose (detail 1, all failures)"
+     }
+    ],
+    "overhead_tokens_est": 3080,
+    "tokens_est": 843,
+    "with_overhead_tokens_est": 3923
+   },
+   "B_says_F10_regressed": true,
+   "B_tools": {
+    "max_s": 0.1567,
+    "min_s": 0.1295,
+    "n": 5,
+    "p50_s": 0.1386,
+    "p95_s": 0.1543
+   },
+   "question": "has anything that passed before regressed? (F10 did, after bug B002 was marked fixed)"
+  },
+  "S11": {
+   "A": {
+    "bytes": 26723,
+    "calls": 2,
+    "items": [
+     {
+      "bytes": 742,
+      "tokens_est": 186,
+      "what": "flows.yaml personas"
+     },
+     {
+      "bytes": 25981,
+      "tokens_est": 6496,
+      "what": "flows.yaml reply flows"
+     }
+    ],
+    "overhead_tokens_est": 6910,
+    "tokens_est": 6681,
+    "with_overhead_tokens_est": 13590
+   },
+   "B": {
+    "bytes": 2619,
+    "calls": 2,
+    "items": [
+     {
+      "bytes": 742,
+      "tokens_est": 186,
+      "what": "flows.yaml personas"
+     },
+     {
+      "bytes": 1877,
+      "tokens_est": 470,
+      "what": "ask api --target POST /api/tickets/:id/messages --detail 2 (context.by_role)"
+     }
+    ],
+    "overhead_tokens_est": 6910,
+    "tokens_est": 655,
+    "with_overhead_tokens_est": 7564
+   },
+   "B_by_role_roles": [
+    "AI assistant",
+    "Admin",
+    "Agent",
+    "Customer",
+    "Visitor"
+   ],
+   "note": "B reads the personas and the route answer, whose by_role groups the journeys reaching the route per persona (statuses, expected refusals, verified count, starting auth state); it does not read the reply flows' text, so it knows which roles are exercised and how, not what each step says. Coverage by role, not what the code permits.",
+   "question": "what can each role do with ticket replies?"
+  },
+  "S12": {
+   "forged_proof": {
+    "answer_equals_clean_build": true,
+    "answered": true,
+    "time": {
+     "max_s": 0.2606,
+     "min_s": 0.2263,
+     "n": 5,
+     "p50_s": 0.239,
+     "p95_s": 0.259
+    }
+   },
+   "garbage": {
+    "answer_equals_clean_build": true,
+    "answered": true,
+    "time": {
+     "max_s": 0.2341,
+     "min_s": 0.1856,
+     "n": 5,
+     "p50_s": 0.1902,
+     "p95_s": 0.2289
+    }
+   },
+   "incompatible_schema": {
+    "answer_equals_clean_build": true,
+    "answered": true,
+    "time": {
+     "max_s": 0.2416,
+     "min_s": 0.2118,
+     "n": 5,
+     "p50_s": 0.2165,
+     "p95_s": 0.2374
+    }
+   },
+   "missing": {
+    "answer_equals_clean_build": true,
+    "answered": true,
+    "time": {
+     "max_s": 0.2193,
+     "min_s": 0.1989,
+     "n": 5,
+     "p50_s": 0.2081,
+     "p95_s": 0.2184
+    }
+   },
+   "partially_written": {
+    "answer_equals_clean_build": true,
+    "answered": true,
+    "time": {
+     "max_s": 0.244,
+     "min_s": 0.2115,
+     "n": 5,
+     "p50_s": 0.2206,
+     "p95_s": 0.2394
+    }
+   },
+   "stale_product": {
+    "answered": true,
+    "note": "a product change makes every receipt stale: no verified flow survives",
+    "proof": {
+     "contradicted": 1,
+     "stale": 78
+    },
+    "proof_before_change": {
+     "contradicted": 1,
+     "failed": 1,
+     "verified": 77
+    }
+   }
+  },
+  "S13_scale": {
+   "1000": {
+    "A_inventory": {
+     "bytes": 175678,
+     "exit": 0,
+     "peak_rss_kib": 40988,
+     "time": {
+      "max_s": 0.3061,
+      "min_s": 0.2596,
+      "n": 5,
+      "p50_s": 0.2628,
+      "p95_s": 0.2975
+     },
+     "tokens_est": 43920
+    },
+    "B_ask_impact_one_file": {
+     "bytes": 1054,
+     "exit": 0,
+     "peak_rss_kib": 40784,
+     "time": {
+      "max_s": 0.2151,
+      "min_s": 0.1871,
+      "n": 5,
+      "p50_s": 0.2052,
+      "p95_s": 0.2136
+     },
+     "tokens_est": 264
+    },
+    "B_ask_overview": {
+     "bytes": 518,
+     "exit": 0,
+     "peak_rss_kib": 39684,
+     "time": {
+      "max_s": 0.1727,
+      "min_s": 0.152,
+      "n": 5,
+      "p50_s": 0.1594,
+      "p95_s": 0.1706
+     },
+     "tokens_est": 130
+    },
+    "B_build_cold": {
+     "bytes": 1377,
+     "exit": 0,
+     "peak_rss_kib": 57008,
+     "time": {
+      "max_s": 0.6538,
+      "min_s": 0.5292,
+      "n": 5,
+      "p50_s": 0.5567,
+      "p95_s": 0.6345
+     }
+    },
+    "B_build_one_file_changed": {
+     "bytes": 1326,
+     "exit": 0,
+     "peak_rss_kib": 58804,
+     "time": {
+      "max_s": 0.2819,
+      "min_s": 0.2438,
+      "n": 5,
+      "p50_s": 0.2533,
+      "p95_s": 0.2808
+     }
+    },
+    "B_build_unchanged": {
+     "bytes": 1303,
+     "exit": 0,
+     "peak_rss_kib": 58680,
+     "time": {
+      "max_s": 0.3134,
+      "min_s": 0.2381,
+      "n": 5,
+      "p50_s": 0.2622,
+      "p95_s": 0.3042
+     }
+    },
+    "B_graph_dir_bytes": 2945337,
+    "B_graph_json_bytes": 2516561,
+    "B_one_file_stats": {
+     "edges_changed": 0,
+     "files_analyzed": 1,
+     "files_considered": 154,
+     "files_reused": 153
+    },
+    "edges": 3701,
+    "nodes": 3002,
+    "runs": 5
+   },
+   "10000": {
+    "A_inventory": {
+     "bytes": 1760930,
+     "exit": 0,
+     "peak_rss_kib": 50336,
+     "time": {
+      "max_s": 1.702,
+      "min_s": 1.6673,
+      "n": 3,
+      "p50_s": 1.7018,
+      "p95_s": 1.702
+     },
+     "tokens_est": 440233
+    },
+    "B_ask_impact_one_file": {
+     "bytes": 1054,
+     "exit": 0,
+     "peak_rss_kib": 199948,
+     "time": {
+      "max_s": 1.1534,
+      "min_s": 0.9833,
+      "n": 3,
+      "p50_s": 0.992,
+      "p95_s": 1.1372
+     },
+     "tokens_est": 264
+    },
+    "B_ask_overview": {
+     "bytes": 523,
+     "exit": 0,
+     "peak_rss_kib": 199860,
+     "time": {
+      "max_s": 0.8716,
+      "min_s": 0.8362,
+      "n": 3,
+      "p50_s": 0.8585,
+      "p95_s": 0.8703
+     },
+     "tokens_est": 131
+    },
+    "B_build_cold": {
+     "bytes": 1389,
+     "exit": 0,
+     "peak_rss_kib": 263200,
+     "time": {
+      "max_s": 4.8334,
+      "min_s": 4.5955,
+      "n": 3,
+      "p50_s": 4.6136,
+      "p95_s": 4.8114
+     }
+    },
+    "B_build_one_file_changed": {
+     "bytes": 1335,
+     "exit": 0,
+     "peak_rss_kib": 370200,
+     "time": {
+      "max_s": 1.8855,
+      "min_s": 1.7044,
+      "n": 3,
+      "p50_s": 1.8814,
+      "p95_s": 1.8851
+     }
+    },
+    "B_build_unchanged": {
+     "bytes": 1309,
+     "exit": 0,
+     "peak_rss_kib": 369920,
+     "time": {
+      "max_s": 1.9417,
+      "min_s": 1.6112,
+      "n": 3,
+      "p50_s": 1.6487,
+      "p95_s": 1.9124
+     }
+    },
+    "B_graph_dir_bytes": 29558070,
+    "B_graph_json_bytes": 25316166,
+    "B_one_file_stats": {
+     "edges_changed": 0,
+     "files_analyzed": 1,
+     "files_considered": 1504,
+     "files_reused": 1503
+    },
+    "edges": 37001,
+    "nodes": 30002,
+    "runs": 3
+   },
+   "200": {
+    "A_inventory": {
+     "bytes": 35477,
+     "exit": 0,
+     "peak_rss_kib": 39968,
+     "time": {
+      "max_s": 0.1993,
+      "min_s": 0.1343,
+      "n": 5,
+      "p50_s": 0.1535,
+      "p95_s": 0.1904
+     },
+     "tokens_est": 8870
+    },
+    "B_ask_impact_one_file": {
+     "bytes": 1054,
+     "exit": 0,
+     "peak_rss_kib": 38604,
+     "time": {
+      "max_s": 0.1607,
+      "min_s": 0.1288,
+      "n": 5,
+      "p50_s": 0.1369,
+      "p95_s": 0.1571
+     },
+     "tokens_est": 264
+    },
+    "B_ask_overview": {
+     "bytes": 514,
+     "exit": 0,
+     "peak_rss_kib": 38604,
+     "time": {
+      "max_s": 0.1171,
+      "min_s": 0.1061,
+      "n": 5,
+      "p50_s": 0.1085,
+      "p95_s": 0.1154
+     },
+     "tokens_est": 129
+    },
+    "B_build_cold": {
+     "bytes": 1366,
+     "exit": 0,
+     "peak_rss_kib": 38876,
+     "time": {
+      "max_s": 0.32,
+      "min_s": 0.1989,
+      "n": 5,
+      "p50_s": 0.2136,
+      "p95_s": 0.2994
+     }
+    },
+    "B_build_one_file_changed": {
+     "bytes": 1319,
+     "exit": 0,
+     "peak_rss_kib": 38604,
+     "time": {
+      "max_s": 0.1787,
+      "min_s": 0.1608,
+      "n": 5,
+      "p50_s": 0.164,
+      "p95_s": 0.1767
+     }
+    },
+    "B_build_unchanged": {
+     "bytes": 1296,
+     "exit": 0,
+     "peak_rss_kib": 38604,
+     "time": {
+      "max_s": 0.156,
+      "min_s": 0.1308,
+      "n": 5,
+      "p50_s": 0.1453,
+      "p95_s": 0.1558
+     }
+    },
+    "B_graph_dir_bytes": 593586,
+    "B_graph_json_bytes": 501840,
+    "B_one_file_stats": {
+     "edges_changed": 0,
+     "files_analyzed": 1,
+     "files_considered": 34,
+     "files_reused": 33
+    },
+    "edges": 741,
+    "nodes": 602,
+    "runs": 5
+   },
+   "5000": {
+    "A_inventory": {
+     "bytes": 879679,
+     "exit": 0,
+     "peak_rss_kib": 42776,
+     "time": {
+      "max_s": 0.9173,
+      "min_s": 0.8515,
+      "n": 5,
+      "p50_s": 0.8629,
+      "p95_s": 0.9089
+     },
+     "tokens_est": 219920
+    },
+    "B_ask_impact_one_file": {
+     "bytes": 1054,
+     "exit": 0,
+     "peak_rss_kib": 110852,
+     "time": {
+      "max_s": 0.6457,
+      "min_s": 0.5255,
+      "n": 5,
+      "p50_s": 0.545,
+      "p95_s": 0.6304
+     },
+     "tokens_est": 264
+    },
+    "B_ask_overview": {
+     "bytes": 521,
+     "exit": 0,
+     "peak_rss_kib": 110928,
+     "time": {
+      "max_s": 0.4821,
+      "min_s": 0.4517,
+      "n": 5,
+      "p50_s": 0.4603,
+      "p95_s": 0.4794
+     },
+     "tokens_est": 131
+    },
+    "B_build_cold": {
+     "bytes": 1383,
+     "exit": 0,
+     "peak_rss_kib": 156524,
+     "time": {
+      "max_s": 2.3427,
+      "min_s": 2.2109,
+      "n": 5,
+      "p50_s": 2.2559,
+      "p95_s": 2.3258
+     }
+    },
+    "B_build_one_file_changed": {
+     "bytes": 1331,
+     "exit": 0,
+     "peak_rss_kib": 197916,
+     "time": {
+      "max_s": 0.8672,
+      "min_s": 0.8272,
+      "n": 5,
+      "p50_s": 0.8318,
+      "p95_s": 0.8608
+     }
+    },
+    "B_build_unchanged": {
+     "bytes": 1305,
+     "exit": 0,
+     "peak_rss_kib": 198004,
+     "time": {
+      "max_s": 0.8621,
+      "min_s": 0.8181,
+      "n": 5,
+      "p50_s": 0.8411,
+      "p95_s": 0.859
+     }
+    },
+    "B_graph_dir_bytes": 14763192,
+    "B_graph_json_bytes": 12640415,
+    "B_one_file_stats": {
+     "edges_changed": 0,
+     "files_analyzed": 1,
+     "files_considered": 754,
+     "files_reused": 753
+    },
+    "edges": 18501,
+    "nodes": 15002,
+    "runs": 5
+   }
+  },
+  "S14_full_cycle": {
+   "A_tokens_est": 10242,
+   "B_tokens_est": 6173,
+   "note": "composite estimate of what is read, not a measured cycle; the gate output is the same in both and left out; overhead counted once per part",
+   "parts": [
+    "S1 discovery",
+    "S3 change (signup-form-tidy)",
+    "diagnosis",
+    "S10 regression",
+    "S5 new feature"
+   ]
+  },
+  "S2": {
+   "sample-app": {
+    "A": {
+     "bytes": 6632,
+     "calls": 1,
+     "items": [
+      {
+       "bytes": 6632,
+       "tokens_est": 1658,
+       "what": "git log -3 --stat and git status (nothing changed since the discovery commit)"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 1658,
+     "with_overhead_tokens_est": 5429
+    },
+    "A_rescan": {
+     "bytes": 75984,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 2874,
+       "tokens_est": 719,
+       "what": "ct-inventory.py --json output, again"
+      },
+      {
+       "bytes": 73110,
+       "tokens_est": 18278,
+       "what": "flows.yaml, to compare"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 18996,
+     "with_overhead_tokens_est": 22767
+    },
+    "B": {
+     "bytes": 1656,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1300,
+       "tokens_est": 325,
+       "what": "ct-graph.py build output (stats)"
+      },
+      {
+       "bytes": 356,
+       "tokens_est": 89,
+       "what": "ask changes"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 414,
+     "with_overhead_tokens_est": 4476
+    },
+    "B_full_equals_incremental": true,
+    "B_tools": {
+     "files_reanalysed": 0,
+     "files_reused": 16,
+     "graph_build_unchanged": {
+      "bytes": 1300,
+      "exit": 0,
+      "peak_rss_kib": 37960,
+      "time": {
+       "max_s": 0.1528,
+       "min_s": 0.1333,
+       "n": 5,
+       "p50_s": 0.1482,
+       "p95_s": 0.1522
+      }
+     }
+    },
+    "mechanical_s_p50": {
+     "A": 0.1389,
+     "B": 0.1482
+    },
+    "note": "A is the cheapest honest way with A: Git shows no change since the commit discovery was made at. A_rescan is the upper bound: run the inventory again and compare with flows.yaml."
+   },
+   "sample-app-hard": {
+    "A": {
+     "bytes": 7143,
+     "calls": 1,
+     "items": [
+      {
+       "bytes": 7143,
+       "tokens_est": 1786,
+       "what": "git log -3 --stat and git status (nothing changed since the discovery commit)"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 1786,
+     "with_overhead_tokens_est": 5556
+    },
+    "A_rescan": {
+     "bytes": 131314,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 10043,
+       "tokens_est": 2511,
+       "what": "ct-inventory.py --json output, again"
+      },
+      {
+       "bytes": 121271,
+       "tokens_est": 30318,
+       "what": "flows.yaml, to compare"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 32829,
+     "with_overhead_tokens_est": 36599
+    },
+    "B": {
+     "bytes": 1657,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1301,
+       "tokens_est": 326,
+       "what": "ct-graph.py build output (stats)"
+      },
+      {
+       "bytes": 356,
+       "tokens_est": 89,
+       "what": "ask changes"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 415,
+     "with_overhead_tokens_est": 4477
+    },
+    "B_full_equals_incremental": true,
+    "B_tools": {
+     "files_reanalysed": 0,
+     "files_reused": 28,
+     "graph_build_unchanged": {
+      "bytes": 1301,
+      "exit": 0,
+      "peak_rss_kib": 37960,
+      "time": {
+       "max_s": 0.1867,
+       "min_s": 0.1615,
+       "n": 5,
+       "p50_s": 0.1841,
+       "p95_s": 0.1865
+      }
+     }
+    },
+    "mechanical_s_p50": {
+     "A": 0.1902,
+     "B": 0.1841
+    },
+    "note": "A is the cheapest honest way with A: Git shows no change since the commit discovery was made at. A_rescan is the upper bound: run the inventory again and compare with flows.yaml."
+   }
+  },
+  "S9_like_resume": {
+   "A": {
+    "bytes": 63978,
+    "calls": 2,
+    "items": [
+     {
+      "bytes": 39092,
+      "tokens_est": 9773,
+      "what": "ct.py status"
+     },
+     {
+      "bytes": 24886,
+      "tokens_est": 6222,
+      "what": "ct-history flows (text)"
+     }
+    ],
+    "overhead_tokens_est": 0,
+    "tokens_est": 15995,
+    "with_overhead_tokens_est": 15995
+   },
+   "B": {
+    "bytes": 958,
+    "calls": 1,
+    "items": [
+     {
+      "bytes": 958,
+      "tokens_est": 240,
+      "what": "ask resume"
+     }
+    ],
+    "overhead_tokens_est": 0,
+    "tokens_est": 240,
+    "with_overhead_tokens_est": 240
+   },
+   "B_tools": {
+    "max_s": 0.2379,
+    "min_s": 0.2178,
+    "n": 5,
+    "p50_s": 0.2242,
+    "p95_s": 0.2363
+   },
+   "question": "new session: what is known, changed, open, next?"
+  },
+  "change_sets": {
+   "autoclose-last-activity": {
+    "A": {
+     "bytes": 17549,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1309,
+       "tokens_est": 328,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 4656,
+       "tokens_est": 1164,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 11584,
+       "tokens_est": 2896,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 4388,
+     "with_overhead_tokens_est": 10992
+    },
+    "A_accuracy": {
+     "missed": [
+      "F003",
+      "F020",
+      "F027",
+      "F030",
+      "F068"
+     ],
+     "must": 7,
+     "of_flows": 79,
+     "precision": 0.286,
+     "recall": 0.286,
+     "selected": 7,
+     "unnecessary": 5
+    },
+    "A_ct_affected": {
+     "bytes": 4656,
+     "exit": 0,
+     "flows": 7,
+     "peak_rss_kib": 41524,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3825,
+      "min_s": 0.3322,
+      "n": 5,
+      "p50_s": 0.347,
+      "p95_s": 0.3762
+     }
+    },
+    "B": {
+     "bytes": 3823,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1309,
+       "tokens_est": 328,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2514,
+       "tokens_est": 629,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 956,
+     "with_overhead_tokens_est": 7865
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 7,
+     "of_flows": 79,
+     "precision": 0.089,
+     "recall": 1.0,
+     "selected": 79,
+     "unnecessary": 72
+    },
+    "B_ask_impact": {
+     "bytes": 2514,
+     "exit": 0,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.4019,
+      "min_s": 0.3248,
+      "n": 5,
+      "p50_s": 0.3535,
+      "p95_s": 0.3994
+     },
+     "update_and_answer_s": 0.4294
+    },
+    "B_superset_of_A": true,
+    "split": "dev"
+   },
+   "email-check-and-indexes": {
+    "A": {
+     "bytes": 4414,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1042,
+       "tokens_est": 261,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 3372,
+       "tokens_est": 843,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 0,
+       "tokens_est": 0,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 1104,
+     "with_overhead_tokens_est": 7708
+    },
+    "A_accuracy": {
+     "missed": [],
+     "must": 0,
+     "of_flows": 79,
+     "precision": null,
+     "recall": null,
+     "selected": 79,
+     "unnecessary": 79
+    },
+    "A_ct_affected": {
+     "bytes": 3372,
+     "exit": 3,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": true,
+     "time": {
+      "max_s": 0.337,
+      "min_s": 0.313,
+      "n": 5,
+      "p50_s": 0.3195,
+      "p95_s": 0.3361
+     }
+    },
+    "B": {
+     "bytes": 3451,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1042,
+       "tokens_est": 261,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2409,
+       "tokens_est": 603,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 863,
+     "with_overhead_tokens_est": 7772
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 0,
+     "of_flows": 79,
+     "precision": null,
+     "recall": null,
+     "selected": 79,
+     "unnecessary": 79
+    },
+    "B_ask_impact": {
+     "bytes": 2409,
+     "exit": 0,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": true,
+     "time": {
+      "max_s": 0.3276,
+      "min_s": 0.2889,
+      "n": 5,
+      "p50_s": 0.2932,
+      "p95_s": 0.3213
+     },
+     "update_and_answer_s": 0.3905
+    },
+    "B_superset_of_A": true,
+    "split": "dev"
+   },
+   "invite-expiry": {
+    "A": {
+     "bytes": 7372,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1947,
+       "tokens_est": 487,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 3022,
+       "tokens_est": 756,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 2403,
+       "tokens_est": 601,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 1843,
+     "with_overhead_tokens_est": 8447
+    },
+    "A_accuracy": {
+     "missed": [
+      "F052",
+      "F053",
+      "F056"
+     ],
+     "must": 3,
+     "of_flows": 79,
+     "precision": 0.0,
+     "recall": 0.0,
+     "selected": 2,
+     "unnecessary": 2
+    },
+    "A_ct_affected": {
+     "bytes": 3022,
+     "exit": 0,
+     "flows": 2,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3277,
+      "min_s": 0.3249,
+      "n": 5,
+      "p50_s": 0.3271,
+      "p95_s": 0.3276
+     }
+    },
+    "B": {
+     "bytes": 4044,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1947,
+       "tokens_est": 487,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2097,
+       "tokens_est": 525,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 1011,
+     "with_overhead_tokens_est": 7921
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 3,
+     "of_flows": 79,
+     "precision": 0.6,
+     "recall": 1.0,
+     "selected": 5,
+     "unnecessary": 2
+    },
+    "B_ask_impact": {
+     "bytes": 2097,
+     "exit": 0,
+     "flows": 5,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3383,
+      "min_s": 0.3125,
+      "n": 5,
+      "p50_s": 0.3148,
+      "p95_s": 0.3346
+     },
+     "update_and_answer_s": 0.425
+    },
+    "B_superset_of_A": true,
+    "split": "dev"
+   },
+   "new-feature-feedback": {
+    "A": {
+     "bytes": 9017,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1334,
+       "tokens_est": 334,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 7683,
+       "tokens_est": 1921,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 0,
+       "tokens_est": 0,
+       "what": "flows.yaml entries of the selected flows"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 2255,
+     "with_overhead_tokens_est": 6025
+    },
+    "A_ct_affected": {
+     "bytes": 7683,
+     "exit": 3,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": true,
+     "time": {
+      "max_s": 0.4199,
+      "min_s": 0.3557,
+      "n": 5,
+      "p50_s": 0.3704,
+      "p95_s": 0.4103
+     }
+    },
+    "A_rescan": {
+     "bytes": 132900,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1334,
+       "tokens_est": 334,
+       "what": "git diff base"
+      },
+      {
+       "bytes": 10295,
+       "tokens_est": 2574,
+       "what": "ct-inventory.py --json output, again"
+      },
+      {
+       "bytes": 121271,
+       "tokens_est": 30318,
+       "what": "flows.yaml, whole"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 33225,
+     "with_overhead_tokens_est": 36996
+    },
+    "B": {
+     "bytes": 5312,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1334,
+       "tokens_est": 334,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 1289,
+       "tokens_est": 323,
+       "what": "ask changes --detail 2"
+      },
+      {
+       "bytes": 2689,
+       "tokens_est": 673,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 1328,
+     "with_overhead_tokens_est": 5390
+    },
+    "B_ask_impact": {
+     "bytes": 2689,
+     "exit": 0,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": true,
+     "time": {
+      "max_s": 0.3656,
+      "min_s": 0.3229,
+      "n": 5,
+      "p50_s": 0.3323,
+      "p95_s": 0.3628
+     },
+     "update_and_answer_s": 0.4967
+    },
+    "B_found": {
+     "api:POST /api/feedback": true,
+     "screen:/feedback.html": true
+    },
+    "B_full_equals_incremental": true,
+    "B_superset_of_A": true
+   },
+   "rename-contact-page": {
+    "A": {
+     "bytes": 7196,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 2913,
+       "tokens_est": 729,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 4283,
+       "tokens_est": 1071,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 0,
+       "tokens_est": 0,
+       "what": "flows.yaml entries of the selected flows"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 1799,
+     "with_overhead_tokens_est": 5570
+    },
+    "A_ct_affected": {
+     "bytes": 4283,
+     "exit": 3,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": true,
+     "time": {
+      "max_s": 0.3491,
+      "min_s": 0.3273,
+      "n": 5,
+      "p50_s": 0.3422,
+      "p95_s": 0.349
+     }
+    },
+    "A_rescan": {
+     "bytes": 134243,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 2913,
+       "tokens_est": 729,
+       "what": "git diff base"
+      },
+      {
+       "bytes": 10059,
+       "tokens_est": 2515,
+       "what": "ct-inventory.py --json output, again"
+      },
+      {
+       "bytes": 121271,
+       "tokens_est": 30318,
+       "what": "flows.yaml, whole"
+      }
+     ],
+     "overhead_tokens_est": 3771,
+     "tokens_est": 33561,
+     "with_overhead_tokens_est": 37331
+    },
+    "B": {
+     "bytes": 6728,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 2913,
+       "tokens_est": 729,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 1042,
+       "tokens_est": 261,
+       "what": "ask changes --detail 2"
+      },
+      {
+       "bytes": 2773,
+       "tokens_est": 694,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 4062,
+     "tokens_est": 1682,
+     "with_overhead_tokens_est": 5744
+    },
+    "B_ask_impact": {
+     "bytes": 2773,
+     "exit": 0,
+     "flows": 79,
+     "peak_rss_kib": 37960,
+     "run_all": true,
+     "time": {
+      "max_s": 0.3593,
+      "min_s": 0.3307,
+      "n": 5,
+      "p50_s": 0.3463,
+      "p95_s": 0.3578
+     },
+     "update_and_answer_s": 0.4434
+    },
+    "B_full_equals_incremental": true,
+    "B_missing_in_code": {
+     "flagged": {
+      "screen:/contact.html": [
+       "F011",
+       "F012",
+       "F013",
+       "F014",
+       "F043"
+      ]
+     },
+     "flows_selected": true,
+     "warned_in_answers": true
+    },
+    "B_removed": {
+     "api:POST /api/contact": true,
+     "api:POST /api/help-requests added": true,
+     "screen:/contact.html": false
+    },
+    "B_superset_of_A": true
+   },
+   "reply-email-setting": {
+    "A": {
+     "bytes": 5963,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 538,
+       "tokens_est": 135,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 3022,
+       "tokens_est": 756,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 2403,
+       "tokens_est": 601,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 1491,
+     "with_overhead_tokens_est": 8095
+    },
+    "A_accuracy": {
+     "missed": [
+      "F034",
+      "F035",
+      "F040",
+      "F043",
+      "F059"
+     ],
+     "must": 5,
+     "of_flows": 79,
+     "precision": 0.0,
+     "recall": 0.0,
+     "selected": 2,
+     "unnecessary": 2
+    },
+    "A_ct_affected": {
+     "bytes": 3022,
+     "exit": 0,
+     "flows": 2,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.346,
+      "min_s": 0.3262,
+      "n": 5,
+      "p50_s": 0.3333,
+      "p95_s": 0.3449
+     }
+    },
+    "B": {
+     "bytes": 2931,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 538,
+       "tokens_est": 135,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2393,
+       "tokens_est": 599,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 733,
+     "with_overhead_tokens_est": 7642
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 5,
+     "of_flows": 79,
+     "precision": 0.263,
+     "recall": 1.0,
+     "selected": 19,
+     "unnecessary": 14
+    },
+    "B_ask_impact": {
+     "bytes": 2393,
+     "exit": 0,
+     "flows": 19,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.321,
+      "min_s": 0.3111,
+      "n": 5,
+      "p50_s": 0.3195,
+      "p95_s": 0.3209
+     },
+     "update_and_answer_s": 0.4376
+    },
+    "B_superset_of_A": true,
+    "split": "dev"
+   },
+   "search-ignores-case": {
+    "A": {
+     "bytes": 6125,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 700,
+       "tokens_est": 175,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 3022,
+       "tokens_est": 756,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 2403,
+       "tokens_est": 601,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 1532,
+     "with_overhead_tokens_est": 8136
+    },
+    "A_accuracy": {
+     "missed": [
+      "F031"
+     ],
+     "must": 1,
+     "of_flows": 79,
+     "precision": 0.0,
+     "recall": 0.0,
+     "selected": 2,
+     "unnecessary": 2
+    },
+    "A_ct_affected": {
+     "bytes": 3022,
+     "exit": 0,
+     "flows": 2,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3549,
+      "min_s": 0.3257,
+      "n": 5,
+      "p50_s": 0.3292,
+      "p95_s": 0.3516
+     }
+    },
+    "B": {
+     "bytes": 2872,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 700,
+       "tokens_est": 175,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2172,
+       "tokens_est": 543,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 718,
+     "with_overhead_tokens_est": 7628
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 1,
+     "of_flows": 79,
+     "precision": 0.03,
+     "recall": 1.0,
+     "selected": 33,
+     "unnecessary": 32
+    },
+    "B_ask_impact": {
+     "bytes": 2172,
+     "exit": 0,
+     "flows": 33,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.341,
+      "min_s": 0.316,
+      "n": 5,
+      "p50_s": 0.33,
+      "p95_s": 0.3392
+     },
+     "update_and_answer_s": 0.4239
+    },
+    "B_superset_of_A": true,
+    "split": "held-out"
+   },
+   "signup-form-tidy": {
+    "A": {
+     "bytes": 10460,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1241,
+       "tokens_est": 311,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 4138,
+       "tokens_est": 1035,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 5081,
+       "tokens_est": 1271,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 2615,
+     "with_overhead_tokens_est": 9219
+    },
+    "A_accuracy": {
+     "missed": [],
+     "must": 4,
+     "of_flows": 79,
+     "precision": 1.0,
+     "recall": 1.0,
+     "selected": 4,
+     "unnecessary": 0
+    },
+    "A_ct_affected": {
+     "bytes": 4138,
+     "exit": 0,
+     "flows": 4,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3341,
+      "min_s": 0.3205,
+      "n": 5,
+      "p50_s": 0.328,
+      "p95_s": 0.3333
+     }
+    },
+    "B": {
+     "bytes": 3405,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1241,
+       "tokens_est": 311,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2164,
+       "tokens_est": 541,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 852,
+     "with_overhead_tokens_est": 7761
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 4,
+     "of_flows": 79,
+     "precision": 1.0,
+     "recall": 1.0,
+     "selected": 4,
+     "unnecessary": 0
+    },
+    "B_ask_impact": {
+     "bytes": 2164,
+     "exit": 0,
+     "flows": 4,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3371,
+      "min_s": 0.3065,
+      "n": 5,
+      "p50_s": 0.3208,
+      "p95_s": 0.3345
+     },
+     "update_and_answer_s": 0.381
+    },
+    "B_superset_of_A": true,
+    "split": "held-out"
+   },
+   "ticket-lookup-helper": {
+    "A": {
+     "bytes": 7433,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 2008,
+       "tokens_est": 502,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 3022,
+       "tokens_est": 756,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 2403,
+       "tokens_est": 601,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 1859,
+     "with_overhead_tokens_est": 8463
+    },
+    "A_accuracy": {
+     "missed": [],
+     "must": 0,
+     "of_flows": 79,
+     "precision": null,
+     "recall": null,
+     "selected": 2,
+     "unnecessary": 2
+    },
+    "A_ct_affected": {
+     "bytes": 3022,
+     "exit": 0,
+     "flows": 2,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3384,
+      "min_s": 0.3337,
+      "n": 5,
+      "p50_s": 0.3363,
+      "p95_s": 0.3384
+     }
+    },
+    "B": {
+     "bytes": 4327,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 2008,
+       "tokens_est": 502,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2319,
+       "tokens_est": 580,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 1082,
+     "with_overhead_tokens_est": 7991
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 0,
+     "of_flows": 79,
+     "precision": null,
+     "recall": null,
+     "selected": 48,
+     "unnecessary": 48
+    },
+    "B_ask_impact": {
+     "bytes": 2319,
+     "exit": 0,
+     "flows": 48,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3391,
+      "min_s": 0.3155,
+      "n": 5,
+      "p50_s": 0.323,
+      "p95_s": 0.3368
+     },
+     "update_and_answer_s": 0.4386
+    },
+    "B_superset_of_A": true,
+    "split": "held-out"
+   },
+   "ticket-messages-helper": {
+    "A": {
+     "bytes": 7054,
+     "calls": 3,
+     "items": [
+      {
+       "bytes": 1629,
+       "tokens_est": 408,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 3022,
+       "tokens_est": 756,
+       "what": "ct-affected --json output"
+      },
+      {
+       "bytes": 2403,
+       "tokens_est": 601,
+       "what": "flows.yaml entries of the selected flows (none when run_all)"
+      }
+     ],
+     "overhead_tokens_est": 6604,
+     "tokens_est": 1764,
+     "with_overhead_tokens_est": 8368
+    },
+    "A_accuracy": {
+     "missed": [],
+     "must": 0,
+     "of_flows": 79,
+     "precision": null,
+     "recall": null,
+     "selected": 2,
+     "unnecessary": 2
+    },
+    "A_ct_affected": {
+     "bytes": 3022,
+     "exit": 0,
+     "flows": 2,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.382,
+      "min_s": 0.3386,
+      "n": 5,
+      "p50_s": 0.3562,
+      "p95_s": 0.3776
+     }
+    },
+    "B": {
+     "bytes": 3878,
+     "calls": 2,
+     "items": [
+      {
+       "bytes": 1629,
+       "tokens_est": 408,
+       "what": "git diff base (both conditions read it)"
+      },
+      {
+       "bytes": 2249,
+       "tokens_est": 563,
+       "what": "ask impact (detail 1)"
+      }
+     ],
+     "overhead_tokens_est": 6910,
+     "tokens_est": 970,
+     "with_overhead_tokens_est": 7879
+    },
+    "B_accuracy": {
+     "missed": [],
+     "must": 0,
+     "of_flows": 79,
+     "precision": null,
+     "recall": null,
+     "selected": 33,
+     "unnecessary": 33
+    },
+    "B_ask_impact": {
+     "bytes": 2249,
+     "exit": 0,
+     "flows": 33,
+     "peak_rss_kib": 37960,
+     "run_all": false,
+     "time": {
+      "max_s": 0.3647,
+      "min_s": 0.3383,
+      "n": 5,
+      "p50_s": 0.3554,
+      "p95_s": 0.3638
+     },
+     "update_and_answer_s": 0.4868
+    },
+    "B_superset_of_A": true,
+    "split": "held-out"
+   }
+  },
+  "detail_levels": {
+   "diagnose": {
+    "L1": 149,
+    "L2": 155,
+    "L3": 159,
+    "L4": 159
+   },
+   "impact": {
+    "L1": 319,
+    "L2": 949,
+    "L3": 953,
+    "L4": 2917
+   },
+   "overview": {
+    "L1": 174,
+    "L2": 698,
+    "L3": 702,
+    "L4": 1040
+   },
+   "resume": {
+    "L1": 157,
+    "L2": 178,
+    "L3": 178,
+    "L4": 178
+   }
+  },
+  "diagnosis": {
+   "A": "no mechanical diagnosis in A: the agent reads receipts, captures and history (pack below)",
+   "A_pack_F4": {
+    "bytes": 7184,
+    "calls": 6,
+    "items": [
+     {
+      "bytes": 1364,
+      "tokens_est": 341,
+      "what": "ct-history flows --flow F4 --json"
+     },
+     {
+      "bytes": 3288,
+      "tokens_est": 822,
+      "what": "receipt file result.json"
+     },
+     {
+      "bytes": 126,
+      "tokens_est": 32,
+      "what": "receipt file assertions.json"
+     },
+     {
+      "bytes": 1463,
+      "tokens_est": 366,
+      "what": "receipt file network.har"
+     },
+     {
+      "bytes": 228,
+      "tokens_est": 57,
+      "what": "receipt file output.txt"
+     },
+     {
+      "bytes": 715,
+      "tokens_est": 179,
+      "what": "receipt file probes.json"
+     }
+    ],
+    "overhead_tokens_est": 0,
+    "tokens_est": 1796,
+    "with_overhead_tokens_est": 1796
+   },
+   "B_class_correct": 11,
+   "B_classes": {
+    "F10": "product_failure",
+    "F11": "unknown",
+    "F12": "incorrect_expectation",
+    "F13": "missing_prerequisite",
+    "F14": "environment_failure",
+    "F4": "product_failure",
+    "F5": "authentication",
+    "F6": "network_failure",
+    "F7": "product_failure",
+    "F8": "environment_failure",
+    "F9": "flaky"
+   },
+   "B_latency": {
+    "max_s": 0.1616,
+    "min_s": 0.1468,
+    "n": 5,
+    "p50_s": 0.1534,
+    "p95_s": 0.1613
+   },
+   "B_owner_example_F4": {
+    "cause_at": "POST /api/orders",
+    "class": "product_failure",
+    "confirmed": true,
+    "flows": [
+     "F4",
+     "F7"
+    ]
+   },
+   "B_pack_F4": {
+    "bytes": 2299,
+    "calls": 1,
+    "items": [
+     {
+      "bytes": 2299,
+      "tokens_est": 575,
+      "what": "ask diagnose --target F4 --detail 2"
+     }
+    ],
+    "overhead_tokens_est": 0,
+    "tokens_est": 575,
+    "with_overhead_tokens_est": 575
+   },
+   "fixture": "checkout-s5 (stage-5 fixture: 11 failing flows; DEV: the classes were designed with it)",
+   "of": 11
+  },
+  "environment": {
+   "cpus": 4,
+   "platform": "Linux-6.18.44-fc-v2836-x86_64-with-glibc2.39",
+   "python": "3.13.18"
+  },
+  "gate": {
+   "checkout-s5": {
+    "A": {
+     "errors": 37,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B": {
+     "errors": 37,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B_with_forged_graph": {
+     "errors": 37,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "identical": true
+   },
+   "no_receipt": {
+    "A": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "CANNOT TELL (P0 flows not verified)"
+    },
+    "B": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "CANNOT TELL (P0 flows not verified)"
+    },
+    "B_with_forged_graph": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "CANNOT TELL (P0 flows not verified)"
+    },
+    "identical": true
+   },
+   "not_ready_known_bug": {
+    "A": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "NOT READY"
+    },
+    "B": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "NOT READY"
+    },
+    "B_with_forged_graph": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "NOT READY"
+    },
+    "identical": true
+   },
+   "ready": {
+    "A": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "READY"
+    },
+    "B": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "READY"
+    },
+    "B_with_forged_graph": {
+     "errors": 0,
+     "exit": 0,
+     "verdict": "READY"
+    },
+    "identical": true
+   },
+   "sample-app (registry, no receipts)": {
+    "A": {
+     "errors": 165,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B": {
+     "errors": 165,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B_with_forged_graph": {
+     "errors": 165,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "identical": true
+   },
+   "sample-app-hard (registry, no receipts)": {
+    "A": {
+     "errors": 296,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B": {
+     "errors": 296,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B_with_forged_graph": {
+     "errors": 296,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "identical": true
+   },
+   "sample-app-hard-receipts": {
+    "A": {
+     "errors": 63,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B": {
+     "errors": 63,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B_with_forged_graph": {
+     "errors": 63,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "identical": true
+   },
+   "stale_after_change": {
+    "A": {
+     "errors": 3,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B": {
+     "errors": 3,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "B_with_forged_graph": {
+     "errors": 3,
+     "exit": 1,
+     "verdict": "CANNOT TELL (fix the errors above first)"
+    },
+    "identical": true
+   }
+  },
+  "isolation": {
+   "compact_queries": {
+    "diagnose": {
+     "L1": 149,
+     "L2": 155,
+     "L3": 159,
+     "L4": 159
+    },
+    "impact": {
+     "L1": 319,
+     "L2": 949,
+     "L3": 953,
+     "L4": 2917
+    },
+    "overview": {
+     "L1": 174,
+     "L2": 698,
+     "L3": 702,
+     "L4": 1040
+    },
+    "resume": {
+     "L1": 157,
+     "L2": 178,
+     "L3": 178,
+     "L4": 178
+    }
+   },
+   "diagnosis": {
+    "A_tokens_est": 1796,
+    "B_tokens_est": 575
+   },
+   "incremental_only": {
+    "cold_p50_s": 0.2749,
+    "unchanged_p50_s": 0.1841,
+    "what": "graph build with nothing changed vs cold build (sample-app-hard)"
+   },
+   "memory": {
+    "A_tokens_est": 15995,
+    "B_tokens_est": 240
+   },
+   "note": "each part is measured on its own question; the parts are not added up (SPEC 16)"
+  },
+  "revisions": {
+   "A": "afe28aaa483ac6c2063677c3cc1b836dcebecb54",
+   "B": "0370b38c23bfbcf105d04dad61ad6656bebc9962"
+  },
+  "runs": 5,
+  "session_overhead": {
+   "sample-app": {
+    "A": {
+     "skills_bytes": 178964,
+     "tools_list": {
+      "bytes": 4510,
+      "tokens_est": 1128,
+      "tools": 8
+     }
+    },
+    "B": {
+     "skills_bytes": 180245,
+     "tools_list": {
+      "bytes": 5560,
+      "tokens_est": 1390,
+      "tools": 9
+     }
+    }
+   },
+   "sample-app-hard": {
+    "A": {
+     "skills_bytes": 178964,
+     "tools_list": {
+      "bytes": 4510,
+      "tokens_est": 1128,
+      "tools": 8
+     }
+    },
+    "B": {
+     "skills_bytes": 180245,
+     "tools_list": {
+      "bytes": 5560,
+      "tokens_est": 1390,
+      "tools": 9
+     }
+    }
+   }
+  },
+  "timing_method": "time.monotonic around fresh child processes; p50/p95",
+  "token_method": "ESTIMATE: characters/4 of what is read (no tokenizer installed); not provider usage"
+ },
+ "price_table": "none in the repository (ct-budget and run-cost count tokens only and never compute money); projected spend is therefore the hard cap times the sessions, an upper bound",
+ "stage": 9,
+ "stage7_reference": "bench-stage7.json (A=afe28aa, B=56b196b), same methodology"
+}
