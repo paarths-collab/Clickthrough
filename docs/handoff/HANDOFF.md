@@ -65,7 +65,7 @@ Contents: the product graph, incremental discovery, evidence ingestion, compact 
   - `curl -u`
   - `DB_PASS=`
 - **Plan:** one shared ct_core helper for the safe view and `--include-raw`, used by all three features. Add tests for every leak shape above, built with concatenated fake values, then an adversarial pass. Then merge main into the branch, run local CI and merge.
-- **Push status:** if `release/export-default-deny` and the `m1/export-*` branches are missing on GitHub, push protection blocked a fake Slack webhook in `tests/test_ct_export.py` (commits 9129da9 and 8b8df6a). The owner must allow it at the unblock URL GitHub prints, or the test must build the URL by concatenation in new commits.
+- **Push status:** pushed. The fake Slack webhook in `tests/test_ct_export.py` is now built from two string pieces in these branches (history rewritten before they were first pushed), so push protection does not flag it. A new test should do the same.
 
 ## Other branches (backups, not for merging as-is)
 
