@@ -18,7 +18,23 @@ the latest failing receipt is used. A run with no failing receipt is refused.
 
 ## What the draft holds
 
-The title is `FLOW: flow title fails at step N: first failed expectation`. The
+**Raw text is left out by default** ([shareable output](shareable-output.md)).
+Without `--include-raw` the draft holds only structured facts:
+
+- the flow, persona and run ids;
+- statuses and the failing step number;
+- failed and passed assertion counts and the exit code;
+- timestamps, the commit, the product fingerprint and the deployed revision
+  (as a hash or version);
+- receipt paths and evidence hashes.
+
+The flow title, finding, persona name, start, preconditions, `do`/`see`
+steps, expected and observed values, the environment description and the
+transcript lines are each `[raw text left out; rerun with --include-raw]`.
+The default title is `F7 fails at step 3 in Clickthrough run RUN: N failed
+assertion(s)`. The MCP issue tool always drafts this way.
+
+With `--include-raw` the title is `FLOW: flow title fails at step N: first failed expectation`. The
 `at step N` part is left out when the failing step is unknown. The body has
 these sections, in this order:
 
@@ -46,7 +62,7 @@ attempt passed.
 
 ## Redaction
 
-Every piece of text goes through the cleaner that
+With `--include-raw`, every piece of text goes through the cleaner that
 `ct.py export --from-browser-run` uses for its shareable report:
 
 - the project folder becomes `<project>` and the home folder becomes `<home>`;

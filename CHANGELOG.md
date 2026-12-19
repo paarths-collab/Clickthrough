@@ -2,6 +2,36 @@
 
 ## Unreleased (2.1)
 
+Shareable outputs leave raw text out by default
+([docs/shareable-output.md](docs/shareable-output.md)). This covers
+`ct.py export FILE`, `ct.py export --from-browser-run` at every `--size`
+(network and console capture, timeline and notes included) and
+`clickthrough issue`, including the MCP issue tool.
+
+They now hold only structured safe facts:
+- step names, statuses and verdicts;
+- HTTP method, path template (`/api/users/{param}?{query}`) and status code;
+- timings and counts;
+- ids, timestamps and hashes;
+- names of files inside the project;
+- Clickthrough's own fixed messages.
+
+Logs, console text, page text and HTML, bodies, header and cookie values, argv
+and commands, environment and observed values, scripts, URLs with queries, and
+strings inside JSON become `[raw text left out; rerun with --include-raw]`. A
+shared text file is its name, sha256, line and character counts.
+`--include-raw` (on `ct.py export` and `clickthrough issue`) puts the raw text
+back, still through each feature's redaction. Without it, a secret of a shape
+no pattern knows cannot leak.
+
+All three features use one helper in `ct_core`: `shareable_view`,
+`add_include_raw` and `RAW_LEFT_OUT`.
+
+The default issue title is now `F7 fails at step 3 in Clickthrough run RUN: N
+failed assertion(s)`. The browser check's capture timeline is now written as
+`capture-timeline.json`, so it no longer clashes with the video's
+`timeline.json`.
+
 Video of each browser run ([docs/video.md](docs/video.md)). Each journey the
 quick check runs, also under `ct.py run`, has a `timeline.json` next to its
 video: for each step its action, actor, result and window in each actor's
@@ -139,7 +169,7 @@ Network and console capture, a timeline with notes, and report sizes
 ([docs/capture-timeline.md](docs/capture-timeline.md)). `ct.py check` writes, for
 every step of every journey, the page's network traffic as a HAR 1.2 file
 (`step-N.har`) and its console messages and page exceptions
-(`step-N.console.json`), plus the journey's `timeline.json` (step boundaries and
+(`step-N.console.json`), plus the journey's `capture-timeline.json` (step boundaries and
 failures); all are hashed in `summary.json` and in a `ct.py run` receipt, and
 `ct.py verify` requires them in results that declare capture. `ct.py note`
 (`clickthrough note`, and the opt-in `add_note` MCP tool) adds a person's or an

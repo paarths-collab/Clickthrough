@@ -838,7 +838,12 @@ only configured checks ran, and for each journey its status, error, warnings,
 steps and accessibility counts, plus the comparison when there is one.
 `--size full|standard|compact|minimal` (default `standard`) sets how much it
 holds, from every request down to statuses and errors only; the table is in
-[capture-timeline.md](capture-timeline.md#report-sizes). Captures
+[capture-timeline.md](capture-timeline.md#report-sizes). Raw text is left
+out by default: errors, console text, bodies, header values, notes and URL
+queries become `[raw text left out; rerun with --include-raw]`, and requests
+show as method, path template and status
+([shareable output](shareable-output.md)). `--include-raw` puts that text
+back, redacted as described next. Captures
 are counted as withheld, never named, linked or included; text typed into the
 page becomes `<entered text>`; local paths (the home, the project and every file
 or folder name, with spaces or any letters) become `<local path>`, while the

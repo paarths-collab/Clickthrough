@@ -1750,6 +1750,269 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
     return value
 
 
+# Shareable outputs are default-deny for raw text (docs/shareable-output.md). A shareable output (ct.py export,
+# its --from-browser-run report with the capture timeline, clickthrough issue) holds only structured safe facts:
+# step names, statuses, HTTP method + path template + status code, timings, counts, file names inside the
+# project, hashes, verdicts and Clickthrough's own fixed messages. Any free text that came from the product or
+# the user (logs, console text, page text and HTML, request and response bodies, header and cookie values,
+# argv and commands, environment values, observed values, scripts, URLs with their query strings, JSON strings)
+# is left out and replaced by RAW_LEFT_OUT. Only --include-raw puts it back, through the feature's own redaction
+# (ct_core.redact / redact_document). Nothing is recognised as secret and removed: what is not known to be safe
+# never goes in, so a secret of a shape no pattern knows cannot leak either.
+RAW_LEFT_OUT = '[raw text left out; rerun with --include-raw]'
+INCLUDE_RAW_HELP = ('also put raw text (logs, console text, page text, bodies, header values, commands, observed '
+                    'values, URLs with query strings) in the shareable output, after redaction. Without it only '
+                    'structured safe facts go in and raw text is left out (docs/shareable-output.md)')
+_SAFE_WORDS = frozenset('''pass passed passing fail failed failing ok error errored errors skip skipped pending running
+    done success succeeded not_checked not-checked unknown ready blocked open closed fixed accepted rejected new
+    changed unchanged removed added stale current missing valid invalid true false yes no none local docker ci
+    staging production executed agent_reported shareable private full standard compact minimal log info debug
+    warning warn exception assert trace dir table user agent minor moderate serious critical low medium high
+    timeout interrupted aborted cancelled canceled not_run notrun queued started ended'''.split()) | {
+    'not checked', 'not run', 'cannot tell', 'not ready', 'not shown', 'no response',
+    # the step flags the runner writes (BROWSER_CLOCK_ONLY, LOOSENED_FLAG, IMAGE_FLAG)
+    'browser clock only', 'loosened settings', 'screenshot supplied by --image'}
+_HTTP_METHODS = frozenset('GET HEAD POST PUT PATCH DELETE OPTIONS TRACE CONNECT'.split())
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?')
+_HEX = re.compile(r'(?:sha256:)?[0-9a-f]{7,128}')
+_RUN_ID = re.compile(r'\d{8}T\d{6,12}Z-[0-9a-f]{6,32}|[0-9a-f]{32}')
+# An id as Clickthrough writes one (F001, P1, a1, journey-2, browser-x, run_3.b): parts of letters then digits,
+# joined by - _ or . A mixed run such as aB3xY9 is a value someone typed or a token, not an id.
+_ID = re.compile(r'(?=.{1,48}$)(?:[A-Za-z]{1,24}\d{0,8}|\d{1,12})(?:[-_.](?:[A-Za-z]{1,24}\d{0,8}|\d{1,12}))*')
+_SAFE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,47}')
+# A run of letters and digits that holds a digit and is long enough to be a token, key or random value.
+_TOKEN_RUN = re.compile(r'(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{12,}|[A-Za-z0-9]{25,}')
+_MIME = re.compile(r'[a-z]+/[a-z0-9.+-]{1,60}')
+_VERSION = re.compile(r'v?\d{1,4}(?:\.\d{1,4}){0,3}(?:-[a-z]{1,10}\.?\d{0,4})?')
+_SELECTOR = re.compile(r'(?:[a-z][a-z0-9]{0,15})?(?:[#.][A-Za-z][\w-]{0,40}){0,3}')
+_ACTION = re.compile(r'[a-z][a-z_]{0,23}')
+# Path segments shown as they are in a path template: common route words, and the words of the routes the run's
+# own configuration opens. Any other segment (an id, a token, a name, an encoded value) is {param}.
+ROUTE_WORDS = frozenset('''api v1 v2 v3 v4 graphql rest rpc auth login logout signin signout signup sign-in sign-out
+    sign-up register session sessions oauth callback me user users account accounts profile profiles settings
+    preferences admin dashboard home index search items item orders order products product cart checkout pay
+    payment payments billing invoice invoices health healthz ready status static assets public images img css js
+    fonts media upload uploads download downloads files file form forms comments comment posts post messages message
+    notifications new edit delete create update list view details reset verify confirm invite password forgot
+    help about contact docs blog news teams team projects project tasks task events event reports report export
+    import data config webhooks hooks echo leak slow away next prev'''.split())
+_NUMBER_WORDS = frozenset('''count counts total totals ms millis milliseconds seconds secs duration elapsed time t size
+    bytes length lines passed failed skipped errors warnings violations failing attempts retries step steps index
+    version status port width height score percent ratio limit timeout depth level number pages requests messages
+    exit'''.split())
+_ID_KEYS = frozenset('''id flow flow_id flowid run run_id runid attempt attempt_id actor step_id case_id bug_id
+    finding_id review_id requirement_id persona target variant journey'''.split())
+_PATH_KEYS = frozenset('path file test_file source receipt artifact out export har console timeline'.split())
+
+
+def _words(name):
+    """The words of a key: snake_case, kebab-case, camelCase and dotted names split, lower-cased."""
+    return [w.lower() for w in re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+', str(name))]
+
+
+def safe_name(name):
+    """name when it is a plain identifier (a key, header or cookie name, an environment variable name), else
+    None: no spaces, quotes, slashes or @, and no long run of letters and digits that could be a token."""
+    return name if isinstance(name, str) and _SAFE_NAME.fullmatch(name) and not _TOKEN_RUN.search(name) else None
+
+
+# A segment after one of these is a one-time token or a shared link's key, whatever its letters: always {param}.
+_TOKEN_STEPS = frozenset('reset verify confirm invite token tokens magic magic-link unsubscribe share shared s t k '
+                         'key keys secret code otp callback'.split())
+
+
+def path_template(url, known=()):
+    """The path of a URL or route as a template: its host, user, query and fragment left out, every segment
+    that is not a common route word or a word of the run's own configured routes (known) shown as {param},
+    and so is every segment after a step that carries a token (/reset/{param})."""
+    from urllib.parse import urlsplit
+    text = str(url)
+    try:
+        parts = urlsplit(text if '://' in text or text.startswith('/') else '/' + text)
+    except ValueError:
+        return '/{param}'
+    segments = []
+    for segment in parts.path.split('/')[1:]:
+        after_token = bool(segments) and segments[-1].lower() in _TOKEN_STEPS
+        if segment == '':
+            segments.append('')
+        elif not after_token and (segment.lower() in ROUTE_WORDS or (
+                segment in known and re.fullmatch(r'[A-Za-z][A-Za-z_-]{0,31}', segment))):
+            segments.append(segment)
+        else:
+            segments.append('{param}')
+    return '/' + '/'.join(segments) + ('?{query}' if parts.query else '')
+
+
+def route_words(routes):
+    """The words of configured routes (a journey's /paths) that path_template may show as they are."""
+    return frozenset(s for r in routes for s in str(r).split('?')[0].split('#')[0].split('/') if s)
+
+
+class ShareableView:
+    """The safe shareable view of one output (ct_core.shareable_view): view(value, kind) returns value when it is
+    a structured safe fact of that kind, else RAW_LEFT_OUT; with include_raw every value is returned through
+    raw(value, **options), the feature's redaction. view.document(value) is a JSON value's safe structure."""
+
+    def __init__(self, include_raw=False, raw=None, root=None, routes=()):
+        self.include_raw = bool(include_raw)
+        self.raw = raw or (lambda value, **_: redact(value))
+        self.root = Path(root).resolve() if root is not None else None
+        self.known = route_words(routes)
+        self.left_out = 0
+
+    def _out(self):
+        self.left_out += 1
+        return RAW_LEFT_OUT
+
+    def fact(self, value, kind='text'):
+        """value as a safe fact of kind, or None. Kinds: status, id, number, timestamp, hash, method, route, mime,
+        version, name, path, selector, step; text is never a safe fact."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if kind == 'number':
+            return value if isinstance(value, (int, float)) and abs(value) < 10 ** 15 else None
+        if isinstance(value, (int, float)):
+            return value if kind in ('status', 'id', 'version') and isinstance(value, int) and abs(value) < 10 ** 6 \
+                else None
+        if not isinstance(value, str) or len(value) > 200:
+            return None
+        if kind == 'status':
+            return value if value.strip().lower() in _SAFE_WORDS else None
+        if kind == 'id':
+            return value if _RUN_ID.fullmatch(value) or (_ID.fullmatch(value) and not _TOKEN_RUN.search(value)) \
+                else None
+        if kind == 'timestamp':
+            return value if _TIMESTAMP.fullmatch(value) else None
+        if kind == 'hash':
+            return value if _HEX.fullmatch(value) else None
+        if kind == 'method':
+            return value if value in _HTTP_METHODS else None
+        if kind == 'route':   # traffic the product sent: only common route words are shown as they are
+            return path_template(value)
+        if kind == 'mime':
+            plain = value.split(';')[0].strip().lower()
+            return plain if _MIME.fullmatch(plain) else None
+        if kind == 'version':
+            return value if _VERSION.fullmatch(value) else None
+        if kind == 'name':
+            return safe_name(value)
+        if kind == 'selector':
+            return value if value and _SELECTOR.fullmatch(value) and not _TOKEN_RUN.search(value) else None
+        if kind == 'path':
+            return self._project_file(value)
+        return None
+
+    def _project_file(self, value):
+        """A project-relative name of a file or folder that exists inside the project, else None."""
+        if self.root is None or not re.fullmatch(r'[\w.@+-]+(?:/[\w.@+-]+)*', value) or '..' in value.split('/'):
+            return None
+        return value if self._exists(value) else None
+
+    def _exists(self, value):
+        try:
+            path = (self.root / value).resolve()
+            return path.is_relative_to(self.root) and path.exists()
+        except (OSError, ValueError):
+            return False
+
+    def __call__(self, value, kind='text', **options):
+        """The shareable form of value: raw (redacted) with include_raw, else the safe fact or RAW_LEFT_OUT."""
+        if self.include_raw:
+            return self.raw(value, **options)
+        if kind == 'step':
+            return self.step(value)
+        found = self.fact(value, kind)
+        return self._out() if found is None else found
+
+    def step(self, step):
+        """A step's name built from its structure: the action, its route as a template and a plain selector.
+        Typed or chosen values, URLs' queries, key names, texts and anything else in the step are left out."""
+        if self.include_raw:
+            return self.raw(step)
+        if not isinstance(step, dict):
+            return self._out()
+        action = step.get('action') if isinstance(step.get('action'), str) and _ACTION.fullmatch(step['action']) \
+            else 'step'
+        parts = [action]
+        for key in ('method',):
+            if step.get(key) in _HTTP_METHODS:
+                parts.append(step[key])
+        for key in ('path', 'redirect_to', 'url'):
+            if isinstance(step.get(key), str):
+                parts.append(path_template(step[key], self.known))
+        if isinstance(step.get('selector'), str):
+            parts.append(self.fact(step['selector'], 'selector') or '(an element)')
+        return ' '.join(parts)
+
+    def document(self, value, key=None):
+        """A JSON value with only safe facts: keys that are plain names, true/false/null, numbers under count,
+        timing, status and size keys, and strings that are a status word, a timestamp, a hash under a hash key,
+        an id under an id key, an HTTP method, a MIME type, a URL's path template under a URL key, or a file
+        inside the project under a path key. Everything else is RAW_LEFT_OUT; with include_raw, raw(value)."""
+        if self.include_raw:
+            return self.raw(value)
+        return self._document(value, key)
+
+    def _document(self, value, key):
+        words = _words(key) if key is not None else []
+        last = words[-1] if words else ''
+        if isinstance(value, bool) or value is None:
+            return value
+        if isinstance(value, dict):
+            out = {}
+            for number, (k, v) in enumerate(value.items(), 1):
+                name = safe_name(k) if isinstance(k, str) else None
+                if name is None and isinstance(k, str) and self.fact(k, 'path') is not None:
+                    name = k
+                if name is None:
+                    self.left_out += 1
+                    name = f'[name {number} left out]'
+                out[name] = self._document(v, k if name == k else None)
+            return out
+        if isinstance(value, list):
+            return [self._document(v, key) for v in value]
+        if isinstance(value, (int, float)):
+            return value if last in _NUMBER_WORDS or str(key) in ('exit_code', 'status_code', 'statusCode', 't_ms') \
+                else self._out()
+        if isinstance(value, str):
+            lowered = str(key).lower() if key is not None else ''
+            checks = ['status', 'timestamp']
+            if any(w in ('sha', 'sha256', 'sha1', 'hash', 'digest', 'fingerprint', 'checksum') for w in words):
+                checks.append('hash')
+            if lowered in _ID_KEYS or last == 'id':
+                checks.append('id')
+            if last == 'method':
+                checks.append('method')
+            if last in ('mime', 'type') and 'mime' in words or lowered in ('mimetype', 'content_type', 'contenttype'):
+                checks.append('mime')
+            if last in ('version',):
+                checks.append('version')
+            if lowered in _PATH_KEYS or last in ('path', 'file', 'files', 'paths'):
+                checks.append('path')
+            for kind in checks:
+                found = self.fact(value, kind)
+                if found is not None:
+                    return found
+            if last in ('url', 'href', 'uri', 'route', 'location', 'link'):
+                return path_template(value)
+            return self._out()
+        return self._out()
+
+
+def shareable_view(include_raw=False, raw=None, root=None, routes=()):
+    """The one builder of a shareable output's content (ShareableView): the export of a file, the export of a
+    browser run with its capture timeline, and clickthrough issue all show what they print through it."""
+    return ShareableView(include_raw, raw, root, routes)
+
+
+def add_include_raw(parser):
+    """The --include-raw option of every command that writes a shareable output."""
+    parser.add_argument('--include-raw', action='store_true', help=INCLUDE_RAW_HELP)
+    return parser
+
+
+
 # HTTP headers whose whole value is a credential or session, whatever SECRET_KEY says about the name.
 SECRET_HEADERS = re.compile(r'auth|cookie|token|secret|password|api[-_]?key|session|csrf|xsrf|^x-amz-security', re.I)
 # Field names in captured traffic (JSON, form, multipart and query fields) whose value is a credential or session:

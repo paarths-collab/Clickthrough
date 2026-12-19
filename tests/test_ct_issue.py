@@ -179,9 +179,12 @@ class IssueFromSampleAppRunTest(unittest.TestCase):
     def call(cls, *args, cwd=None):
         return subprocess.run(list(args), cwd=cwd or cls.root, env=cls.env, text=True, capture_output=True, timeout=300)
 
-    def issue(self, *args):
-        """Run the installed command as a person would."""
-        return self.call(sys.executable, str(self.root / '.clickthrough/bin/ct-issue.py'), self.run_id, *args)
+    def issue(self, *args, raw=True):
+        """Run the installed command as a person would. raw: with --include-raw, whose redaction of the run's text
+        the tests below check; the default draft leaves raw text out (DefaultDenyIssueTest,
+        tests/test_shareable_default_deny.py)."""
+        return self.call(sys.executable, str(self.root / '.clickthrough/bin/ct-issue.py'), self.run_id, *args,
+                         *(['--include-raw'] if raw else []))
 
     def draft_json(self, *args):
         out = self.issue('--json', *args)
@@ -289,7 +292,7 @@ class IssueFromSampleAppRunTest(unittest.TestCase):
         with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err), mock.patch.object(ISSUE.CG, 'user_token', wraps=ISSUE.CG.user_token) as tokens:
             try:
-                code = ISSUE.main([self.run_id, '--project', str(self.root), *args], _api_base=api.base)
+                code = ISSUE.main([self.run_id, '--project', str(self.root), '--include-raw', *args], _api_base=api.base)
             except SystemExit as exc:
                 code = exc.code
         return code, out.getvalue(), err.getvalue(), api.requests, tokens.call_count
@@ -340,7 +343,10 @@ class IssueFromSampleAppRunTest(unittest.TestCase):
         result = MCP.call_tool(project, {'name': 'ct_issue_draft', 'arguments': {'run_id': self.run_id, 'step': 3}})
         self.assertFalse(result['isError'], result)
         data = result['structuredContent']
-        self.assertTrue(data['title'].startswith('F7: Owner changes display name fails at step 3'))
+        # The tool drafts the default, shareable draft: raw text (the flow's title, expected values) left out.
+        self.assertTrue(data['title'].startswith('F7 fails at step 3 in Clickthrough run'), data['title'])
+        self.assertNotIn('Owner changes display name', json.dumps(data))
+        self.assertIn('[raw text left out; rerun with --include-raw]', json.dumps(data))
         self.assertEqual([s['heading'] for s in data['sections']], HEADINGS)
         self.assertFalse(data['posted'])
         self.assertEqual(self.leaks(json.dumps(data)), [])
@@ -443,7 +449,8 @@ class RecordedRun:
         return folder
 
     def draft(self, **kwargs):
-        return ISSUE.draft(self.root, self.run_id, **kwargs)
+        """The draft with raw text (--include-raw), whose redaction the tests check, unless include_raw=False."""
+        return ISSUE.draft(self.root, self.run_id, **{'include_raw': True, **kwargs})
 
 
 QUICK_STEPS = [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#password', 'value': FILL_VALUE},
@@ -575,7 +582,7 @@ class TranscriptSecretsTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
-            code = ISSUE.main([self.run.run_id, '--project', str(self.run.root), '--post', '--repo', 'acme/app', '--json'],
+            code = ISSUE.main([self.run.run_id, '--project', str(self.run.root), '--include-raw', '--post', '--repo', 'acme/app', '--json'],
                               _api_base=api.base)
         return code, out.getvalue(), err.getvalue(), api.requests
 
@@ -656,7 +663,7 @@ class CommonCredentialShapesTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
-            code = ISSUE.main([self.run.run_id, '--project', str(self.run.root), '--post', '--repo', 'acme/app'],
+            code = ISSUE.main([self.run.run_id, '--project', str(self.run.root), '--include-raw', '--post', '--repo', 'acme/app'],
                               _api_base=api.base)
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual(len(api.requests), 1)
@@ -689,7 +696,8 @@ class PackagedCommandTest(unittest.TestCase):
         self.assertIn('DRAFT: nothing was sent.', out.stderr)
         data = json.loads(out.stdout)
         self.assertEqual({k: data[k] for k in ('title', 'body', 'failed_step', 'posted')},
-                         {**{k: v for k, v in run.draft(step=3).items() if k in ('title', 'body', 'failed_step')},
+                         {**{k: v for k, v in run.draft(step=3, include_raw=False).items()
+                             if k in ('title', 'body', 'failed_step')},
                           'posted': None})
 
 

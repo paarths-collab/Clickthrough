@@ -1038,6 +1038,15 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
 
 Comparisons include changed statuses, removed flows and the next action.
 
+**Raw text is left out by default** ([shareable output](shareable-output.md)).
+The shareable export holds only structured safe facts. A text file (a log, a
+transcript, Markdown) is shared as its name, sha256, line and character counts
+and `[raw text left out; rerun with --include-raw]`. A JSON or JSONL file keeps
+its keys, statuses, ids, timestamps, hashes, counts, timings, project file
+names and URL path templates; every other string or number becomes that
+marker. `--include-raw` puts the raw text back, cleaned by the rules below and
+then by `ct_core.redact`. Without it, the rules below never see raw text.
+
 Export has two modes. **Shareable** is the default: the copy is meant to leave
 the machine, so it removes, wherever it recognises them, local paths (the home
 and project folders, any other folder and file names under them, including
@@ -1201,6 +1210,19 @@ traces, so it is not shareable as it is. For a version that is:
 python3 .clickthrough/bin/ct.py export --from-browser-run .clickthrough/runs/browser-RUN \
   --out .clickthrough/shared/browser-check.md
 ```
+
+By default this report also leaves raw text out ([shareable
+output](shareable-output.md)):
+
+- a step is shown by its action, route template and plain selector;
+- a request by its method, path template, status code and time;
+- headers and cookies by name only;
+- bodies by type and character count;
+- console messages by type.
+
+Errors, warnings, titles, notes and console text become
+`[raw text left out; rerun with --include-raw]`. The paragraphs below
+describe the text that `--include-raw` puts back.
 
 It writes Markdown from that folder's `summary.json`: the status and mode, the
 note that only configured checks ran, and for each journey its status, error,

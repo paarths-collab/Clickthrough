@@ -121,3 +121,4 @@ slow test_ci_risk_template
 slow test_ct_budget
 slow test_package
 slow test_ct_live
+fast test_shareable_default_deny

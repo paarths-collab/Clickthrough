@@ -14,7 +14,12 @@ in the run, the quick check's step log and the last lines of the test transcript
 stays on this machine (project-relative paths and sha256; screenshots, recordings and traces are
 counted, never attached) and the environment.
 
-Every piece of text goes through the cleaner of `ct.py export --from-browser-run` (the project and
+The draft is default-deny for raw text (ct_core.shareable_view, docs/shareable-output.md): it holds only
+structured safe facts (ids, statuses, step numbers and the quick check's step names, counts, the exit code,
+timestamps, project file names and hashes). Every free text written by the person or the product (the flow's
+title and steps, expected and observed values, the finding, the environment description, the transcript) is
+left out as "[raw text left out; rerun with --include-raw]". With --include-raw that text goes in, and every
+piece of it goes through the cleaner of `ct.py export --from-browser-run` (the project and
 home folders, other machine paths and file URLs replaced, credentials masked with ct_core.redact),
 plus masks for what raw transcripts hold (URL credentials, github_pat_ and Slack tokens, private key
 blocks, data: URLs, URL-encoded or JSON-escaped folders; long encoded runs in transcript lines).
@@ -40,7 +45,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ct_core import SECRET_TEXT, flow_digest, read_registry  # noqa: E402
+from ct_core import RAW_LEFT_OUT, SECRET_TEXT, add_include_raw, flow_digest, read_registry, shareable_view  # noqa: E402
 
 
 def _load(name, filename):
@@ -67,6 +72,11 @@ SECTIONS = ('Summary', 'Steps to reproduce', 'Expected and observed', 'Timeline 
 FOOTER = ('Drafted by `clickthrough issue`. Screenshots, recordings and traces stay on the reporter\'s machine and are '
           'not attached; this machine\'s project and home folders and credentials of known shapes were masked. Review '
           'before posting.')
+FOOTER_DEFAULT = ('Drafted by `clickthrough issue`. Only structured facts are in it (ids, statuses, step numbers and '
+                  'names, counts, timestamps, project file names and hashes); text written by the reporter or the '
+                  'product (titles, steps, expected and observed values, the transcript) was left out, and '
+                  '`--include-raw` puts it in, redacted. Screenshots, recordings and traces stay on the reporter\'s '
+                  'machine and are not attached. Review before posting.')
 
 
 MAX_TRANSCRIPT_LINE = 300
@@ -89,8 +99,12 @@ EXTRA_SECRETS = (
     # NAME=value and NAME: value where NAME has a secret segment (AWS_SECRET_ACCESS_KEY, db.password, apiToken,
     # "private_key": "...", ?token=...). A quoted value is masked to its closing quote.
     (re.compile(r'(?i)\b([\w.-]*?(?:secret|password|passwd|pwd|token|credentials?|private[_-]?key|access[_-]?key'
-                r'|api[_-]?key)(?:[_.-][A-Za-z0-9]+)*\\?["\']?\s*[:=]\s*)'
+                r'|api[_-]?key|(?<=[_.-])pass(?![a-z]))(?:[_.-][A-Za-z0-9]+)*\\?["\']?\s*[:=]\s*)'
                 r'(?!\\?["\']?<)(?:\\?"[^"\r\n]*"|\\?\'[^\'\r\n]*\'|[^\s"\',;&}<]+)'), r'\1<redacted>'),
+    # A header name followed by its value as the next item of a list (Node's rawHeaders, however long the list):
+    # "X-Session", "..." -> "X-Session", "<redacted>".
+    (re.compile(r'(?i)(\\?"[\w-]*(?:auth|cookie|token|secret|session|password|api[-_]?key|csrf|xsrf)[\w-]*\\?"'
+                r'\s*,\s*\\?")(?!<)(?:[^"\\\r\n]|\\[^"])*'), r'\1<redacted>'),
     # A three-segment JSON Web Token of any length (header.payload.signature), without a Bearer prefix.
     (re.compile(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*'), '<redacted token>'),
     # --password X, --token X, -p X on a command line.
@@ -241,8 +255,9 @@ def close_fences(body):
     return f'{head}\n```{sep}{note}' if sep else body + '\n```'
 
 
-def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns=()):
-    """{'title', 'body', 'sections': [{'heading', 'text'}], 'flow', 'run', 'attempt'} for the failure."""
+def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns=(), include_raw=False):
+    """{'title', 'body', 'sections': [{'heading', 'text'}], 'flow', 'run', 'attempt'} for the failure. Raw text
+    only with include_raw (--include-raw); else only structured safe facts (ct_core.shareable_view)."""
     root = Path(root).resolve()
     runs, folder = run_folder(root, run_id)
     found = receipts(root, runs, folder)
@@ -274,6 +289,21 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
             text = re.sub(re.escape(form), label, text, flags=re.I)
         return mask_extra(shareable(text, paths=paths))
 
+    def flow_routes(steps):
+        return {s[k] for s in steps if isinstance(s, dict) for k in ('path', 'redirect_to')
+                if isinstance(s.get(k), str) and s[k].startswith('/')}
+    view = shareable_view(include_raw, lambda value, paths=True, **_: clean(value, paths), root,
+                          flow_routes((quick or {}).get('steps') or []) | flow_routes(flow.get('steps') or []))
+
+    def short(digest):
+        """The first 16 characters of a hash; the marker whole when it is not one."""
+        shown = str(view(digest, 'hash'))
+        return shown if shown == RAW_LEFT_OUT else shown[:16]
+
+    def said(value, paths=True):
+        """Free text from the person or the product: cleaned with --include-raw, else left out."""
+        return view(value, paths=paths)
+
     # Steps: the flow as registered (do / see); the quick check's configured steps when the flow lists none.
     configured = [s for s in flow.get('steps') or [] if isinstance(s, (dict, str))]
     described = []
@@ -282,10 +312,13 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
             do, see = item.get('do'), item.get('see')
             if do is None and 'value' in item:  # a browser-style step: typed text is not shown
                 item = {**item, 'value': '<entered text>'}
-            described.append((clean(do if do is not None else json.dumps(item, sort_keys=True), paths=False),
-                              clean(see, paths=False) if see else None))
+            if do is None and not include_raw:   # a browser-style step: its name from its action, route, selector
+                described.append((view.step(item), None))
+            else:
+                described.append((said(do if do is not None else json.dumps(item, sort_keys=True), paths=False),
+                                  said(see, paths=False) if see else None))
         else:
-            described.append((clean(item, paths=False), None))
+            described.append((said(item, paths=False), None))
     # The quick check's step_log numbers its own browser actions (the steps of its config), not the do/see steps
     # of flows.yaml, so its failed number marks a step only when those browser actions are the steps listed.
     quick_failed, listed = None, 'flows.yaml' if described else None
@@ -295,7 +328,8 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
                              and isinstance(e.get('step'), int) and not isinstance(e.get('step'), bool)), None)
         if not described and isinstance(quick.get('steps'), list):
             for number in range(1, min(len(quick['steps']), MAX_STEPS) + 1):
-                described.append((clean(browser_action(quick, number), paths=False), None))
+                described.append((clean(browser_action(quick, number), paths=False) if include_raw else
+                                  view.step(quick['steps'][number - 1]), None))
             listed = 'quick check' if described else None
     if step is not None:
         if not described:
@@ -310,22 +344,32 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
 
     failed = [a for a in receipt['assertions'] if isinstance(a, dict) and a.get('passed') is not True]
     environment = receipt.get('environment') if isinstance(receipt.get('environment'), dict) else {}
-    title_flow = clean(flow.get('title') or flow.get('route') or flow.get('goal') or '', paths=False)
-    first = clean(failed[0].get('expected', 'the test passes'), paths=False) if failed else 'the test passes'
     where = f' at step {failed_step}' if failed_step else ''
-    title = f'{clean(flow_id)}{(": " + title_flow) if title_flow else ""} fails{where}: {first}'
+    if include_raw:
+        title_flow = clean(flow.get('title') or flow.get('route') or flow.get('goal') or '', paths=False)
+        first = clean(failed[0].get('expected', 'the test passes'), paths=False) if failed else 'the test passes'
+        title = f'{clean(flow_id)}{(": " + title_flow) if title_flow else ""} fails{where}: {first}'
+    else:
+        # Only ids and counts: the flow's title and the expected value are text the person wrote.
+        title_flow = ''
+        title = (f'{view(flow_id, "id")} fails{where} in Clickthrough run {view(run_id, "id")}: '
+                 f'{len(failed)} failed assertion(s)')
     title = title if len(title) <= MAX_TITLE else title[:MAX_TITLE - 3].rstrip() + '...'
 
     sections = []
-    summary = [f'Flow **{clean(flow_id)}**{(" (" + title_flow + ")") if title_flow else ""} failed in Clickthrough run '
-               f'`{clean(run_id)}` on target `{clean(environment.get("target", "unknown"))}`'
-               f'{(", priority " + clean(flow["priority"])) if flow.get("priority") else ""}.']
+    summary = [f'Flow **{view(flow_id, "id")}**{(" (" + title_flow + ")") if title_flow else ""} failed in Clickthrough run '
+               f'`{view(run_id, "id")}` on target `{view(environment.get("target", "unknown"), "id")}`'
+               f'{(", priority " + view(flow["priority"], "id")) if flow.get("priority") else ""}.']
     if failed_step:
         summary.append(f'Failing step: {failed_step} ({step_source}).')
     elif quick_failed is not None and listed == 'flows.yaml':
         action = browser_action(quick, quick_failed)
+        if action and not include_raw:
+            action = view.step(quick['steps'][quick_failed - 1])
+        elif action:
+            action = clean(action, paths=False)
         summary.append(f'The browser quick check failed at its browser action {quick_failed}'
-                       f'{(" (" + clean(action, paths=False) + ")") if action else ""}, which is not numbered as the '
+                       f'{(" (" + action + ")") if action else ""}, which is not numbered as the '
                        'flow\'s steps below; name the failing step with `--step N`.')
     else:
         summary.append('The failing step was not recorded; name it with `--step N`.')
@@ -333,11 +377,11 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
              and str(item[1].get('recorded_at') or '') > str(receipt.get('recorded_at') or '')]
     if later and later[-1][1].get('status') == 'pass':
         summary.append(f'Note: a later attempt of this flow in the same run passed '
-                       f'({clean(later[-1][1].get("recorded_at", "unknown time"))}); this draft reports the earlier failure.')
+                       f'({view(later[-1][1].get("recorded_at", "unknown time"), "timestamp")}); this draft reports the earlier failure.')
     if flow.get('finding'):
-        summary.append(f'Finding on record: {clean(flow["finding"], paths=False)}')
+        summary.append(f'Finding on record: {said(flow["finding"], paths=False)}')
     if flow.get('failure_class'):
-        summary.append(f'Failure class on record: {clean(flow["failure_class"])}')
+        summary.append(f'Failure class on record: {view(flow["failure_class"], "id")}')
     if receipt.get('flow_sha256') and receipt.get('flow_sha256') != flow_digest(flow):
         summary.append('Note: the flow in flows.yaml changed after this run, so the steps below may differ from the ones '
                        'that ran.')
@@ -348,10 +392,10 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
                    None)
     if flow.get('persona'):
         name = (persona or {}).get('name')
-        steps.append(f'As persona {clean(flow["persona"])}{(" (" + clean(name, paths=False) + ")") if name else ""}.')
+        steps.append(f'As persona {view(flow["persona"], "id")}{(" (" + said(name, paths=False) + ")") if name else ""}.')
     for key, label in (('start', 'Start'), ('preconditions', 'Preconditions')):
         if flow.get(key):
-            steps.append(f'{label}: {clean(flow[key], paths=False)}')
+            steps.append(f'{label}: {said(flow[key], paths=False)}')
     if steps:
         steps.append('')
     for number, (do, see) in enumerate(described, 1):
@@ -370,11 +414,11 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
         pairs.append(f'At step {failed_step} the flow expects: {described[failed_step - 1][1]}')
         pairs.append('')
     for a in failed[:MAX_ASSERTIONS]:
-        pairs += [f'- Expected: {clean(a.get("expected"), paths=False)}', f'  Observed: {clean(a.get("observed"))}']
+        pairs += [f'- Expected: {said(a.get("expected"), paths=False)}', f'  Observed: {said(a.get("observed"))}']
     if len(failed) > MAX_ASSERTIONS:
         pairs.append(f'- ({len(failed) - MAX_ASSERTIONS} more failed assertions in the receipt)')
     passed = len(receipt['assertions']) - len(failed)
-    exited = (f'the test command exited with {clean(receipt["exit_code"])}' if receipt.get('exit_code') is not None
+    exited = (f'the test command exited with {view(receipt["exit_code"], "number")}' if receipt.get('exit_code') is not None
               else 'the test command\'s exit code was not recorded')
     pairs.append(f'\n{len(failed)} failed and {passed} passed assertion(s); {exited}.')
     sections.append(('Expected and observed', '\n'.join(pairs)))
@@ -383,13 +427,17 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
     mine = [item for item in found if item[1].get('flow_id') == flow_id][-MAX_ATTEMPTS:]
     for name, other, _ in mine:
         marker = ' (this receipt)' if name == attempt else ''
-        timeline.append(f'- {clean(other.get("recorded_at", "unknown time"))}: {clean(other.get("status"))}{marker}')
+        timeline.append(f'- {view(other.get("recorded_at", "unknown time"), "timestamp")}: '
+                        f'{view(other.get("status"), "status")}{marker}')
     log = (quick or {}).get('step_log') if isinstance((quick or {}).get('step_log'), list) else []
     if log:
         timeline += ['', 'Browser quick check step log:']
-        timeline += [f'- step {clean(e.get("step"))}: {clean(e.get("status"))}' for e in log[:MAX_STEPS] if isinstance(e, dict)]
+        timeline += [f'- step {view(e.get("step"), "number")}: {view(e.get("status"), "status")}'
+                     for e in log[:MAX_STEPS] if isinstance(e, dict)]
     tail = transcript_tail(attempt_folder / 'output.txt')
-    if tail:
+    if tail and not include_raw:
+        timeline += ['', f'Last lines of the test transcript: {RAW_LEFT_OUT}']
+    elif tail:
         timeline += ['', 'Last lines of the test transcript:', '', '```']
         timeline += [clean(line).replace('```', "'''") for line in tail]
         timeline.append('```')
@@ -402,28 +450,31 @@ def draft(root, run_id, flow_id=None, step=None, redact_keys=(), redact_patterns
         if kind:
             withheld[kind] = withheld.get(kind, 0) + 1
         elif len(evidence) < MAX_EVIDENCE:
-            evidence.append(f'- `{clean(a["path"])}` (sha256 {clean(a.get("sha256", "?"))[:16]})')
+            evidence.append(f'- `{view(a["path"], "path")}` (sha256 {short(a.get("sha256", "?"))})')
     receipt_rel = receipt_path.relative_to(root).as_posix()
-    evidence.insert(0, f'- Receipt: `{clean(receipt_rel)}`')
+    evidence.insert(0, f'- Receipt: `{view(receipt_rel, "path")}`')
     if withheld:
         evidence.append('- Private captures kept locally, not attached: '
                         + ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(withheld.items())))
     evidence.append('\nThese files are on the reporter\'s machine, relative to the project; ask for them if needed.')
     sections.append(('Evidence kept locally', '\n'.join(evidence)))
 
-    env_lines = [f'- Target: {clean(environment.get("target", "unknown"))}',
-                 f'- Environment: {clean(environment.get("description", "not recorded"), paths=False)}']
+    env_lines = [f'- Target: {view(environment.get("target", "unknown"), "id")}',
+                 f'- Environment: {said(environment.get("description", "not recorded"), paths=False)}']
     if environment.get('deployed_revision'):
-        env_lines.append(f'- Deployed revision: {clean(environment["deployed_revision"])}')
+        revision = environment['deployed_revision']
+        kind = 'hash' if view.fact(revision, 'hash') is not None else 'version'
+        env_lines.append(f'- Deployed revision: {view(revision, kind)}')
     if receipt.get('commit'):
-        env_lines.append(f'- Commit: `{clean(receipt["commit"])}`')
+        env_lines.append(f'- Commit: `{view(receipt["commit"], "hash")}`')
     if receipt.get('product_sha256'):
-        env_lines.append(f'- Product fingerprint: `{clean(receipt["product_sha256"])[:16]}`')
-    env_lines.append(f'- Recorded: {clean(receipt.get("recorded_at", "unknown"))}')
+        env_lines.append(f'- Product fingerprint: `{short(receipt["product_sha256"])}`')
+    env_lines.append(f'- Recorded: {view(receipt.get("recorded_at", "unknown"), "timestamp")}')
     env_lines.append(f'- OS: {clean(platform.system() or "unknown")}; Python {platform.python_version()}')
     sections.append(('Environment', '\n'.join(env_lines)))
 
-    body = '\n\n'.join(f'## {heading}\n\n{text}' for heading, text in sections) + '\n\n---\n' + FOOTER + '\n'
+    body = '\n\n'.join(f'## {heading}\n\n{text}' for heading, text in sections) + '\n\n---\n' \
+        + (FOOTER if include_raw else FOOTER_DEFAULT) + '\n'
     if len(body) > MAX_BODY:
         body = close_fences(CG.bounded(body, MAX_BODY, '(Draft truncated to fit GitHub\'s limit.)'))
     text = title + '\n' + body
@@ -463,6 +514,7 @@ def parse(argv):
     parser.add_argument('--step', type=int, help='the failing step (1-based) of the flow in flows.yaml')
     parser.add_argument('--out', help='also save the draft as this new project-relative .md file')
     parser.add_argument('--json', action='store_true', help='print the draft as JSON')
+    add_include_raw(parser)
     parser.add_argument('--redact-key', action='append', default=[], help='an extra key whose values are masked')
     parser.add_argument('--redact-pattern', action='append', default=[], help='an extra regular expression to mask')
     parser.add_argument('--post', action='store_true', help='create the issue on GitHub (default: draft only)')
@@ -484,7 +536,7 @@ def main(argv=None, _api_base=None):
     args = parse(argv)
     root = Path(args.project).resolve()
     try:
-        issue = draft(root, args.run, args.flow, args.step, args.redact_key, args.redact_pattern)
+        issue = draft(root, args.run, args.flow, args.step, args.redact_key, args.redact_pattern, args.include_raw)
         saved = save(root, args.out, issue) if args.out else None
         posted = None
         if args.post:

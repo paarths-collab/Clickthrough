@@ -12,10 +12,16 @@ CT = str(ROOT / 'scripts/ct.py')
 TOKEN = 'Bearer abcdef0123456789abcdef'
 
 
-def export(root, *args, cwd=None, home=None):
+def raw_args(args, raw):
+    """The redaction tests below check what is done to raw text, which a shareable export holds only with
+    --include-raw (the default leaves raw text out: DefaultDenyExportTest and tests/test_shareable_default_deny.py)."""
+    return (*args, '--include-raw') if raw and '--private' not in args and '--include-raw' not in args else args
+
+
+def export(root, *args, cwd=None, home=None, raw=True):
     env = dict(os.environ, HOME=home) if home is not None else None
-    return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=cwd or root, text=True,
-                          capture_output=True, timeout=60, env=env)
+    return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *raw_args(args, raw)], cwd=cwd or root,
+                          text=True, capture_output=True, timeout=60, env=env)
 
 
 def summary(root):
@@ -388,7 +394,7 @@ class BrowserRunExportTest(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(json.loads((Path(tmp) / 'out.json').read_text()),
                              {'password': '<redacted>', 'note': 'kept', 'list': [{'api_key': '<redacted>'}]})
-            self.assertEqual(set(json.loads(out.stdout)), {'export', 'sha256', 'mode', 'removed', 'review_required'})
+            self.assertEqual(set(json.loads(out.stdout)), {'export', 'sha256', 'mode', 'raw_text', 'removed', 'review_required'})
 
 
 # Synthetic secrets of every class a shareable export removes (owner decision on export privacy). None is real.
@@ -599,12 +605,12 @@ class ShareableExportPolicyTest(unittest.TestCase):
         (run / 'report.html').write_text('<a href="F001/trace.zip">trace</a>')
         return '.clickthrough/runs/browser-1'
 
-    def run_export(self, root, *args, home=None, extra_env=None):
+    def run_export(self, root, *args, home=None, extra_env=None, raw=True):
         env = dict(os.environ, **(extra_env or {}))
         if home is not None:
             env['HOME'] = home
-        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
-                              capture_output=True, timeout=60, env=env)
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *raw_args(args, raw)], cwd=root,
+                              text=True, capture_output=True, timeout=60, env=env)
 
     def test_paths_under_any_home_are_removed_whole_with_their_siblings(self):
         # The reproduced leak "Error: wrote <home>/out/Final Report.pdf" and the red-team bypasses of the folder
@@ -1178,7 +1184,7 @@ class ShareableExportLastRound2Test(unittest.TestCase):
             self.assertEqual(made.splitlines(), [
                 'Parameters: {"user"=>{"email"=>"<email>", "password"=><redacted>}}', 'password => <redacted>',
                 '{:password=><redacted>}', "array('password' => <redacted>)", '"api_key" => <redacted>',
-                'X-Api-Key => <redacted>', 'password := <redacted>', '[password] => <redacted>', 'pass => <redacted>',
+                'X-Api-Key => <redacted>', 'password :"<redacted>" <redacted>', '[password] => <redacted>', 'pass => <redacted>',
                 '"theme" => "dark"'])
 
     def test_credentials_in_html_form_markup_and_other_text_pairs_are_masked(self):

@@ -387,9 +387,11 @@ def result_folder(root, notes=()):
     return out
 
 
-def export(root, size, out_name=None):
+def export(root, size, out_name=None, raw=True):
+    """The export at a size. raw: with --include-raw, whose redaction of network and console text the tests below
+    check; without it raw text is left out (DefaultDenyCaptureTest, tests/test_shareable_default_deny.py)."""
     args = ['export', '--from-browser-run', '.clickthrough/runs/browser-test', '--out', out_name or f'shared-{size}.md']
-    result = ct(root, *args, *(['--size', size] if size else []))
+    result = ct(root, *args, *(['--size', size] if size else []), *(['--include-raw'] if raw else []))
     assert result.returncode == 0, result.stderr
     return (root / (out_name or f'shared-{size}.md')).read_text(), json.loads(result.stdout)
 
@@ -747,7 +749,7 @@ class EchoedSecretTest(unittest.TestCase):
                 for form in self.forms(ENTERED) | {'Typed Pers', 'Typed Per'}:
                     self.assertNotIn(form, text, form)
         text, _ = export(self.root, 'full', 'again.md')
-        self.assertIn('user=a&pin=<redacted>&q=<entered text>', text)          # pin: a short password name
+        self.assertIn('user=<redacted>&pin=<redacted>&q=<redacted>', text)     # every submitted form value
         self.assertIn('{"user": "a", "secret_word": "<redacted>"}', text)
         self.assertIn('<input type="hidden" name="csrf_token" value="<redacted>">', text)
 

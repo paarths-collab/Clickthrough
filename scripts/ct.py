@@ -56,8 +56,9 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
+    from ct_core import (SECRET_HEADERS, atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
                          document_unredacted, unredacted, SECRET_KEY, SECRET_TEXT, ARTIFACT_TYPES,
+                         shareable_view, add_include_raw, RAW_LEFT_OUT,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
@@ -412,6 +413,7 @@ def main():
     export.add_argument('--size', choices=tuple(REPORT_SIZES), default='standard',
                         help='with --from-browser-run: how much of the run the report holds (full, standard, compact, '
                         'minimal); docs/capture-timeline.md')
+    add_include_raw(export)
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
     export.add_argument('--keep-personal-data', action='store_true', help='leave email addresses and phone numbers '
@@ -518,20 +520,32 @@ def main():
         share = None if args.private else Shareable(root, project_typed_values(root), keys, args.redact_pattern)
 
         def shared(value):
-            """A JSON value: shareable, credential, environment and form values masked and every string and key cleaned
-            (Shareable.value); private, only the caller's own --redact-key and --redact-pattern applied."""
+            """A JSON value with raw text (--include-raw or --private): shareable, credential, environment and form
+            values masked and every string and key cleaned (Shareable.value), then ct_core.redact_document, as
+            every shareable value; private, only the caller's own --redact-key and --redact-pattern applied."""
             if share is None:
                 return redact(value, keys, args.redact_pattern) if keys or args.redact_pattern else value
-            return share.value(value)
-        if source.suffix.lower() == '.json':
-            output = json.dumps(shared(json.loads(original)), indent=2)
-        elif source.suffix.lower() == '.jsonl':
-            output = '\n'.join(json.dumps(shared(json.loads(line))) for line in original.splitlines() if line.strip())
+            return redact_document(share.value(value), keys, args.redact_pattern, personal)
+        # Shareable is default-deny for raw text (ct_core.shareable_view): only structured safe facts go in.
+        view = shareable_view(args.private or args.include_raw, lambda value, **_: shared(value), root)
+        suffix = source.suffix.lower()
+        if suffix == '.json':
+            output = json.dumps(view.document(json.loads(original)), indent=2)
+        elif suffix == '.jsonl':
+            output = '\n'.join(json.dumps(view.document(json.loads(line))) for line in original.splitlines() if line.strip())
         elif share is None:
             output = redact(original, keys, args.redact_pattern) if keys or args.redact_pattern else original
+        elif args.include_raw:
+            output = redact(share.text(original, collapse=False), keys, args.redact_pattern, personal)
         else:
-            output = share.text(original, collapse=False)
-        if share is not None and unredacted(output, personal):
+            # A text file is raw text as a whole: what is known about it, not what it says.
+            name = view(str(source.relative_to(root)), 'path')
+            output = '\n'.join([f'# Clickthrough shareable export of {name}', '',
+                                 f'- sha256 of the source: {digest(source)}',
+                                 f'- Lines: {len(original.splitlines())}; characters: {len(original)}', '',
+                                 RAW_LEFT_OUT])
+        # The marker stands where a value was left out, as <redacted> does where one was masked.
+        if share is not None and unredacted(output.replace(RAW_LEFT_OUT, '<redacted>'), personal):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:
@@ -539,10 +553,17 @@ def main():
         printed = {'export': args.out, 'sha256': digest(destination), 'mode': 'private' if share is None else 'shareable'}
         if share is None:
             printed['private'] = 'Full local evidence, as recorded: do not share this file.'
-        else:
+        elif args.include_raw:
+            printed['raw_text'] = 'included (--include-raw), redacted'
             printed['removed'] = share.summary()
-            printed['review_required'] = ('A person must review it before sharing: pattern-based removal can miss personal '
-                                          'data and unrecognized secrets. Binary originals remain private.')
+            printed['review_required'] = ('A person must review it before sharing: it holds raw text, and pattern-based '
+                                          'removal can miss personal data and unrecognized secrets. Binary originals '
+                                          'remain private.')
+        else:
+            printed['raw_text'] = f'left out ({view.left_out} value(s)); --include-raw puts it in, redacted'
+            printed['review_required'] = ('Only structured safe facts are in it: statuses, counts, timings, hashes, '
+                                          'names and file names. Check them before sharing. Binary originals remain '
+                                          'private.')
         print(json.dumps(printed))
         return 0
     registry = read_registry(root)
@@ -952,6 +973,32 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
+# The path rules of shareable_cleaner (clickthrough issue --include-raw).
+# An absolute path that does not continue a word or URL host (it may follow a colon, as in `log:/srv/x`, or a
+# one-letter option, as in `-I/opt/x`): /first/more..., up to a quote or bracket, on across spaced words while
+# a later word goes on with a / (a folder name with spaces, /Volumes/My Big Backup Disk/proj/x), and a
+# trailing spaced file name of up to three words that ends in an extension (/home/ci/Final Report.pdf).
+# A URL (with ://) is never swallowed.
+_PATH_CHARS = r'''[^\s'"`<>()\[\],;]'''
+_PATH_WORD = r'''[^\s/:'"`<>()\[\],;]+'''
+ABSOLUTE_PATH = re.compile(rf'''(?:(?<![\w.~/-])|(?<=\s-[A-Za-z])|(?<=^-[A-Za-z]))/([^\s/'"`<>()\[\],;:]+)/'''
+                           rf'''{_PATH_CHARS}*(?:(?:\s+{_PATH_WORD})+/{_PATH_CHARS}*)*'''
+                           rf'''(?:(?:\s+{_PATH_WORD}){{0,2}}\s+[^\s/:'"`<>()\[\],;.]+\.[A-Za-z0-9]{{1,5}}\b)?''')
+# A file URL always names a path on some machine.
+FILE_URL = re.compile(r'''(?i)\bfile:/{1,3}[^\s'"`<>()\[\],;]*''')
+# Top folders of machine paths on Linux, macOS and CI runners, scrubbed even when they do not exist here
+# (a container's paths). URL paths rarely start with one of these.
+MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 'root', 'usr', 'etc', 'Volumes',
+                 'workspace', 'work', 'builds', 'runner'}
+# A machine path that is not at the start of a word: behind Vite's /@fs, a hostless file-ish URL (webpack:///opt),
+# a doubled slash (//opt), a word or a dash (-isystem/opt, path-/opt). Kept inside a URL with a host, whose path
+# is a page of the product.
+EMBEDDED_PATH = re.compile(rf"""/(?:{'|'.join(sorted(MACHINE_ROOTS))})/{_PATH_CHARS}*""")
+URL_WITH_HOST = re.compile(r'[A-Za-z][\w+.-]*://[^/\s]+')
+# What follows a scrubbed path and still belongs to it: an attached remainder after a bracket or comma
+# (<local path>[tenant]/page.tsx), or spaced words that go on with a / ((acme-merger)/client/app.js).
+PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)')
+
 # Shareable exports. Rather than guess where a folder name ends (a name may hold spaces, brackets, quotes, commas,
 # semicolons or any letter, and the home may sit under any top folder), a shareable export shows only text it can
 # recognise as safe: words without a /, http(s) URLs with their parameter values, local names and local paths
@@ -1072,6 +1119,12 @@ _SECRET_LINKED = re.compile(rf'''(?i)(?<![\w-])(?!(?:pass|key)(?![\w-]))({_SECRE
                             rf'''(?:{_QUOTED}|{_WORD_VALUE})''')
 # A JSON key (or the name of a name/value pair, as a HAR or network log stores headers and form fields) whose value is
 # a credential or a submitted secret: masked whole in a shareable export.
+# Credential signatures recognised whole (a Bearer value, sk-, gh*_ and AKIA keys, a private key block): what
+# ct_core.SECRET_TEXT matched when Shareable was written. ct_core's own SECRET_TEXT now also matches name: value
+# pairs, which Shareable masks with its own rules (_SECRET_FIELD, _SECRET_SAID...) that need the name left in place.
+_PLACEHOLDER = re.compile(r'<(?:redacted|entered text|value of [A-Za-z_][A-Za-z0-9_]*)>')
+_TOKEN_SIGNATURES = re.compile(r'(?i)(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b'
+                               r'|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
 _SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|.*api[-_]?key.*')
 # A credential written with a space instead of ':' or '=': an option (--password hunter2, --token abc, -u user:pass),
 # a name followed by a value that holds a digit (api_key abc123, X-Api-Key abc123, password is hunter2x) and a
@@ -1567,7 +1620,9 @@ class Shareable:
 
     def _line(self, text, paths, keep):
         held, self.words_held = [], set()
+        # What an earlier step already masked (a HAR or console value, a typed value) stays as it is.
         text = self._json_in_text(text, held)
+        text = _PLACEHOLDER.sub(lambda m: self._hold(held, m.group(0)), text)
         for kind, pattern, shown in self.known:
             text = self._sub(pattern, held, kind, shown, text)
         text = self._sub(_DATA_URL, held, 'capture', '<inline file>', text)
@@ -1582,7 +1637,7 @@ class Shareable:
         text = self._named(_SECRET_LINKED, held, text)
         text = self._named(_PASS_FIELD, held, text)
         text = _BASIC.sub(lambda m: self._basic(m, held), text)
-        text = self._sub(SECRET_TEXT, held, 'credential', '<redacted>', text)
+        text = self._sub(_TOKEN_SIGNATURES, held, 'credential', '<redacted>', text)
         text = self._sub(_SECRET_SHAPES, held, 'credential', '<redacted>', text)
         text = self._named(_SECRET_OPTION, held, text)
         text = self._named(_SECRET_SPACED, held, text)
@@ -1851,7 +1906,15 @@ class Shareable:
                     else:
                         out.append(self.value(v, env, form, query, isinstance(v, list)))
                 return out
-            return [self.value(v, env, form, query, argv and isinstance(v, list)) for v in value]
+            out = [self.value(v, env, form, query, argv and isinstance(v, list)) for v in value]
+            # Node's rawHeaders, a flat list of header names each followed by its value, however long it is.
+            if len(value) >= 2 and len(value) % 2 == 0 and all(
+                    isinstance(v, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{0,60}', v) for v in value[::2]):
+                for n in range(0, len(value), 2):
+                    if SECRET_HEADERS.search(value[n]) and out[n + 1] != '<redacted>':
+                        self._count('credential')
+                        out[n + 1] = '<redacted>'
+            return out
         if env and scalar:
             self._count('env')
             return '<redacted>'
@@ -2050,19 +2113,63 @@ REPORT_SIZES = {
 
 
 def shareable_cleaner(root, captures=(), keys=(), patterns=()):
-    """The shareable-text cleaner of `ct.py export --from-browser-run` (Shareable.text), also used by
-    `clickthrough issue` (ct-issue.py): returns clean(value, paths=True, keep=()), which removes the named capture
-    files, local paths, credentials and the other SHAREABLE_CLASSES (keys and patterns are the caller's own)."""
-    share = Shareable(root, (), keys, patterns, captures)
+    """The text cleaner of `clickthrough issue --include-raw` (ct-issue.py), as the export of a browser run
+    cleaned its text before the export's Shareable rules: returns clean(value, paths=True, keep=()), which replaces the named capture files, the
+    project and home folders, file URLs and other machine paths, then masks credentials with ct_core.redact
+    (keys and patterns are its extra keys and patterns)."""
+    places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
+                     for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
+
+    root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
 
     def clean(value, paths=True, keep=()):
-        return share.text(value, paths=paths, keep=keep)
+        """Shareable text. paths=False is for a configured step, whose /route is a page of the product
+        (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced. keep lists
+        the journey's own routes, which stay in its title, error and warnings while other paths there go."""
+        text = ' '.join(str(value).split())
+        kept = {}
+        for number, route in enumerate(sorted(keep, key=len, reverse=True)):
+            token = f'\x00route{number}\x00'
+            replaced = re.sub(rf'(?<![\w.~/-]){re.escape(route)}(?![\w/.-])', token, text)
+            if replaced != text:
+                kept[token], text = route, replaced
+        for name in captures:
+            text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
+        for place, label in places:
+            text = text.replace(place, label)
+            if place.startswith('/private/'):
+                text = text.replace(place[len('/private'):], label)
+        for place, label in places:
+            # A case-insensitive disk lets a tool report the home or project in another letter case.
+            if len(place) > 1:
+                text = re.sub(re.escape(place) + r'(?![\w.-])', label, text, flags=re.I)
+        text = FILE_URL.sub('<local path>', text)
+        if paths:
+            # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
+            # folder is a usual machine root or is named exactly so at this file system's root (a case-insensitive
+            # disk would also match /users), so a URL path such as /login is kept.
+            text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
+                                     else m.group(0), text)
+
+            def embedded(m):
+                before = text[:m.start()]
+                token = before.split()[-1] if before.split() and not before[-1].isspace() else ''
+                url = URL_WITH_HOST.search(token)
+                return m.group(0) if url and not token.endswith('/@fs') else '<local path>'
+            text = EMBEDDED_PATH.sub(embedded, text)
+            text = PATH_TAIL.sub('<local path>', text)
+        for token, route in kept.items():
+            text = text.replace(token, route)
+        return redact(text, keys, patterns)
+
     return clean
 
 
 def export_browser_run(root, args):
     """A Markdown summary of a quick-check result: statuses, steps and counts. Shareable (the default): captures
-    withheld and everything in SHAREABLE_CLASSES removed. --private: the full local evidence, for the owner only."""
+    withheld and only structured safe facts written, raw text left out (ct_core.shareable_view); with
+    --include-raw the raw text goes in with everything in SHAREABLE_CLASSES removed. --private: the full local
+    evidence, for the owner only."""
     folder = (root / args.from_browser_run).resolve()
     if folder.name in ('summary.json', 'report.html'):
         folder = folder.parent
@@ -2121,13 +2228,32 @@ def export_browser_run(root, args):
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
     share = None if args.private else Shareable(root, [v for f in flows for v in typed_values(f.get('steps'))],
                                                 keys, patterns, captures)
+    # Default-deny for raw text (ct_core.shareable_view): without --include-raw (or --private) only structured safe
+    # facts are written, and every piece of free text the product or the person wrote is left out.
+    include_raw = share is None or args.include_raw
+
+    def routes(steps):
+        """The /routes a journey's configured steps open or expect: pages of the product, not files."""
+        found = set()
+        for step in steps if isinstance(steps, list) else []:
+            if isinstance(step, dict):
+                for key in ('path', 'redirect_to'):
+                    if isinstance(step.get(key), str) and step[key].startswith('/') and not step[key].startswith('//'):
+                        found.add(step[key])
+                found |= routes(step.get('steps'))
+        return found
 
     def clean(value, paths=True, keep=()):
-        """Text for the report: shareable (paths=False for a configured step, keep for the journey's own routes),
-        or in a private export as recorded, with only the caller's --redact-key and --redact-pattern applied."""
+        """Raw text for the report (--include-raw: shareable, paths=False for a configured step, keep for the
+        journey's own routes, then ct_core.redact as every shareable text), or in a private export as recorded, with only the caller's
+        --redact-key and --redact-pattern applied."""
         if share is None:
-            return redact(' '.join(str(value).split()), keys, patterns)
-        return share.text(value, paths=paths, keep=keep)
+            text = ' '.join(str(value).split())
+            return redact(text, keys, patterns) if keys or patterns else text
+        return redact(share.text(value, paths=paths, keep=keep), keys, patterns, personal)
+
+    journey_routes = set().union(*(routes(f.get('steps')) for f in flows))  # every journey's routes: product pages
+    view = shareable_view(include_raw, clean, root, journey_routes)
 
     def masked(step):
         """The step as configured, without the text that was typed or chosen in the page or the files attached."""
@@ -2142,24 +2268,33 @@ def export_browser_run(root, args):
             step['steps'] = [masked(s) for s in step['steps']]
         return step
 
+    def step_name(step):
+        """A configured step: as described (--include-raw), or its name built from its action, route and selector."""
+        return clean(describe_step(step), paths=False) if include_raw else view.step(step)
+
     def label(status):
         return 'not checked' if status == 'not_checked' else str(status)
 
-    known = set().union(*(routes(f.get('steps')) for f in flows))  # every journey's routes: pages of the product
+    def number(value):
+        return view(value, 'number', paths=False)
+
     counts = {}
     for flow in flows:
-        counts[label(flow.get('status'))] = counts.get(label(flow.get('status')), 0) + 1
-    lines = [f'# Clickthrough browser check: {clean(label(report.get("status")))}', '']
+        state = view(label(flow.get('status')), 'status')
+        counts[state] = counts.get(state, 0) + 1
+    status = view(label(report.get('status')), 'status')
+    lines = [f'# Clickthrough browser check: {status}', '']
     if share is None:
         lines += ['**Private export: full local evidence.** It holds local paths, the text typed into the page and the '
                   'names of the captures, and is not for sharing; run export without --private for a shareable report.', '']
     lines += ['Configured browser checks only. This is not a whole-product readiness verdict.', '',
-              f'- Status: {clean(label(report.get("status")))}', f'- Mode: {clean(report.get("mode", "unknown"))}',
-              f'- Recorded: {clean(report.get("recorded_at", "unknown"))}',
-              f'- Journeys: {len(flows)} checked of {clean(report.get("configured_flows", len(flows)))} configured ('
-              + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
+              f'- Status: {status}', f'- Mode: {view(report.get("mode", "unknown"), "status")}',
+              f'- Recorded: {view(report.get("recorded_at", "unknown"), "timestamp")}',
+              f'- Journeys: {len(flows)} checked of {number(report.get("configured_flows", len(flows)))} configured ('
+              + ', '.join(f'{count} {state}' for state, count in sorted(counts.items())) + ')']
     if report.get('error'):
-        lines.append(f'- Run error: {clean(report["error"])}')
+        lines.append(f'- Run error: {view(report["error"])}')
+
     def typed(steps):
         for step in steps if isinstance(steps, list) else []:
             if isinstance(step, dict):
@@ -2171,7 +2306,10 @@ def export_browser_run(root, args):
     entered_masks = [(re.compile(encoded_forms(v)), '<entered text>') for v in entered]
 
     def captured_text(value, paths=True):
-        """Text the app sent or logged: what was typed into the page is <entered text> there too."""
+        """Text the app sent or logged: with --include-raw redacted, and what was typed into the page is <entered
+        text> there too; else left out."""
+        if not include_raw:
+            return view(value)
         text = ' '.join(str(value).split())
         for pattern, replacement in entered_masks:
             text = pattern.sub(replacement, text)
@@ -2182,8 +2320,20 @@ def export_browser_run(root, args):
         fence = '`' * (max((len(run) for run in re.findall('`+', text)), default=0) + 1)
         return f'{fence} {text} {fence}'
 
-    def network_lines(flow, number):
-        entry, har, console = captured.get((flow.get('id'), number), (None, None, None))
+    def summary_line(entry):
+        """The requests and console messages of one step, counted."""
+        if include_raw:
+            return clean(capture_line(entry))
+        text = f'{number(entry.get("entries", 0))} request(s)'
+        if entry.get('failed_requests'):
+            text += f' ({number(entry["failed_requests"])} failed or 4xx/5xx)'
+        text += f', {number(entry.get("messages", 0))} console message(s)'
+        if entry.get('errors'):
+            text += f' ({number(entry["errors"])} error(s) or exception(s))'
+        return text
+
+    def network_lines(flow, step_number):
+        entry, har, console = captured.get((flow.get('id'), step_number), (None, None, None))
         if entry is None or (size['network'] == 'none' and size['console'] == 'none'):
             return []
         lines = []
@@ -2202,94 +2352,142 @@ def export_browser_run(root, args):
                 failed = bool(item.get('_error')) or not isinstance(status, int) or status >= 400 or status == 0
                 if size['network'] == 'failed' and not failed:
                     continue
-                line = (f'   - {clean(request.get("method"))} {captured_text(request.get("url"), paths=False)} → '
-                        f'{clean(status) if status else "no response"}')
+                url = captured_text(request.get('url'), paths=False) if include_raw else view(request.get('url'), 'route')
+                line = (f'   - {view(request.get("method"), "method")} {url} → '
+                        f'{view(status, "status") if status else "no response"}')
                 if item.get('_error'):
                     line += f' ({captured_text(item["_error"])})'
                 if size['network'] == 'all':
-                    line += f', {clean(round(item.get("time") or 0))} ms'
+                    line += f', {number(round(item.get("time") or 0) if isinstance(item.get("time"), (int, float)) else 0)} ms'
                 lines.append(line)
                 if size['headers']:
-                    for label, part in (('Request', request), ('Response', response)):
-                        heads = '; '.join(f'{captured_text(h["name"])}: <redacted>' if h['value'] == '<redacted>' else
-                                          captured_text(f'{h["name"]}: {h["value"]}') for h in part.get('headers', []))
+                    for part_label, part in (('Request', request), ('Response', response)):
+                        if include_raw:
+                            heads = '; '.join(f'{captured_text(h["name"])}: <redacted>' if h['value'] == '<redacted>' else
+                                              captured_text(f'{h["name"]}: {h["value"]}') for h in part.get('headers', []))
+                            jar = ', '.join(captured_text(f'{c["name"]}={c["value"]}') for c in part.get('cookies', []))
+                        else:
+                            # Header and cookie names only: their values are raw text.
+                            heads = ', '.join(view(h.get('name'), 'name') for h in part.get('headers', []))
+                            jar = ', '.join(view(c.get('name'), 'name') for c in part.get('cookies', []))
+                            heads = heads and f'{heads} (values: {RAW_LEFT_OUT})'
+                            jar = jar and f'{jar} (values: {RAW_LEFT_OUT})'
                         if heads:
-                            lines.append(f'     - {label} headers: {code(heads)}')
-                        jar = ', '.join(captured_text(f'{c["name"]}={c["value"]}') for c in part.get('cookies', []))
+                            lines.append(f'     - {part_label} headers: {code(heads)}')
                         if jar:
-                            lines.append(f'     - {label} cookies: {code(jar)}')
+                            lines.append(f'     - {part_label} cookies: {code(jar)}')
                 if size['body']:
-                    for label, holder in (('Request body', request.get('postData') or {}), ('Response body', response.get('content') or {})):
+                    for part_label, holder in (('Request body', request.get('postData') or {}),
+                                               ('Response body', response.get('content') or {})):
                         if isinstance(holder.get('text'), str) and holder['text']:
-                            cut = f' ({clean(holder["comment"])})' if 'truncated' in str(holder.get('comment', '')) else ''
-                            lines.append(f'     - {label} ({clean(holder.get("mimeType") or "unknown type")}){cut}: '
-                                         f'{code(captured_text(holder["text"]))}')
+                            cut = (f' ({clean(holder["comment"])})' if include_raw else ' (truncated by Clickthrough)') \
+                                if 'truncated' in str(holder.get('comment', '')) else ''
+                            kind = view(holder.get('mimeType') or 'unknown type', 'mime') if not include_raw else \
+                                clean(holder.get('mimeType') or 'unknown type')
+                            if include_raw:
+                                # A body is the product's own data: its </tag> and /route are not machine paths
+                                # (the home, the project, ~/ and file: paths still go).
+                                lines.append(f'     - {part_label} ({kind}){cut}: '
+                                             f'{code(captured_text(holder["text"], paths=False))}')
+                            else:
+                                lines.append(f'     - {part_label} ({kind}, {len(holder["text"])} characters){cut}: '
+                                             f'{RAW_LEFT_OUT}')
         if console is not None and size['console'] != 'none':
             messages = redact_console(console, keys, patterns, size['text'], entered_masks)
             if size['console'] == 'errors':
                 messages = [m for m in messages if m.get('type') in ('error', 'exception')]
             for message in messages:
-                lines.append(f'   - Console {clean(message.get("type"))}: {captured_text(message.get("text", ""))}'
-                             + (' (cut)' if message.get('truncated') else ''))
+                lines.append(f'   - Console {view(message.get("type"), "status")}: {captured_text(message.get("text", ""))}'
+                             + (' (cut)' if message.get('truncated') and include_raw else ''))
         if lines and size['network'] == 'all':
-            lines.insert(0, f'   - {clean(capture_line(entry))}:')
+            lines.insert(0, f'   - {summary_line(entry)}:')
         return lines
+
+    def marker_line(marker, steps, own):
+        """One timeline marker or note: as described (--include-raw), or built from its kind, step, status and
+        times, with its label or note text left out (a step's label is the step's name)."""
+        kind, step = marker.get('kind'), marker.get('step')
+        if kind == 'step_start' and isinstance(step, int) and 0 < step <= len(steps):
+            marker = dict(marker, label=describe_step(steps[step - 1]))      # entered text stays out
+        when = f'+{number(marker.get("t_ms"))} ms ' if kind != 'note' else ''
+        at = f' ({view(marker.get("at"), "timestamp")})' if kind == 'note' else ''
+        if include_raw:
+            return f'- {when}{clean(describe_marker(marker), paths=kind != "step_start", keep=own)}{at}'
+        where = f'step {number(step)}' if step else ''
+        if kind == 'note':
+            text = (f'Note by {view(marker.get("author") or "someone", "status")}' + (f' on {where}' if where else '')
+                    + f': {view(marker.get("text"))}')
+        elif kind == 'step_start':
+            name = view.step(steps[step - 1]) if isinstance(step, int) and 0 < step <= len(steps) else view(None)
+            text = f'Step {number(step)} started' + (f' [{view(marker["actor"], "id")}]' if marker.get('actor') else '') \
+                + f': {name}'
+        elif kind == 'step_end':
+            text = f'Step {number(step)} {view(marker.get("status", "ended"), "status")}'
+        elif kind == 'failure':
+            text = f'Failure ({view(marker.get("status", "fail"), "status")})' + (f' at {where}' if where else '') \
+                + f': {view(marker.get("label"))}'
+        elif kind in ('journey_start', 'journey_end'):
+            text = f'{view(flow.get("id", "?"), "id")} ' + ('started' if kind == 'journey_start' else
+                                                           f'ended: {view(marker.get("status"), "status")}')
+        else:   # another kind Clickthrough writes (fault_hit, trace_stopped): lowercase words joined by _
+            text = kind if isinstance(kind, str) and re.fullmatch(r'[a-z]{1,12}(?:_[a-z]{1,12}){0,3}', kind) \
+                else view(kind)
+        return f'- {when}{text}{at}'
 
     notes = read_notes(folder) if size['notes'] else []
     withheld, copies = 0, []
     for flow in flows:
-        own = routes(flow.get('steps')) | known
-        lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""), keep=own)}: '
-                      f'{clean(label(flow.get("status")))}', '']
-        lines.append(f'Error: {clean(flow["error"], keep=own)}' if flow.get('error') else
+        own = routes(flow.get('steps')) | journey_routes
+        title = f' · {view(flow.get("title", ""), keep=own)}' if include_raw or flow.get('title') else ''
+        lines += ['', f'## {view(flow.get("id", "?"), "id")}{title}: {view(label(flow.get("status")), "status")}', '']
+        lines.append(f'Error: {view(flow["error"], keep=own)}' if flow.get('error') else
                      ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
         withheld += len(flow.get('artifacts') or {})
         if size['steps'] == 'none':
             continue
         if flow.get('warnings') and (size['details'] or size.get('warnings')):
-            lines += ['', 'Warnings:'] + [f'- {clean(w, keep=own)}' for w in flow['warnings']]
+            warnings = flow['warnings'] if isinstance(flow['warnings'], list) else [flow['warnings']]
+            lines += ['', 'Warnings:'] + ([f'- {clean(w, keep=own)}' for w in warnings] if include_raw else
+                                          [f'- {len(warnings)} warning(s): {view(warnings)}'])
         steps = [masked(s) for s in flow.get('steps') or []]
         log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
         if steps and (size['steps'] == 'all' or flow.get('status') != 'pass'):
             lines += ['', 'Steps:']
-            for number, step in enumerate(steps, 1):
-                entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
-                who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
-                tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
-                lines.append(f'{number}. {who}{clean(describe_step(step), paths=False)}{tail}')
-                lines += network_lines(flow, number)
+            for step_number, step in enumerate(steps, 1):
+                entry = log[step_number - 1] if log and isinstance(log[step_number - 1], dict) else {}
+                who = f'[{view(entry["actor"], "id")}] ' if entry.get('actor') else ''
+                tail = (f' ({view(entry["status"], "status")})' if entry.get('status') else '') \
+                    + (f' **{view(entry["flag"], "status")}**' if entry.get('flag') else '')
+                lines.append(f'{step_number}. {who}{step_name(step)}{tail}')
+                lines += network_lines(flow, step_number)
         timeline = merge_timeline(flow.get('timeline'), notes, flow.get('id')) if size['timeline'] != 'none' else []
         if size['timeline'] == 'failures and notes':
             timeline = [m for m in timeline if m.get('kind') in ('failure', 'note')]
         if timeline:
             lines += ['', 'Timeline:']
-            for marker in timeline:
-                if not isinstance(marker, dict):
-                    continue
-                if marker.get('kind') == 'step_start' and isinstance(marker.get('step'), int) and 0 < marker['step'] <= len(steps):
-                    marker = dict(marker, label=describe_step(steps[marker['step'] - 1]))      # entered text stays out
-                when = f'+{clean(marker.get("t_ms"))} ms ' if marker.get('kind') != 'note' else ''
-                text = clean(describe_marker(marker), paths=marker.get('kind') != 'step_start', keep=own)
-                lines.append(f'- {when}{text}' + (f' ({clean(marker["at"])})' if marker.get('kind') == 'note' else ''))
+            lines += [marker_line(marker, steps, own) for marker in timeline if isinstance(marker, dict)]
         if not size['details']:
             continue
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
             lines += ['', 'Accessibility (axe-core covers only part of accessibility):']
-            lines += [f'- Step {clean(a.get("step"))}: {clean(a.get("violations"))} violation(s), {clean(a.get("failing"))} at or above '
-                      f'{clean(a.get("impact_threshold"))} (axe-core {clean(a.get("axe_version"))})' for a in checks]
+            lines += [f'- Step {number(a.get("step"))}: {number(a.get("violations"))} violation(s), '
+                      f'{number(a.get("failing"))} at or above {view(a.get("impact_threshold"), "status")} '
+                      f'(axe-core {view(a.get("axe_version"), "version")})' for a in checks]
         names = list(flow.get('artifacts') or {})
         if video_dir is not None:
             videos, timeline_name, reason = blurred_videos(folder, flow)
             if videos:
                 lines += ['', 'Blurred video (sensitive elements blurred while it was recorded; the step results above '
                               'come from the run, not from the video):']
-                for actor, name in videos:
-                    target = f'{clean(flow.get("id", "?"))}/{"video" if len(videos) == 1 else "video-" + clean(actor)}' \
-                             + Path(name).suffix.lower()
+                # File names from the journey and actor ids only when they are plain ids, else numbered.
+                fid = view.fact(flow.get('id'), 'id') or f'journey-{flows.index(flow) + 1}'
+                for count, (actor, name) in enumerate(videos, 1):
+                    who = view.fact(actor, 'id') or f'actor-{count}'
+                    target = f'{fid}/{"video" if len(videos) == 1 else "video-" + who}' + Path(name).suffix.lower()
                     copies.append((folder / name, video_dir / target))
-                    lines.append(f'- {clean(actor)}: [{target}]({video_dir.name}/{target})')
-                target = f'{clean(flow.get("id", "?"))}/timeline.json'
+                    lines.append(f'- {view(actor, "id")}: [{target}]({video_dir.name}/{target})')
+                target = f'{fid}/timeline.json'
                 copies.append((folder / timeline_name, video_dir / target))
                 lines.append(f'- Step timeline: [{target}]({video_dir.name}/{target})')
                 shared_names = {name for _, name in videos} | {timeline_name}
@@ -2312,28 +2510,41 @@ def export_browser_run(root, args):
     loose = [n for n in notes if not any(n.get('flow') == i or str(i).startswith(f'{n.get("flow")}@') for i in ids)]
     if loose:
         lines += ['', '## Notes on this run', '']
-        lines += [f'- {clean(describe_marker(dict(n, kind="note")))}' + (f' (journey {clean(n["flow"])})' if n.get('flow') else '')
-                  + f' ({clean(n["at"])})' for n in loose]
+        for n in loose:
+            text = clean(describe_marker(dict(n, kind='note'))) if include_raw else \
+                f'Note by {view(n.get("author") or "someone", "status")}: {view(n.get("text"))}'
+            lines.append(f'- {text}' + (f' (journey {view(n["flow"], "id")})' if n.get('flow') else '')
+                         + f' ({view(n.get("at"), "timestamp")})')
     changes = [c for c in report.get('changes') or [] if isinstance(c, dict)] if size['changes'] else []
     if changes:
         lines += ['', '## Changes since the compared run', '']
-        lines += [f'- {clean(c.get("id"))}: {clean(c.get("before"))} → {clean(c.get("after"))}' for c in changes]
+        lines += [f'- {view(c.get("id"), "id")}: {view(c.get("before"), "status")} → {view(c.get("after"), "status")}'
+                  for c in changes]
         if report.get('comparison_note'):
-            lines += ['', clean(report['comparison_note'])]
+            lines += ['', view(report['comparison_note'])]
     if share is None:
         lines += ['', '---', f'Written by `ct.py export --from-browser-run --private --size {args.size}`: the full local evidence. Do not share it.']
-    else:
+    elif args.include_raw:
         share.removed['capture'] += withheld
-        lines += ['', '---', f'Shareable export written by `ct.py export --from-browser-run --size {args.size}`. Screenshots, recordings and '
-                  'traces are never included. Removed from this report, wherever it was recognised:', '']
+        lines += ['', '---', f'Shareable export written by `ct.py export --from-browser-run --include-raw --size {args.size}`. '
+                  'Screenshots, recordings and traces are never included. Raw text is included, redacted. Removed from '
+                  'this report, wherever it was recognised:', '']
         lines += [f'- {item}' for item in share.summary()]
         lines += ['', '**A person must review this report before it is shared.** Removal is pattern-based: it can miss a '
                   'secret or personal detail it does not recognise (such as a name or customer data in page text or '
                   'selectors), and it may remove more of an error message than the private detail itself.']
+    else:
+        lines += ['', '---', f'Shareable export written by `ct.py export --from-browser-run --size {args.size}`. It holds '
+                  'only structured facts: statuses, step names, HTTP methods with path templates and status codes, '
+                  'timings and counts. Raw text (error and console text, page text, titles, warnings, notes, bodies, '
+                  'header and cookie values, URL queries) is left out: '
+                  f'{view.left_out} value(s). `--include-raw` puts it in, redacted. Screenshots, recordings and traces '
+                  'are never included.']
     output = '\n'.join(lines)
     # Each line is checked alone: every value was cleaned onto one line, and read together a word ending one
     # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token.
-    if share is not None and any(unredacted(line, personal) for line in output.splitlines()):
+    if share is not None and any(unredacted(line.replace(RAW_LEFT_OUT, '<redacted>'), personal)
+                                 for line in output.splitlines()):
         raise ValueError('secret signature remains after redaction')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:
@@ -2347,11 +2558,17 @@ def export_browser_run(root, args):
                **({'blurred_videos': [str(t.relative_to(root)) for _, t in copies]} if video_dir is not None else {})}
     if share is None:
         printed['private'] = 'Full local evidence (paths, typed text, capture names): do not share this file.'
-    else:
+    elif args.include_raw:
+        printed['raw_text'] = 'included (--include-raw), redacted'
         printed['removed'] = share.summary()
         printed['review_required'] = ('A person must review it before sharing: selectors, page text and error messages are '
                                       'copied as recorded and pattern-based removal can miss private details. '
                                       'Captures remain private.')
+    else:
+        printed['raw_text'] = f'left out ({view.left_out} value(s)); --include-raw puts it in, redacted'
+        printed['review_required'] = ('Only structured safe facts are in it: statuses, step names, methods with path '
+                                      'templates, status codes, timings and counts. Check them before sharing. Captures '
+                                      'remain private.')
     print(json.dumps(printed))
     return 0
 

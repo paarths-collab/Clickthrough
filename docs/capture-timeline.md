@@ -102,6 +102,22 @@ shareable Markdown report at one of four sizes (default `standard`):
 | `compact` | status, error | journeys that did not pass | failures and notes only | failed requests only (an error such as `net::ERR_ABORTED`, no response, or status 400 and above): method, URL, status, error; no bodies | errors and exceptions only, cut to 300 characters | warnings, changes, notes on the run |
 | `minimal` | status, error | none | none | none | none | none |
 
+**Raw text is left out by default** ([shareable output](shareable-output.md)),
+at every size. Without `--include-raw` the report shows:
+
+- a request as its method, path template (`/api/login?{query}`), status code
+  and time;
+- headers and cookies by name only;
+- a body by its type and character count;
+- a console message by its type;
+- each timeline marker by its kind, step, status and time;
+- a note by its author.
+
+Error text, console text, bodies, header and cookie values, notes and URL
+queries become `[raw text left out; rerun with --include-raw]`. With
+`--include-raw` the table above applies as written, and everything passes
+through the redaction described below.
+
 A result folder written before this version has no captures or timeline; its
 `standard` report has the same content as the report `export` wrote before
 (the closing line now also names the size and the network and console text).
