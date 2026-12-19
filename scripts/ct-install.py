@@ -191,9 +191,15 @@ def interrupts_held():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--with-hook] [--with-mcp] '
+USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--v1] [--with-hook] [--with-mcp] '
          '[--agents=claude,codex,cursor]')
-FLAGS = ('--with-hook', '--with-mcp')
+FLAGS = ('--with-hook', '--with-mcp', '--v1')
+# --v1: the lightweight preview install (docs/listed-flows.md). Every script is still installed, because the
+# runner, gate and hook load each other; only these five skills (short versions under v1/skills/) and the
+# listed-scope Stop hook differ.
+V1_SKILLS = ('ct-run', 'ct-flows', 'ct-test', 'ct-ready-check', 'ct-fix')
+V1_HOOK_EXAMPLE = 'hooks/claude-code-stop-hook.listed.example.json'
+MIN_PYTHON = (3, 11)
 AGENTS = ('claude', 'codex', 'cursor')
 CLAUDE_MODES = ('claude', 'both', 'plugin')
 SETTINGS = '.claude/settings.json'
@@ -250,19 +256,60 @@ def main():
     pack = Path(__file__).resolve().parent.parent
     if target not in ('claude', 'codex', 'cursor', 'both', 'plugin') or not root.is_dir():
         raise ValueError(USAGE)
-    if flags and target not in CLAUDE_MODES:
+    v1 = '--v1' in flags
+    claude_flags = [f for f in flags if f != '--v1']
+    if claude_flags and target not in CLAUDE_MODES:
         raise ValueError('%s registers something for Claude Code; use it with claude, both or plugin mode. No files changed'
-                         % ' and '.join(flags))
+                         % ' and '.join(claude_flags))
+    if v1 and target == 'plugin':
+        raise ValueError('--v1 copies the five v1 skills into the project; plugin mode copies none. Use claude or both '
+                         'mode with --v1. No files changed')
+    if v1:
+        check_python_for_v1()
     if agents and '--with-mcp' in flags:
         raise ValueError('use --agents or --with-mcp, not both: --agents=claude registers the same server in .mcp.json '
                          'with the clickthrough mcp command. No files changed')
     lock = root / '.ct-install.lock'
     lock_fd = acquire_lock(lock)
     try:
-        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents)
+        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents,
+                v1=v1)
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
+
+
+def skill_folders(pack, v1=False):
+    """The skill folders this install copies: every skill, or with --v1 the five short v1 skills."""
+    if v1:
+        return [pack / 'v1' / 'skills' / name for name in V1_SKILLS]
+    return [skill for skill in (pack / 'skills').iterdir() if skill.is_dir()]
+
+
+def check_python_for_v1(python='python3'):
+    """Refuse a --v1 install, before any change, when the python3 the hook and skills call is too old or lacks PyYAML.
+
+    The default install only warns (it may be run to read the files first); a --v1 install also adds a Stop hook
+    and skills that run `python3 .clickthrough/bin/...`, and with an older python3 those would never run."""
+    probe = ('import sys\nv = sys.version_info\nprint(".".join(map(str, v[:3])))\n'
+             'ok = v >= ' + repr(MIN_PYTHON) + '\ntry:\n import yaml\nexcept Exception:\n print("no-yaml")\n'
+             'sys.exit(0 if ok else 1)')
+    try:
+        run = subprocess.run([python, '-c', probe], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError('--v1 needs python3 (Python %d.%d or newer, with PyYAML) on PATH, and running it failed (%s). '
+                         'No files changed' % (*MIN_PYTHON, exc))
+    lines = run.stdout.split()
+    version = lines[0] if lines else 'of unknown version'
+    if run.returncode != 0:
+        raise ValueError('python3 on PATH is Python %s; Clickthrough --v1 needs Python %d.%d or newer, because the Stop '
+                         'hook and the skills run python3. Put a newer Python first on PATH as python3 (for example '
+                         '`brew install python@3.13`, `uv python install 3.13` or a virtual environment), then rerun. '
+                         'No files changed' % (version, *MIN_PYTHON))
+    if 'no-yaml' in lines:
+        raise ValueError('python3 on PATH (Python %s) has no PyYAML, which the Clickthrough gate needs: run '
+                         "python3 -m pip install 'PyYAML>=6,<7' (in a virtual environment if pip refuses), then rerun. "
+                         'No files changed' % version)
 
 
 def read_json_object(path, name):
@@ -302,12 +349,12 @@ def names_hook_script(handler):
     return any(isinstance(p, str) and 'ct-hook.py' in p for p in parts)
 
 
-def plan_stop_hook(root, pack):
+def plan_stop_hook(root, pack, example=HOOK_EXAMPLE):
     """Project settings with the Clickthrough Stop hook added, or None when it is already there.
 
     The entry is read from the example file, the one source for it. Hook settings shape:
     https://code.claude.com/docs/en/hooks (hooks.<Event>[] groups, each with a hooks[] list)."""
-    entries = json.loads((pack / HOOK_EXAMPLE).read_text(encoding='utf-8'))['hooks']['Stop']
+    entries = json.loads((pack / example).read_text(encoding='utf-8'))['hooks']['Stop']
     data = read_json_object(root / SETTINGS, SETTINGS)
     hooks = data.get('hooks', {})
     if not isinstance(hooks, dict):
@@ -321,6 +368,17 @@ def plan_stop_hook(root, pack):
     hooks['Stop'] = stop + entries
     data['hooks'] = hooks
     return data
+
+
+def listed_hook_present(root):
+    """Whether a Stop hook in the project settings runs ct-hook.py with --scope listed."""
+    try:
+        stop = json.loads((root / SETTINGS).read_text(encoding='utf-8')).get('hooks', {}).get('Stop', [])
+    except (OSError, ValueError, AttributeError):
+        return False
+    handlers = [h for group in stop if isinstance(group, dict) for h in group.get('hooks') or [] if names_hook_script(h)]
+    return any('--scope listed' in str(h.get('command', '')) or '--scope=listed' in str(h.get('command', ''))
+               for h in handlers)
 
 
 def plan_mcp_server(root):
@@ -441,11 +499,13 @@ def migrate_registry_paths(root, registry, renamed):
         return changes
 
 
-def run_transaction(pack, target, root):
+def run_transaction(pack, target, root, v1=False):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
     # install.sh copies through this script (put), with the interpreter running it now.
+    env = {k: v for k, v in os.environ.items() if k != 'CT_INSTALL_V1'}
+    env.update(CT_INSTALL_PYTHON=sys.executable, **({'CT_INSTALL_V1': '1'} if v1 else {}))
     process = subprocess.Popen(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'],
-                               start_new_session=True, env={**os.environ, 'CT_INSTALL_PYTHON': sys.executable})
+                               start_new_session=True, env=env)
     try:
         return process.wait()
     except BaseException:
@@ -487,7 +547,7 @@ def refuse_link(name, why):
                      'then rerun. No files changed' % (name, why))
 
 
-def check_destinations(root, pack, target, rule_files):
+def check_destinations(root, pack, target, rule_files, v1=False):
     """Refuse, before any change, when a path the install writes has a symlink in it or resolves outside root.
 
     Sweep N03: cp, mkdir -p and >> follow links, so a link at bin/<tool>.py, sandbox/, a skill file or any
@@ -496,7 +556,7 @@ def check_destinations(root, pack, target, rule_files):
     trees = list(WRITTEN_TREES)
     for mode, directory in [('claude', '.claude/skills'), ('codex', '.agents/skills')]:
         if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            trees.extend('%s/%s' % (directory, skill.name) for skill in (pack / 'skills').iterdir() if skill.is_dir())
+            trees.extend('%s/%s' % (directory, skill.name) for skill in skill_folders(pack, v1))
     names.extend(name + '.ct-tmp' for name in rule_files)
     names.extend(trees)
     # A folder from before the rename becomes the new one: its contents are written too.
@@ -624,14 +684,14 @@ def put(project, destination, sources):
         os.close(top)
 
 
-def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
+def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=False):
     paths = ['.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
              '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
     rules = []
     for mode, directory, rule in [('claude', '.claude/skills', 'CLAUDE.md'), ('codex', '.agents/skills', 'AGENTS.md')]:
         if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
             rules.append(rule)
-            paths.extend(str(Path(directory) / skill.name) for skill in (pack / 'skills').iterdir() if skill.is_dir())
+            paths.extend(str(Path(directory) / skill.name) for skill in skill_folders(pack, v1))
     if target == 'plugin':
         rules.append('CLAUDE.md')
     if target == 'plugin' or with_hook:
@@ -646,7 +706,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
         path = root / name
         if any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
             raise ValueError(f'refusing symlink in managed path: {name}. No files changed')
-    check_destinations(root, pack, target, rule_files)
+    check_destinations(root, pack, target, rule_files, v1)
     for name in rule_files:
         path = root / name
         if not path.exists():
@@ -660,7 +720,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
         if not isinstance(data, dict) or any(not isinstance(data.get(k, {}), dict) for k in ('extraKnownMarketplaces', 'enabledPlugins')):
             raise ValueError('plugin settings must contain JSON objects')
     # Checked now, so a settings file the merge cannot handle stops the install before any change.
-    hook_settings = plan_stop_hook(root, pack) if with_hook else None
+    hook_settings = plan_stop_hook(root, pack, V1_HOOK_EXAMPLE if v1 else HOOK_EXAMPLE) if with_hook else None
     mcp_settings = plan_mcp_server(root) if with_mcp else None
     agent_texts, agent_printed = {}, {}
     for agent in agents:
@@ -713,7 +773,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
                 staged.write_text(text, encoding='utf-8')
                 put(str(root), AGENT_FILES[agent], [str(staged)])
                 staged.unlink()
-        if run_transaction(pack, target, root):
+        if run_transaction(pack, target, root, v1):
             raise ValueError('installer step failed')
     except BaseException as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
@@ -736,7 +796,12 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
     if with_hook:
         print('hook     -> ' + ('added the Clickthrough Stop hook to ' if hook_settings is not None
                                 else 'the Clickthrough Stop hook is already in ') + SETTINGS
+              + (' with --scope listed' if v1 and hook_settings is not None else '')
               + ' (docs/hooks.md says how to turn it off)')
+        if v1 and hook_settings is None and not listed_hook_present(root):
+            print('hook     -> WARNING: the Stop hook already in %s runs the full gate, so on a --v1 project it reports '
+                  'errors as "unverified" and never checks the listed flows. Add --scope listed to its ct-hook.py '
+                  'command (docs/listed-flows.md)' % SETTINGS, file=sys.stderr)
     if with_mcp:
         print('mcp      -> ' + ('registered the read-only Clickthrough MCP server in ' if mcp_settings is not None
                                 else 'the Clickthrough MCP server is already in ') + MCP_FILE

@@ -1,5 +1,33 @@
 # Changes
 
+## Unreleased (v1 preview)
+
+Listed-flows scope ([docs/listed-flows.md](docs/listed-flows.md)).
+`ct-check.py --scope listed` judges only the flows listed in
+`.clickthrough/flows.yaml`: it skips the code map (`inventory.json` and its
+review), surfaces, goals, areas, workflow cards and `coverage.yaml`, and keeps
+everything that makes a pass count: a person's approval of the flow list (the
+plan approval, now required in this scope even when there are no case cards),
+executed receipts bound to the current product and test file, a person's
+approval of a test changed after its flow failed, and the rules for
+agent-reported, deployed-target, suite-command, flaky and probe-backed passes.
+Its passing verdict is `LISTED FLOWS READY (...; application coverage not
+checked: ...)`, never `READY`, and `--json` adds `scope` and
+`application_coverage`. Only the flag selects it: the default stays the full
+gate, unchanged, and nothing in `flows.yaml` changes the scope. `ct-hook.py
+--scope listed` and `ct-parallel.py --gate --scope listed` pass it on; a change
+of scope is a new hook state.
+
+`install.sh MODE PROJECT --v1` (and `clickthrough init --v1`): the lightweight
+preview install. It installs every script, as a full install does (the runner,
+gate and hook load each other), but only five short skills from `v1/skills/`
+(ct-run, ct-flows, ct-test, ct-ready-check, ct-fix), a rules block that names
+them, and with `--with-hook` the Stop hook with `--scope listed`. It refuses,
+before any change, when `python3` on PATH is older than 3.11 or has no PyYAML,
+because the hook and the skills run `python3`. The default install is
+unchanged (it still warns about an old `python3` rather than failing). Plugin
+mode refuses `--v1`.
+
 ## Unreleased (2.1)
 
 Video of each browser run ([docs/video.md](docs/video.md)). Each journey the

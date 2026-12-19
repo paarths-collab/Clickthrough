@@ -3,10 +3,12 @@
 Every command runs an existing script of the pack, with the Python running this command, so a
 package install behaves as a clone does:
 
-  clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]
+  clickthrough init [MODE [PROJECT]] [--v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]
                                      install into a project (default: both .) through scripts/ct-install.py,
                                      the path install.sh takes, with the same backups and symlink refusals;
-                                     --agents registers `clickthrough mcp` for each client (docs/one-mcp.md)
+                                     --v1 installs the five v1 skills and the listed-scope hook
+                                     (docs/listed-flows.md); --agents registers `clickthrough mcp` for each
+                                     client (docs/one-mcp.md)
   clickthrough mcp [--project DIR]   the MCP server over stdio (scripts/ct-mcp.py); without --project it
                                      serves the first folder with .clickthrough/ at or above the current one
   clickthrough doctor                first-run check of the project in the current folder (ct.py doctor)
@@ -31,8 +33,8 @@ MODES = ('claude', 'codex', 'cursor', 'both', 'plugin')
 # ct.py commands reachable directly; anything else of ct.py goes through `clickthrough ct`.
 CT_PY_COMMANDS = ('doctor', 'run', 'status', 'resume', 'recheck', 'record', 'export')
 SHELL_TOOLS = {'collect-run': 'collect-run.sh'}
-INIT_FLAGS = ('--with-hook', '--with-mcp')
-INIT_USAGE = ('usage: clickthrough init [%s [PROJECT]] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]\n'
+INIT_FLAGS = ('--with-hook', '--with-mcp', '--v1')
+INIT_USAGE = ('usage: clickthrough init [%s [PROJECT]] [--v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]\n'
               'Installs Clickthrough into PROJECT (default: both, in the current folder), as install.sh does; '
               'docs/package.md' % '|'.join(MODES))
 
@@ -81,7 +83,7 @@ def usage(scripts):
 
 
 def init_arguments(args):
-    """ct-install.py arguments for `clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp] [--agents LIST]`.
+    """ct-install.py arguments for `clickthrough init [MODE [PROJECT]] [--v1] [--with-hook] [--with-mcp] [--agents LIST]`.
 
     --agents LIST (or --agents=LIST) becomes --agents=LIST, which ct-install.py checks."""
     args = list(args)

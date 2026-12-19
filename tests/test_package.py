@@ -38,7 +38,7 @@ VERSION = '2.1.0.dev0'
 WHEEL = 'clickthrough-%s-py3-none-any.whl' % VERSION
 SDIST = 'clickthrough-%s.tar.gz' % VERSION
 DIST_INFO = 'clickthrough-%s.dist-info' % VERSION
-PACK_TREES = ('scripts', 'skills', 'templates', 'hooks', 'sandbox', 'integrations')
+PACK_TREES = ('scripts', 'skills', 'templates', 'hooks', 'sandbox', 'integrations', 'v1')
 PACK_FILES = ('install.sh', 'LICENSE', 'docs/runner.md', 'docs/service-doubles.md')
 NOT_SHIPPED = re.compile(r'(^|/)(tests|evals|experiment|sample-app|sample-app-hard|__pycache__)/|\.pyc$|(^|/)test_[^/]*\.py$'
                          r'|(^|/)\.env|\.pem$|\.key$')

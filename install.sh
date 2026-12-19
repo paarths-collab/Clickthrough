@@ -9,6 +9,10 @@
 #                                         the clickthrough plugin (see the note below)
 #
 # Options, after the project path (--with-hook and --with-mcp: claude, both and plugin modes only):
+#   --v1          (claude, codex, cursor, both) the lightweight preview: only the five v1
+#                 skills (ct-run, ct-flows, ct-test, ct-ready-check, ct-fix), whose gate
+#                 judges the listed flows (docs/listed-flows.md); every script is still
+#                 installed. Refused unless python3 is 3.11+ with PyYAML
 #   --with-hook   add the Clickthrough Stop hook to the project's .claude/settings.json
 #                 (docs/hooks.md); without it no Claude Code settings are touched
 #   --with-mcp    register the read-only MCP server in the project's .mcp.json
@@ -32,7 +36,7 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"
@@ -114,8 +118,17 @@ keep_tools() {
 install_skills() { # $1 = skills folder inside the project
   local dest="$project/$1"
   # Each skill folder is merged into $1/<skill>/, as cp -R would.
-  put "$1/" "$pack"/skills/*/
-  echo "skills   -> $1/ ($(ls "$pack/skills" | tr '\n' ' '))"
+  if [ "${CT_INSTALL_V1:-}" = 1 ]; then
+    put "$1/" "$pack"/v1/skills/ct-run/ "$pack"/v1/skills/ct-flows/ "$pack"/v1/skills/ct-test/ "$pack"/v1/skills/ct-ready-check/ "$pack"/v1/skills/ct-fix/
+    echo "skills   -> $1/ (v1: ct-run ct-flows ct-test ct-ready-check ct-fix)"
+    others=$(cd "$dest" && ls -d ct-*/ 2>/dev/null | grep -vxE 'ct-(run|flows|test|ready-check|fix)/' | tr '\n' ' ' || true)
+    if [ -n "$others" ]; then
+      echo "skills   -> NOTE: skills from a full install are still in $1/: $others- they were left as they are (the install never deletes)" >&2
+    fi
+  else
+    put "$1/" "$pack"/skills/*/
+    echo "skills   -> $1/ ($(ls "$pack/skills" | tr '\n' ' '))"
+  fi
   # Skills from before the rename (uf-*) would load next to the ct-* ones.
   old=$(cd "$dest" && ls -d uf-*/ 2>/dev/null | tr '\n' ' ' || true)
   if [ -n "$old" ]; then
@@ -125,6 +138,8 @@ install_skills() { # $1 = skills folder inside the project
   keep_tracked "${1%%/*}" "skills/"
 }
 
+snippet="$pack/templates/rules-snippet.md"
+if [ "${CT_INSTALL_V1:-}" = 1 ]; then snippet="$pack/v1/rules-snippet.md"; fi
 add_rules() { # $1 = instructions file inside the project
   local name="$1" rel
   if [ -L "$project/$1" ]; then
@@ -142,7 +157,7 @@ add_rules() { # $1 = instructions file inside the project
     # everything outside the markers exactly as it is.
     local tmp="$file.ct-tmp"
     rm -f "$tmp"
-    (set -C; awk -v snippet="$pack/templates/rules-snippet.md" '
+    (set -C; awk -v snippet="$snippet" '
       /<!-- (clickthrough|user-flow-qa):start -->/ { while ((getline line < snippet) > 0) print line; skip = 1; next }
       /<!-- (clickthrough|user-flow-qa):end -->/ { skip = 0; next }
       !skip { print }
@@ -158,7 +173,7 @@ add_rules() { # $1 = instructions file inside the project
     return
   fi
   if [ -s "$file" ]; then printf '\n' >> "$file"; fi
-  cat "$pack/templates/rules-snippet.md" >> "$file"
+  cat "$snippet" >> "$file"
   echo "rules    -> appended to $name"
   touch_path "$1"
 }
@@ -338,9 +353,13 @@ if ! found=$(python_ok python3); then
   fi
 fi
 
+ask="Is this project ready for real users? Use ct-run."
+if [ "${CT_INSTALL_V1:-}" = 1 ]; then
+  ask="Check that the user journeys I care about work. Use ct-run."
+fi
 cat <<EOF
 
-Installed. Next:
+Installed.$( [ "${CT_INSTALL_V1:-}" = 1 ] && printf ' (v1 preview: five skills; the gate judges the flows you list, not the whole app: docs/listed-flows.md)' ) Next:
   1. Check the runner can start (needs Python 3.11+ and PyYAML):
        $py .clickthrough/bin/ct.py doctor
      It exits 0 on a fresh install and names the next step in next_action.
@@ -350,7 +369,7 @@ Installed. Next:
      into your default branch (or start sessions on this branch).
   3. Open a NEW session (skills load when a session starts), one that did
      not build the product, and ask:
-       "Is this project ready for real users? Use ct-run."
+       "$ask"
      Add "auto" to run without stopping for your review.
 
 From now on, building sessions run ct-ready-check before saying "done".

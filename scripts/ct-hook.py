@@ -19,6 +19,9 @@ outcome, so the next stop checks again. It only reads and reports: it never
 edits the product, the registry or settings, and never runs the project's
 tests. Its one write is a small state file under .clickthrough/runs/.
 
+With `--scope listed` on its command line it passes that to the checker, which then judges only the
+flows listed in flows.yaml (docs/listed-flows.md); without it the checker runs its full gate.
+
 On SessionStart it only adds context: when the checker reports untested, stale or failing
 flows it tells the agent that an audit is in progress, with counts, up to five flow ids and
 the resume command (at most 1,500 characters). It prints `{}` on any problem, never blocks
@@ -38,6 +41,23 @@ FAILING = ('fail', 'likely_broken')
 STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed'
                    r'|(?:test|test helpers|stubs) changed since execution)')
 MAX_CONTEXT = 1500  # characters of SessionStart context (Claude Code's own cap is 10,000)
+
+
+def scope_args(argv=None):
+    """`--scope listed` when the hook command passes it (docs/listed-flows.md), else nothing: the full gate.
+
+    Only that exact value selects listed scope; anything else keeps the default, so a typo never narrows
+    what the gate judges."""
+    argv = sys.argv[1:] if argv is None else argv
+    for i, arg in enumerate(argv):
+        if arg == '--scope=listed' or (arg == '--scope' and argv[i + 1:i + 2] == ['listed']):
+            return ['--scope', 'listed']
+    return []
+
+
+def check_command(root, here):
+    """The command line a person or agent runs to see the same verdict the hook saw."""
+    return ' '.join([tool(root, here, 'ct-check.py'), *scope_args()])
 
 
 def allow(message=None):
@@ -146,7 +166,7 @@ def run_checker(root, here):
     checker = installed if installed.is_file() else here / 'ct-check.py'
     try:
         timeout = float(os.environ.get('CT_HOOK_TIMEOUT', TIMEOUT))
-        run = subprocess.run([sys.executable, str(checker), '--json'], cwd=root,
+        run = subprocess.run([sys.executable, str(checker), '--json', *scope_args()], cwd=root,
                              capture_output=True, text=True, timeout=timeout)
         report = json.loads(run.stdout)
         if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
@@ -261,12 +281,12 @@ def evaluate(root, here):
         parts = []
         if unbound:
             parts.append('passes from a command that is not bound to the flow\'s test file: ' + short(unbound)
-                         + ' (run `' + tool(root, here, 'ct-check.py') + '` for the reason; change what it says to change '
+                         + ' (run `' + check_command(root, here) + '` for the reason; change what it says to change '
                          '(the command, the test file\'s first line, the test file, the files it names, or the Python '
                          'running Clickthrough) and rerun them)')
         if env_unbound:
             parts.append('passes run in an environment that sets a variable that can load other code before the '
-                         'test: ' + short(env_unbound) + ' (run `' + tool(root, here, 'ct-check.py') + '` for the '
+                         'test: ' + short(env_unbound) + ' (run `' + check_command(root, here) + '` for the '
                          'variable; rerun them with the variables it names unset, with the same command)')
         if suite:
             parts.append('passes from a suite command: ' + short(suite) + ' (rerun them with the test file in the '
@@ -311,7 +331,8 @@ def main():
     sys.path.insert(0, str(here))
     try:
         from ct_core import atomic_json, identity
-        state = identity(root)['product_sha256'] + ':' + audit_inputs(root)
+        # A change of scope is a new question, so it is part of the state (absent for the default full scope).
+        state = identity(root)['product_sha256'] + ':' + audit_inputs(root) + ''.join(':' + a for a in scope_args())
     except Exception as exc:
         return allow(f'Clickthrough hook could not fingerprint the product ({exc}): changes are unverified.')
     try:

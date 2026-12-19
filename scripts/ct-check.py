@@ -44,6 +44,12 @@ except ImportError:  # an install that predates outcome probes
     ct_probe = None
 
 STAGES = ["discover", "flows", "test", "evaluate"]
+# What a verdict judges. `full` is the whole application (code map, areas, coverage checks); `listed` is only
+# the flows in flows.yaml, chosen by --scope listed and never by default or from the registry (docs/listed-flows.md).
+SCOPES = ["full", "listed"]
+LISTED_READY = "LISTED FLOWS READY"
+LISTED_NOT_CHECKED = ("application coverage not checked: no code map, areas or coverage checks, so flows nobody "
+                      "listed may be broken")
 SURFACE_TYPES = {"nav", "page", "form", "action", "message", "empty_state",
                  "endpoint", "mcp_tool", "cli", "job", "notification", "data"}
 SOURCES = {"intent", "code", "both"}
@@ -888,6 +894,11 @@ def unconfirmed_serious(bug_list):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=STAGES, default="evaluate")
+    parser.add_argument("--scope", choices=SCOPES, default="full",
+                        help="full (the default): judge the whole application, which needs the code map, areas and "
+                             "coverage checks. listed: judge only the flows listed in flows.yaml; the verdict then says "
+                             "LISTED FLOWS READY, never READY, and that application coverage was not checked "
+                             "(docs/listed-flows.md). Only this flag selects it")
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
     parser.add_argument("--json", action="store_true", help="emit machine-readable validation and verdict")
     parser.add_argument("--require-ready", action="store_true", help="exit 2 unless the release verdict is READY")
@@ -915,6 +926,7 @@ def main():
         if not args.json:
             builtins.print(*values)
     stage = STAGES.index(args.stage)
+    listed_scope = args.scope == "listed"
     root = os.path.dirname(os.path.dirname(os.path.abspath(args.file)))
 
     try:
@@ -994,7 +1006,7 @@ def main():
     goal_ids, flow_ids = ids("goals"), ids("flows")
     if not persona_ids:
         err("no personas")
-    if not surface_ids:
+    if not surface_ids and not listed_scope:  # listed scope judges flows only: surfaces come from discovery
         err("no surfaces")
 
     surfaces, flows = items("surfaces"), items("flows")
@@ -1028,7 +1040,7 @@ def main():
         if s.get("source") == "intent":
             warn(f"{sid} ({s.get('name')}): promised in the intent, not found in the product")
 
-    for area in items("areas"):
+    for area in ([] if listed_scope else items("areas")):
         if area.get("status") not in ("mapped", "tested", "excluded"):
             warn(f"area {area.get('id')} ({area.get('name')}) is not covered yet "
                  "(status pending); the verdict cannot be READY until it is")
@@ -1044,7 +1056,7 @@ def main():
             fid = f.get("id")
             if f.get("persona") not in persona_ids:
                 err(f"{fid}: unknown persona {f.get('persona')}")
-            if f.get("goal") not in goal_ids:
+            if f.get("goal") not in goal_ids and not (listed_scope and f.get("goal") is None):
                 err(f"{fid}: goal `{f.get('goal')}` is not in `goals`")
             if f.get("priority") not in PRIORITIES:
                 err(f"{fid}: priority must be P0, P1 or P2")
@@ -1087,10 +1099,10 @@ def main():
                     warn(f"{fid}: P0 claims with no runner probe, so only the test says they happened: "
                          + "; ".join(str(c) for c in unbacked[:5]) + (" ..." if len(unbacked) > 5 else ""))
 
-        for s in surfaces:
+        for s in ([] if listed_scope else surfaces):  # whole-application coverage: not judged in listed scope
             if s.get("id") not in used and not s.get("excluded"):
                 err(f"{s.get('id')} ({s.get('name')}) is in no flow. Add a flow, or set `excluded: <reason>`")
-        for g in items("goals"):
+        for g in ([] if listed_scope else items("goals")):
             mine = routes.get(g.get("id"), [])
             if not mine:
                 err(f"goal {g.get('id')} ({g.get('title')}) has no flow")
@@ -1098,12 +1110,12 @@ def main():
                 warn(f"goal {g.get('id')} ({g.get('title')}) has no flow where the user "
                      "simply succeeds (`normal`, `alternate` or `empty`)")
         missing = VARIANTS - set(variants) - {"alternate", "handoff"}
-        if missing:
+        if missing and not listed_scope:
             warn(f"no flow at all for variant(s): {', '.join(sorted(missing))}")
 
     # ---- tests ------------------------------------------------------------
     shallow = []  # P0 components / workflows with no ct-cases coverage
-    if stage >= 2:
+    if stage >= 2 and not listed_scope:
         deep_types = {"page", "form", "action", "endpoint", "mcp_tool", "cli"}
         p0_surfaces = {sid for f in flows if f.get("priority") == "P0" for sid in (f.get("surfaces") or [])}
         for s in surfaces:
@@ -1666,7 +1678,7 @@ def main():
             err(problem)
 
     # ---- workflows must be mapped before testing -------------------------
-    if stage >= 1 and flows:
+    if stage >= 1 and flows and not listed_scope:
         p0_goal_ids = {f.get("goal") for f in flows if f.get("priority") == "P0"}
         for g in items("goals"):
             gid = g.get("id")
@@ -1685,7 +1697,7 @@ def main():
     uncovered = []
     stale_covers = []  # covers patterns of code-backed surfaces that match nothing any more
     inv_path = os.path.join(root, ".clickthrough", "inventory.json")
-    if stage >= 1 and os.path.exists(inv_path):
+    if stage >= 1 and not listed_scope and os.path.exists(inv_path):
         inventory_read = False
         try:
             inventory_doc = json.load(open(inv_path, encoding="utf-8"))
@@ -1765,60 +1777,61 @@ def main():
             err(f"{len(uncovered)} entry points in the code map belong to no surface ({summary}). "
                 f"Add surfaces (use `covers:` globs to group), or a surface with `excluded:` and a "
                 f"reason: {listing}{more}")
-    elif stage >= 1:
+    elif stage >= 1 and not listed_scope:
         err("no .clickthrough/inventory.json: run ct-inventory.py --json --out .clickthrough/inventory.json "
              "so coverage can be checked against the code")
 
     matrix_open = []
     if stage >= 3:
-        try:
-            matrix = yaml.safe_load(local_file(root, ".clickthrough/coverage.yaml").read_text())
-            checks = matrix["checks"]
-            if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
-                raise ValueError("checks must be a list of objects")
-            categories = {c.get("category") for c in checks}
-            if set(CATEGORIES) - categories:
-                err("coverage categories missing: " + ", ".join(sorted(set(CATEGORIES) - categories)))
-            seen_checks = set()
-            by_id = {f["id"]: f for f in flows}
-            for c in checks:
-                cid = c.get("id")
-                if not isinstance(cid, str) or cid in seen_checks:
-                    raise ValueError("coverage check ids must be unique strings")
-                seen_checks.add(cid)
-                if c.get("category") not in CATEGORIES:
-                    err(f"{cid}: unknown coverage category")
-                status = c.get("status")
-                if status not in ("pass", "fail", "blocked", "untested", "not_applicable"):
-                    err(f"{cid}: invalid coverage status")
-                if status in ("blocked", "not_applicable") and not c.get("reason"):
-                    err(f"{cid}: {status} needs a reason")
-                refs = c.get("flows") or []
-                if not isinstance(refs, list) or any(not isinstance(f, str) or f not in by_id for f in refs):
-                    err(f"{cid}: coverage names unknown flows")
-                    continue
-                if c.get("category") == "external_services" and status == "pass":
-                    if c.get("verification") not in ("sandbox", "real"):
-                        err(f"{cid}: external service readiness needs verification: sandbox or real; a double is contract evidence only")
-                if status in ("pass", "fail"):
-                    if not refs or not c.get("expected"):
-                        err(f"{cid}: executed coverage needs flows and expected outcome")
-                    elif status == "pass" and any(by_id[f].get("status") != "pass" for f in refs):
-                        err(f"{cid}: coverage pass refers to an unpassed flow")
-                    elif status == "pass":
-                        for fid in refs:
-                            # An unreadable receipt is reported by evidence_errors; here it observed nothing.
-                            seen = observation((read_receipt(root, by_id[fid]) or {}).get("assertions"), "check_ids", cid)
-                            if seen == "clock":
-                                clock_only[cid] = fid
-                            elif not seen:
-                                err(f"{cid}: {fid} has no passing observation for this coverage check")
-                    elif status == "fail" and not any(by_id[f].get("status") == "fail" for f in refs):
-                        err(f"{cid}: coverage failure has no failed flow")
-                if status != "not_applicable" and status != "pass":
-                    matrix_open.append(cid)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
-            err(f"invalid coverage.yaml: {exc}")
+        if not listed_scope:  # the coverage matrix is whole-application coverage: not judged in listed scope
+            try:
+                matrix = yaml.safe_load(local_file(root, ".clickthrough/coverage.yaml").read_text())
+                checks = matrix["checks"]
+                if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
+                    raise ValueError("checks must be a list of objects")
+                categories = {c.get("category") for c in checks}
+                if set(CATEGORIES) - categories:
+                    err("coverage categories missing: " + ", ".join(sorted(set(CATEGORIES) - categories)))
+                seen_checks = set()
+                by_id = {f["id"]: f for f in flows}
+                for c in checks:
+                    cid = c.get("id")
+                    if not isinstance(cid, str) or cid in seen_checks:
+                        raise ValueError("coverage check ids must be unique strings")
+                    seen_checks.add(cid)
+                    if c.get("category") not in CATEGORIES:
+                        err(f"{cid}: unknown coverage category")
+                    status = c.get("status")
+                    if status not in ("pass", "fail", "blocked", "untested", "not_applicable"):
+                        err(f"{cid}: invalid coverage status")
+                    if status in ("blocked", "not_applicable") and not c.get("reason"):
+                        err(f"{cid}: {status} needs a reason")
+                    refs = c.get("flows") or []
+                    if not isinstance(refs, list) or any(not isinstance(f, str) or f not in by_id for f in refs):
+                        err(f"{cid}: coverage names unknown flows")
+                        continue
+                    if c.get("category") == "external_services" and status == "pass":
+                        if c.get("verification") not in ("sandbox", "real"):
+                            err(f"{cid}: external service readiness needs verification: sandbox or real; a double is contract evidence only")
+                    if status in ("pass", "fail"):
+                        if not refs or not c.get("expected"):
+                            err(f"{cid}: executed coverage needs flows and expected outcome")
+                        elif status == "pass" and any(by_id[f].get("status") != "pass" for f in refs):
+                            err(f"{cid}: coverage pass refers to an unpassed flow")
+                        elif status == "pass":
+                            for fid in refs:
+                                # An unreadable receipt is reported by evidence_errors; here it observed nothing.
+                                seen = observation((read_receipt(root, by_id[fid]) or {}).get("assertions"), "check_ids", cid)
+                                if seen == "clock":
+                                    clock_only[cid] = fid
+                                elif not seen:
+                                    err(f"{cid}: {fid} has no passing observation for this coverage check")
+                        elif status == "fail" and not any(by_id[f].get("status") == "fail" for f in refs):
+                            err(f"{cid}: coverage failure has no failed flow")
+                    if status != "not_applicable" and status != "pass":
+                        matrix_open.append(cid)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
+                err(f"invalid coverage.yaml: {exc}")
         p0_sids = {sid for f in flows if f.get("priority") == "P0" for sid in f.get("surfaces", [])}
         p0_gids = {f.get("goal") for f in flows if f.get("priority") == "P0" and isinstance(f.get("goal"), str)}
         for entity in surfaces + items("goals"):
@@ -2009,6 +2022,9 @@ def main():
     # ---- summary ----------------------------------------------------------
     print(f"{args.file}: {len(persona_ids)} personas, {len(surface_ids)} surfaces, "
           f"{len(goal_ids)} goals, {len(flow_ids)} flows  (stage: {args.stage})")
+    if listed_scope:
+        print(f"  Scope: listed flows only (--scope listed). The verdict covers the {len(flow_ids)} flows in "
+              f"{args.file}, not the application: {LISTED_NOT_CHECKED}.")
     if stage >= 1 and flows:
         multi = {g: fl for g, fl in routes.items()
                  if len({f.get('route') for f in fl if f.get('variant') in ('normal', 'alternate')}) > 1}
@@ -2086,7 +2102,7 @@ def main():
             verdict = (f"CANNOT TELL, likely NOT READY ({n} P0 flow(s) look broken "
                        "in code; not run)")
         elif all(f.get("status") == "pass" for f in p0):
-            open_areas = [a.get("id") for a in items("areas")
+            open_areas = [a.get("id") for a in ([] if listed_scope else items("areas"))
                           if a.get("status") not in ("mapped", "tested", "excluded")]
             if reviews["open_blocking"]:
                 listing = [f["finding"] for f in reviews["open_blocking"]]
@@ -2130,6 +2146,11 @@ def main():
                 else:
                     verdict = (f"CANNOT TELL (expectations not approved by a person, and flow priorities are not "
                                f"settled because the plan is {plan_state}: {listing})")
+            elif listed_scope and plan_state != "approved":
+                # In full scope approved case cards carry the person's say; listed scope may have none, so the
+                # list of flows itself (ids and priorities, pinned by the plan approval) must be approved.
+                verdict = (f"CANNOT TELL (the listed flows are not approved by a person: the plan is {plan_state}; "
+                           "a person who read the list approves it with ct-approve.py plan --by NAME)")
             elif plan_state != "approved" and any(f.get("status") == "fail" and f.get("id") not in not_checked for f in flows):
                 # Only a current plan approval settles priorities, so without one a failing
                 # flow may be a P0 flow relabelled to get past the gate.
@@ -2283,7 +2304,13 @@ def main():
         if ready:
             qualifiers += approval_qualifiers(tests_changed, downgrades) + vanished_qualifiers(vanished)
             qualifiers += failing_qualifier(flows, not_checked, plan_approver)
-        if ready and qualifiers:
+        if ready and listed_scope:
+            # Never plain READY: a listed-scope pass says what it covers and what it did not check.
+            passed = sum(1 for f in flows if f.get("status") == "pass")
+            verdict = (f"{LISTED_READY} (" + "; ".join([f"{passed} of {len(flows)} listed flows passed with "
+                                                         "current evidence, every P0 among them"]
+                                                        + qualifiers + [LISTED_NOT_CHECKED]) + ")")
+        elif ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")
         if verdict.startswith("NOT READY"):
@@ -2295,7 +2322,9 @@ def main():
 
     print(f"{len(errors)} error(s), {len(warnings)} warning(s)")
     if args.json:
-        builtins.print(json.dumps({"version": 1, "verdict": verdict, "errors": errors, "warnings": warnings,
+        builtins.print(json.dumps({"version": 1, "verdict": verdict, "scope": args.scope,
+            "application_coverage": "not checked" if listed_scope else "checked",
+            "errors": errors, "warnings": warnings,
             "coverage": {"total": len(flows),
                          "executed": sum(f.get("status") in tested_statuses and sources.get(f["id"]) != AGENT_REPORTED for f in flows),
                          "agent_reported": sum(sources.get(f["id"]) == AGENT_REPORTED for f in flows),
