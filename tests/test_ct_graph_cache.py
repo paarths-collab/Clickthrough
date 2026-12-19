@@ -122,6 +122,16 @@ class VerificationCacheTest(unittest.TestCase):
         _, info = self.ensure()
         self.assertIn('spot check', info['verification_cache'])
 
+    def test_the_key_does_not_depend_on_how_the_root_is_spelled(self):
+        # macOS temp folders are reached through a link (/var -> /private/var); a linked root is the same project
+        with tempfile.TemporaryDirectory() as other:
+            link = Path(other) / 'link'
+            link.symlink_to(self.root.resolve(), target_is_directory=True)
+            registry = ct_graph.read_yaml(self.root / ct_graph.REGISTRY)
+            keys = {ct_graph.verification_key(r, registry, ct_core.identity(r))
+                    for r in (self.root, self.root.resolve(), link)}
+            self.assertEqual(len(keys), 1)
+
     def test_a_verifier_change_changes_the_key(self):
         registry = ct_graph.read_yaml(self.root / ct_graph.REGISTRY)
         ident = ct_core.identity(self.root)

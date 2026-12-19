@@ -1080,13 +1080,17 @@ def _stat_fp(path):
 
 
 def _folder_fp(folder, h, limit=2000):
-    """Feed the stat fingerprint of every entry under folder (not following links) into h."""
+    """Feed the stat fingerprint of every entry under folder (not following links) into h.
+
+    Entries are named relative to folder, so the same project gives the same key however its root is spelled
+    (on macOS /var/... and /private/var/... are one folder)."""
     count = 0
     for dirpath, dirnames, filenames in os.walk(folder):
         dirnames.sort()
         for name in sorted(dirnames + filenames):
             path = os.path.join(dirpath, name)
-            h.update(path.encode('utf-8', 'surrogateescape') + b'\0' + _stat_fp(path).encode() + b'\n')
+            rel = os.path.relpath(path, folder)
+            h.update(rel.encode('utf-8', 'surrogateescape') + b'\0' + _stat_fp(path).encode() + b'\n')
             count += 1
             if count > limit:
                 h.update(b'too many files\n')
