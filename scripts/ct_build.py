@@ -28,8 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from ct_core import (BUILD_BUILDER, BUILD_TYPE, BUILDS, CURRENT_BUILD, atomic_json, build_spec_problem,
-                     content_digest, digest, identity, product_files)
+from ct_core import (BUILD_BUILDER, BUILD_TYPE, BUILDS, CURRENT_BUILD, IGNORED, atomic_json, build_spec_problem,
+                     content_digest, digest, directory_value, identity, product_files)
 
 LOOPBACK = {'127.0.0.1', 'localhost', '::1'}
 PROBE_SECONDS = 60
@@ -43,27 +43,57 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def snapshot(root, dest):
+def copy_file(source, copy):
+    """Copy one file or link; returns its value in the fingerprint, read from the copy."""
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_symlink():
+        target = os.readlink(source)
+        os.symlink(target, copy)
+        return 'symlink:' + target
+    shutil.copyfile(source, copy)
+    shutil.copymode(source, copy)
+    return content_digest(copy)  # what was copied, not what the checkout holds now
+
+
+def copy_directory(root, name, source, copy):
+    """Copy a listed directory and return its value with the formula of ct_core.directory_value: a nested
+    repository (a checked-out submodule) by its own snapshot, a submodule that is not checked out by the commit
+    Git records for it (nothing to copy, as in the checkout), any other folder by the files copied from it."""
+    copy.mkdir(parents=True, exist_ok=True)
+    top = subprocess.run(['git', '-C', str(source), 'rev-parse', '--show-toplevel'], capture_output=True)
+    if top.returncode == 0 and Path(os.fsdecode(top.stdout).strip()).resolve() == source.resolve():
+        nested, _ = snapshot(source, copy, project_root=False)
+        head = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'], capture_output=True)
+        return 'repo:' + (head.stdout.decode().strip() if head.returncode == 0 else 'none') + ':' + nested
+    value = directory_value(source, name, lambda *args: subprocess.run(['git', '-C', str(root), *args],
+                                                                         capture_output=True))
+    if not value.startswith('dir:'):
+        return value  # a submodule that is not checked out: its recorded commit, no files
+    h = hashlib.sha256()
+    for directory, dirs, files in os.walk(source):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED)
+        for f in sorted(files):
+            file = Path(directory) / f
+            relative = file.relative_to(source)
+            h.update(str(relative).encode() + b'\0' + copy_file(file, copy / relative).encode() + b'\0')
+    return 'dir:' + h.hexdigest()
+
+
+def snapshot(root, dest, project_root=True):
     """Copy the product files of root into dest and return (sha256, file count): the hash of the copy, with the
-    formula of ct_core.identity, so it equals identity(root) while the checkout holds the same content."""
+    formula of ct_core.identity, so it equals identity(root) while the checkout holds the same content.
+    project_root is False for a nested repository, as in identity."""
     root, dest = Path(root).resolve(), Path(dest)
-    names = product_files(root)
+    names = product_files(root, project_root)
     h = hashlib.sha256()
     for name in names:
         source, copy = root / name, dest / name
         if source.is_symlink():
-            target = os.readlink(source)
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            os.symlink(target, copy)
-            value = 'symlink:' + target
+            value = copy_file(source, copy)
         elif source.is_dir():
-            raise BuildProblem(f'{name} is a nested repository or submodule; ct.py build cannot copy it into a '
-                               'snapshot, so the build of this source cannot be established')
+            value = copy_directory(root, name, source, copy)
         elif source.is_file():
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, copy)
-            shutil.copymode(source, copy)
-            value = content_digest(copy)  # what was copied, not what the checkout holds now
+            value = copy_file(source, copy)
         else:
             value = 'deleted'
         h.update(name.encode() + b'\0' + value.encode() + b'\0')

@@ -233,6 +233,41 @@ class BuildProvenanceTest(unittest.TestCase):
         self.assertEqual(self.hook(), {})
 
 
+class SnapshotTest(unittest.TestCase):
+    """The snapshot hashes like the product fingerprint, nested repositories and submodules included."""
+
+    def git(self, root, *args):
+        out = subprocess.run(['git', '-C', str(root), '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                              *args], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip()
+
+    def test_nested_repository_and_unchecked_out_submodule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'app'
+            (root / 'themes/casper').mkdir(parents=True)  # a submodule that is not checked out: an empty folder
+            (root / 'app.py').write_text("print('app')\n")
+            self.git(root, 'init', '-q')
+            self.git(root, 'add', 'app.py')
+            self.git(root, 'update-index', '--add', '--cacheinfo', '160000,' + 'a' * 40 + ',themes/casper')
+            self.git(root, 'commit', '-qm', 'app')
+            nested = root / 'vendor/lib'
+            nested.mkdir(parents=True)
+            (nested / 'lib.py').write_text("VALUE = 1\n")
+            self.git(nested, 'init', '-q')
+            self.git(nested, 'add', '-A')
+            self.git(nested, 'commit', '-qm', 'lib')
+            (nested / 'lib.py').write_text("VALUE = 2  # uncommitted in the nested repository\n")
+            dest = Path(tmp) / 'snapshot'
+            sha, _ = ct_build.snapshot(root, dest)
+            self.assertEqual(sha, identity(root)['product_sha256'])
+            self.assertEqual((dest / 'vendor/lib/lib.py').read_text(), "VALUE = 2  # uncommitted in the nested repository\n")
+            self.assertTrue((dest / 'themes/casper').is_dir())
+            self.assertFalse((dest / 'vendor/lib/.git').exists())
+            (nested / 'lib.py').write_text("VALUE = 3\n")
+            self.assertNotEqual(sha, identity(root)['product_sha256'], 'a change in the nested repository is a change')
+
+
 class DockerPortTest(unittest.TestCase):
     def test_publishes_reads_docker_ps_ports(self):
         for ports, port, expected in (
