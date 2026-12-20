@@ -318,6 +318,10 @@ def evaluate(root, here):
         return 'clear', ''
     command = (tool(root, here, 'ct-parallel.py') + ' --needs-run --new-run --gate --update --target <target> '
                '--environment "<where it runs>" -- <the flows\' test command, such as python3 {test_file}>')
+    if build.get('latest_build_source_current') is False:
+        # ct.py run refuses until a build of this source answers: say that step first.
+        command = (tool(root, here, 'ct.py') + ' build` (the source changed after the last build, or none is '
+                   'recorded), start what it built if its command does not, then `' + command)
     parts = []
     if stale:
         parts.append('stale evidence (the product, the flow or its test changed since they last ran, or the '

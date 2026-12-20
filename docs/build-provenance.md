@@ -43,6 +43,17 @@ has one, `CT_BASE_URL`. Docker users can add
 `--provenance=mode=max`; Clickthrough does not require either, because it
 compares the image id it recorded with the image of the running container.
 
+The snapshot holds no `.git` folder: Git metadata is not product content and
+is not hashed. A build that reads it (a Dockerfile that mounts `.git` for a
+version string) can make a repository from the snapshot itself, so what it
+reads still comes from the hashed files:
+
+```yaml
+    command: >-
+      git init -q && git add -A && git -c user.name=snapshot -c user.email=snapshot@example.invalid commit -qm snapshot &&
+      docker build -t myapp:ct . && docker compose -f "$CT_PROJECT_ROOT/compose.yml" up -d --force-recreate app
+```
+
 A `served` command for an app outside Docker must print what is answering
 `CT_BASE_URL` now, in the same form `artifact` printed, for example a build id
 the app serves at a version endpoint, or the hash of the bundle a process
@@ -70,8 +81,10 @@ loaded.
 
 - **What the probe reports.** `served: docker` proves that the one container
   publishing the base URL's port on this machine runs the recorded image. It
-  cannot see a proxy in front of that port that sends requests elsewhere. A
-  `served` command is trusted to report what answers.
+  cannot see a proxy in front of that port that sends requests elsewhere, and
+  it does not check other containers the app uses (a background worker
+  started from another image). A `served` command is trusted to report what
+  answers.
 - **A reproducible build.** The record says which source went into the build
   command and which artifact came out. Inputs the command fetches (base
   images, packages) are not pinned by Clickthrough.

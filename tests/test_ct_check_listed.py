@@ -374,7 +374,7 @@ class ListedBuildIdentityTest(unittest.TestCase):
         code, out = self.run_check(T.BASE, extra_args=("--json",))
         report = self.report(out)
         self.assertEqual((code, report["verdict"], report["build"]), (0, "READY", {
-            "required": False, "problem": None, "unproven": {}}), out)
+            "required": False, "problem": None, "unproven": {}, "latest_build_source_current": None}), out)
 
     def test_the_full_gate_with_run_build_requires_it_too(self):
         full = copy.deepcopy(T.BASE)

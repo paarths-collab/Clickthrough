@@ -167,8 +167,14 @@ class BuildProvenanceTest(unittest.TestCase):
         report = self.report()
         self.assertTrue(report['verdict'].startswith('CANNOT TELL'), report)
         self.assertNotIn(LISTED_READY, report['verdict'])
+        self.assertIs(report['build']['latest_build_source_current'], False)
+        # The hook names the build as the first step, since ct.py run refuses until then.
+        result = self.hook()
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('ct.py build` (the source changed after the last build', result['reason'])
         # Rebuilding from the changed source makes runs possible again.
         self.ready()
+        self.assertIs(self.report()['build']['latest_build_source_current'], True)
 
     def test_another_build_answering_cannot_be_run(self):
         self.ready()

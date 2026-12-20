@@ -25,7 +25,7 @@ from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CA
                      trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, named_problem, runner_problem, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns,
-                     imports_text_problem, test_imports, build_declared, build_receipt_problem, build_spec_problem)
+                     imports_text_problem, test_imports, build_declared, build_receipt_problem, build_spec_problem, CURRENT_BUILD)
 import hashlib
 import json
 import os
@@ -1215,9 +1215,17 @@ def main():
                       if key != own and x["flow_id"] == flow.get("id") and not x["unchecked"]
                       and x["product_sha256"] == receipt.get("product_sha256") and same_test(receipt, x))
 
+    latest_build_current = None  # whether the latest ct.py build was made from this source (None: not asked)
     if stage >= 3:
         current = identity(root)
         support = support_digests(root, data)  # byte for byte, line endings included
+        if listed_scope or build_declared(data):
+            try:
+                pointer = json.loads(local_file(root, CURRENT_BUILD).read_text())
+                record = json.loads(local_file(root, pointer["record"]).read_text())
+                latest_build_current = record.get("source_sha256") == current["product_sha256"]
+            except (OSError, ValueError, KeyError, TypeError):
+                latest_build_current = False  # no usable build recorded
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
@@ -2336,7 +2344,7 @@ def main():
             "application_coverage": "not checked" if listed_scope else "checked",
             "errors": errors, "warnings": warnings,
             "build": {"required": bool(listed_scope or build_declared(data)), "problem": build_problem,
-                      "unproven": build_unproven},
+                      "unproven": build_unproven, "latest_build_source_current": latest_build_current},
             "coverage": {"total": len(flows),
                          "executed": sum(f.get("status") in tested_statuses and sources.get(f["id"]) != AGENT_REPORTED for f in flows),
                          "agent_reported": sum(sources.get(f["id"]) == AGENT_REPORTED for f in flows),
