@@ -489,6 +489,12 @@ does not prove any of the following, and the gate accepts them as limits:
 
 - a fully consistent forged receipt: one written by hand so that every field,
   hash and file agrees;
+- which build answered the test, unless `run.build` is declared: the product
+  fingerprint is the checkout's, and an app started from an older build (a
+  release image, a container that was not rebuilt, a dev server that did not
+  reload) answers with old code. With `run.build`, `ct.py run` checks that a
+  build of this exact source answers before and after the test
+  ([build provenance](build-provenance.md));
 - which executable a program name resolves to: a `python3` or `pytest` earlier
   on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
   trusted by name and is not hashed (`npx` may also download a runner);

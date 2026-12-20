@@ -22,9 +22,17 @@ final answer is the gate (step 6), whatever step you reached.
    `.clickthrough/bin/new-run.sh --harness <claude|codex|cursor|other> --model <your model id> --mode <review|auto|recheck> --independent <yes|no>`
    (`--independent no` if this session wrote or changed the product, and say
    so in the report). Keep the printed run folder.
-2. **Start the product** the way its README says, on local or test data only.
-   Never write test data to production or shared data. If it does not start,
-   record why and go to step 6: the answer is CANNOT TELL.
+2. **Build and start the product from the current source**, on local or test
+   data only. Never write test data to production or shared data. If
+   `run.build` is not in `.clickthrough/flows.yaml`, declare it from the
+   project's own build (its Dockerfile, compose file or README): `command`
+   builds from the snapshot folder it runs in and starts what it built,
+   `artifact` prints the built image id, `served: docker` (or a command)
+   says what answers `run.base_url`; see `.clickthrough/guide.md`. Then run
+   `python3 .clickthrough/bin/ct.py build`. Never point the tests at an app
+   started some other way (a release image, an old container): its passes do
+   not count. If it does not build or start, record why and go to step 6:
+   the answer is CANNOT TELL.
 3. **List the journeys** with `ct-flows`. In review mode, ask the user which
    journeys matter and confirm the list with them; in auto mode, take them
    from the README and product docs and say the list was not reviewed.
@@ -53,7 +61,8 @@ final answer is the gate (step 6), whatever step you reached.
 - `review` (default): stop for the user at steps 3 and 4.
 - `auto`: do not stop and do not approve anything; the gate will say the
   list is not approved by a person, and the report repeats that.
-- `recheck`: the product changed after an earlier run. Skip to step 5 with
+- `recheck`: the product changed after an earlier run. Run `ct.py build`
+  (step 2), then go to step 5 with
   `ct-parallel.py --needs-run ...` (it reruns every flow that is not passing
   or whose receipt is stale), then step 6.
 - A request to fix what failed goes to `ct-fix`, followed by a `recheck`.
@@ -76,6 +85,10 @@ The verdict line starts `Verdict from the registry:`. Quote it word for word.
     `python3 .clickthrough/bin/ct-approve.py test <FLOW> --by "<name>"`.
     Never approve your own change.
   - stale or missing evidence, flows not tested yet: rerun them (step 5).
+  - the app that answered is not a build of the current source, or
+    run.build is not declared: run `python3 .clickthrough/bin/ct.py build`
+    (step 2), then rerun the flows. `ct.py run` refuses while the source
+    changed after the last build or another build answers.
 - Errors and no verdict line: quote the error count and the first error and
   report CANNOT TELL.
 

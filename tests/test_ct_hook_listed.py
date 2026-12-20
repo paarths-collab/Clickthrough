@@ -16,6 +16,9 @@ import unittest
 
 import yaml
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _support import BUILD_FIXTURE  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 LISTED_READY = 'LISTED FLOWS READY ('
 
@@ -34,7 +37,8 @@ class ListedHookTest(unittest.TestCase):
             "'observed':value,'passed':value=='correct'}]))\nraise SystemExit(0 if value=='correct' else 1)\n")
         (root / 'value.txt').write_text('correct')
         registry = {'version': 2, 'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
-                    'run': {'boot': 'none', 'base_url': 'local-files'}, 'personas': [{'id': 'P1'}],
+                    'run': {'boot': 'none', 'base_url': 'local-files', 'build': dict(BUILD_FIXTURE)},
+                    'personas': [{'id': 'P1'}],
                     'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
                     'flows': [{'id': 'F1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal', 'status': 'untested',
                                'start': 'shell', 'steps': [{'do': 'read saved value', 'see': 'correct'}],
@@ -50,6 +54,9 @@ class ListedHookTest(unittest.TestCase):
 
     def run_flow(self, root):
         ct = root / '.clickthrough'
+        # A build of the current source first: ct.py run checks that it is what answers (docs/build-provenance.md).
+        out = self.call(root, sys.executable, str(ct / 'bin/ct.py'), 'build')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         out = self.call(root, 'bash', str(ct / 'bin/new-run.sh'), '--project', str(root), '--mode', 'continue')
         self.assertEqual(out.returncode, 0, out.stderr)
         run_id = Path(out.stdout.strip()).name

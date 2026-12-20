@@ -158,3 +158,11 @@ def remove_tree(path):
         shutil.rmtree(path, onerror=lambda function, target, info: retry(function, target, info[1]))
     if failed:
         raise failed[0]
+
+
+# run.build for a fixture project whose "app" is a file: the build command records the source hash it built in
+# .clickthrough/served-build (the audit's own folder, outside the product), and the served command reads it back,
+# as `docker inspect` would read the image of a running container (docs/build-provenance.md).
+BUILD_FIXTURE = {'command': 'printf %s "$CT_SOURCE_SHA256" > "$CT_PROJECT_ROOT/.clickthrough/served-build"',
+                 'artifact': 'printf %s "$CT_SOURCE_SHA256"',
+                 'served': 'cat .clickthrough/served-build'}

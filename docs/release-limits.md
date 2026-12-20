@@ -13,6 +13,12 @@ cover by other means. Each guide repeats the limit that applies to it.
   evidence files, history ledger) and recomputes the hashes consistently is not
   detected. Receipts detect drift, not forgery ([runner](runner.md#what-binding-does-not-prove)).
   The history ledger counts the same unsigned receipts ([history](history.md)).
+- **Which build answered is known only with `run.build`.** Without it a
+  receipt binds the checkout, not the running app, so a pass can come from an
+  older build. The listed-flows gate requires `run.build` and answers
+  CANNOT TELL without it; the full gate requires it only when declared. What
+  answers is what `run.build.served` reports, and the provenance record is
+  unsigned ([build provenance](build-provenance.md)).
 - **Resume and recheck reuse unsigned receipts.** `ct.py resume`, `status` and
   `recheck` skip a pass whose receipt still matches the product, and `recheck`
   lists it under `reused_receipts` without rerunning it. That reuse trusts the

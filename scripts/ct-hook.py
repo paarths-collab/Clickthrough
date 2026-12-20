@@ -268,6 +268,23 @@ def evaluate(root, here):
                            f'{listing}. The gate cannot judge whether the change keeps the check sound. Tell the user '
                            'which files changed and ask them to read the diff and run `' + tool(root, here, 'ct-approve.py')
                            + ' test FLOW --by "THEIR NAME"`; do not approve it yourself.')
+    build = report.get('build') if isinstance(report.get('build'), dict) else {}
+    unproven = sorted(i for i in (build.get('unproven') if isinstance(build.get('unproven'), dict) else {})
+                      if isinstance(i, str))
+    stale = [i for i in stale if i not in unproven]
+    undeclared = build.get('problem') if isinstance(build.get('problem'), str) else None
+    if not failing and (unproven or (undeclared and flow_ids(report, ('pass',)))):
+        # Passes of an app that may not be a build of this source: the next step is a build, not only a rerun.
+        what = ('passes not shown to come from a build of the current source: ' + short(unproven)) if unproven \
+            else undeclared[:300]
+        return 'blocked', ('Clickthrough: do not report this as verified yet. The gate answers CANNOT TELL because it '
+                           'cannot tell whether the app that answered is a build of the current source (' + what + ')'
+                           + ('; also stale: ' + short(stale) if stale else '') + '. Next: '
+                           + ('declare run.build in .clickthrough/flows.yaml (see .clickthrough/guide.md), then ' if
+                              undeclared else '')
+                           + 'run `' + tool(root, here, 'ct.py') + ' build`, start what it built if its command does '
+                           'not, and rerun the flows; ct.py run checks what answers before each test. Or tell the user '
+                           'plainly that these flows are unverified.')
     suite = [str(i) for i in report.get('suite_command_passes') or [] if isinstance(i, str)]
     unbound = sorted(str(i) for i in (report.get('command_not_running_test_file') or {}) if isinstance(i, str)) \
         if isinstance(report.get('command_not_running_test_file'), dict) else []

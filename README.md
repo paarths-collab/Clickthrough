@@ -25,13 +25,15 @@ Early preview · web apps · Claude Code · Python 3.11+
   [listed-flows gate](docs/listed-flows.md). It answers for the listed
   journeys only:
   - `LISTED FLOWS READY (...)`: every listed P0 journey passed with a test
-    run on this version. It always adds "application coverage not checked":
-    journeys nobody listed may be broken.
+    run against a build of the current source, uncommitted changes included
+    ([build provenance](docs/build-provenance.md)). It always adds
+    "application coverage not checked": journeys nobody listed may be broken.
   - `NOT READY`: a listed P0 journey failed, or a confirmed critical/high bug
     is open.
   - `CANNOT TELL (<reason>)`: for example the list is not approved by a
     person, evidence is stale (the product, flow or test changed since the
-    run), a journey is untested, or a test changed after its journey failed
+    run), the app that answered is not shown to be a build of the current
+    source, a journey is untested, or a test changed after its journey failed
     and no person has approved the change.
 - **What it does not do:** discover every page and endpoint of your app,
   judge whether a test is strong enough, or stop an agent from claiming

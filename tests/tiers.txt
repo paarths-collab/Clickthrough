@@ -64,6 +64,7 @@ slow test_ct_affected_receipts
 slow test_ct_applicable
 slow test_ct_benchmark
 slow test_ct_check
+slow test_ct_build
 slow test_ct_check_listed
 slow test_ct_compare
 slow test_ct_dashboard

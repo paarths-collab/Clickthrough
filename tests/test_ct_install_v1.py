@@ -17,6 +17,9 @@ import unittest
 
 import yaml
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _support import BUILD_FIXTURE  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 V1 = ['ct-fix', 'ct-flows', 'ct-ready-check', 'ct-run', 'ct-test']
 _spec = importlib.util.spec_from_file_location('ct_install', ROOT / 'scripts/ct-install.py')
@@ -175,7 +178,8 @@ class V1FreshInstallTest(unittest.TestCase):
             (root / 'value.txt').write_text('correct')
             registry = yaml.safe_load((ct / 'flows.yaml').read_text()) or {}
             registry.update({'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
-                             'run': {'boot': 'none', 'base_url': 'local-files'}, 'personas': [{'id': 'P1'}],
+                             'run': {'boot': 'none', 'base_url': 'local-files', 'build': dict(BUILD_FIXTURE)},
+                             'personas': [{'id': 'P1'}],
                              'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
                              'flows': [{'id': 'F1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal',
                                         'status': 'untested', 'start': 'shell',
@@ -183,6 +187,9 @@ class V1FreshInstallTest(unittest.TestCase):
                                         'test_file': 'clickthrough-tests/F1.py'}]})
             (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
             out = self.call(root, sys.executable, str(ct / 'bin/ct-approve.py'), 'plan', '--by', 'fixture approver')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            # The installed ct_build.py snapshots and builds this source, so the run can show which build answered.
+            out = self.call(root, sys.executable, str(ct / 'bin/ct.py'), 'build')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             out = self.call(root, 'bash', str(ct / 'bin/new-run.sh'), '--project', str(root), '--mode', 'continue')
             self.assertEqual(out.returncode, 0, out.stderr)

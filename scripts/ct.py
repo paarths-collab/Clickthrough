@@ -53,7 +53,7 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
+    from ct_core import (atomic_json, build_declared, digest, identity, flow_digest, local_file, redact, redact_document,
                          document_unredacted, unredacted, resolve_named, runner_problem, command_dotdot_problem, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
@@ -72,6 +72,10 @@ try:
     import ct_isolate
 except ImportError:  # an install that predates isolation copied no ct_isolate.py
     ct_isolate = None
+try:
+    import ct_build
+except ImportError:  # an install that predates build provenance copied no ct_build.py
+    ct_build = None
 try:
     import ct_compare
 except ImportError:  # an install that predates assertion comparison copied no ct_compare.py
@@ -312,6 +316,33 @@ DEPLOYED_HELP = ('staging or production only: the revision the deployed target i
                  'recorded in the receipt as stated and never verified')
 
 
+def build_command(root, args):
+    """ct.py build: snapshot, build and record the artifact (ct_build.build); prints the record's summary."""
+    if ct_build is None:
+        raise ValueError('ct_build.py is not installed; reinstall Clickthrough')
+    if args.timeout <= 0:
+        raise ValueError('--timeout must be a positive number of seconds')
+    registry = read_registry(root)
+    if registry_shape_problem(registry):
+        raise ValueError(registry_shape_problem(registry))
+    local = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == 'local'),
+                 {'name': 'local'})
+    base_url = target_url(registry, local)[1]
+    record = ct_build.build(root, registry, base_url, args.timeout)
+    summary = {k: record[k] for k in ('build_id', 'source_sha256', 'commit', 'files', 'artifact', 'log')}
+    summary['record'] = (root / ct_build.CURRENT_BUILD).relative_to(root).as_posix()
+    try:
+        answer = ct_build.served(registry['run']['build'], base_url, root)
+        summary['serving_now'] = answer['identity']
+        summary['next'] = ('the built artifact is answering; run the flows' if answer['identity'] == record['artifact']
+                           else 'start what was built, then run the flows: ct.py run checks what answers first')
+    except ct_build.BuildProblem as exc:
+        summary['serving_now'] = None
+        summary['next'] = f'start what was built, then run the flows ({exc})'
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def preflight(root, registry, args):
     """Refusals for run and record that can name the next step. Nothing has run yet."""
     if getattr(args, 'deployed_revision', None) is not None and (args.target == 'local' or not args.deployed_revision.strip()):
@@ -379,6 +410,9 @@ def main():
                      help='the command runs the flow\'s test without naming its test_file (one suite command for all '
                      'flows); recorded in the receipt and stated in the READY verdict')
     run.add_argument('command', nargs=argparse.REMAINDER)
+    build = subs.add_parser('build', help='snapshot the current source (uncommitted changes included), build it with '
+                            'run.build.command and record which artifact was built (docs/build-provenance.md)')
+    build.add_argument('--timeout', type=float, default=3600, help='seconds the build command may take (default 3600)')
     record = subs.add_parser('record', help='receipt for a walk an agent did with its own browser or computer tools')
     record.add_argument('--flow', required=True)
     record.add_argument('--run-id', required=True)
@@ -473,6 +507,8 @@ def main():
             atomic_json(path, summary)
         print(json.dumps(summary, indent=2))
         return 0
+    if args.action == 'build':
+        return build_command(root, args)
     if args.action == 'record':
         from ct_record import record
         registry = read_registry(root)
@@ -540,6 +576,13 @@ def main():
     if declared_url and base_url is None:
         raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set or is empty; set it '
                          'before running, so the test is told where it runs (CT_BASE_URL)')
+    build_block = None
+    if build_declared(registry):
+        # Asked before anything runs: a test of an app that is not a build of this exact source proves nothing
+        # about this source (docs/build-provenance.md).
+        if ct_build is None:
+            raise ValueError('run.build is declared but ct_build.py is not installed; reinstall Clickthrough')
+        build_block = ct_build.verify_before(root, registry, base_url, source['product_sha256'])
     if ct_isolate is None and 'isolation' in target:
         raise ValueError('target declares isolation but ct_isolate.py is not installed; reinstall Clickthrough')
     # Declared on the target (docs/isolation.md); refused here, before anything runs, when it cannot be applied.
@@ -741,6 +784,11 @@ def main():
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
+    if build_block is not None:
+        build_block = ct_build.verify_after(root, registry, base_url, build_block)
+        if not build_block['verified']:
+            print(f'Clickthrough: warning: {build_block["problem"]}; this result does not count as a pass',
+                  file=sys.stderr)
     if support_digest(root, registry) != support_hash:
         # The receipt keeps the hash from before the test, so the gate will read it as stale.
         print('Clickthrough: warning: files under clickthrough-tests/ changed while the test ran, so this result will '
@@ -844,6 +892,8 @@ def main():
                                **({'base_url': declared_url} if declared_url else {}),
                                **({'deployed_revision': args.deployed_revision} if args.deployed_revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
+    if build_block is not None:
+        receipt['build'] = build_block
     if videos:
         receipt['videos'] = videos
     if outcome is not None:

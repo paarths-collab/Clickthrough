@@ -4281,6 +4281,73 @@ def executed_failures(root):
     return [found[k] for k in sorted(found)]
 
 
+# ---- build provenance (ct_build.py) ----------------------------------------
+BUILDS = '.clickthrough/builds'
+CURRENT_BUILD = BUILDS + '/current.json'
+# URIs that name Clickthrough's build in a provenance record: the SLSA buildType and builder id.
+BUILD_TYPE = 'urn:clickthrough:build:v1'
+BUILD_BUILDER = 'urn:clickthrough:ct.py-build'
+BUILD_DOC = 'docs/build-provenance.md'
+
+
+def build_declared(registry):
+    """Whether the registry declares run.build, so every pass must show the build that answered it."""
+    run = registry.get('run') if isinstance(registry, dict) else None
+    return isinstance(run, dict) and 'build' in run
+
+
+def build_spec_problem(registry):
+    """Why run.build cannot establish which build answers a test, or None."""
+    run = registry.get('run') if isinstance(registry, dict) else None
+    spec = run.get('build') if isinstance(run, dict) else None
+    if spec is None:
+        return (f'run.build is not declared in .clickthrough/flows.yaml, so Clickthrough cannot tell whether the app '
+                f'that answers a test is a build of this source; declare how to build it and how to ask what is '
+                f'running ({BUILD_DOC})')
+    if not isinstance(spec, dict):
+        return 'run.build must be a mapping with command, artifact and served'
+    for key in ('command', 'artifact', 'served'):
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            return f'run.build.{key} must be a non-empty string ({BUILD_DOC})'
+    return None
+
+
+def build_receipt_problem(root, receipt):
+    """Why a receipt does not show that a build of its own source answered the test, or None.
+
+    Checks what ct.py run recorded (ct_build.verify_before and verify_after): the source the build was made from
+    is the receipt's product, the provenance record is still the one it hashed, and the same artifact answered
+    before and after the test."""
+    block = receipt.get('build') if isinstance(receipt, dict) else None
+    if not isinstance(block, dict):
+        return 'no build identity: the receipt does not show which build answered; run `ct.py build`, then rerun'
+    if block.get('problem'):
+        return f'build not verified: {block["problem"]}'
+    if block.get('verified') is not True:
+        return 'build not verified'
+    keys = ('build_id', 'record', 'record_sha256', 'source_sha256', 'artifact', 'served_before', 'served_after')
+    if any(not isinstance(block.get(k), str) or not block[k] for k in keys):
+        return 'build identity is incomplete'
+    if block['source_sha256'] != receipt.get('product_sha256'):
+        return 'the build that answered was made from other source than this receipt records'
+    if not (block['artifact'] == block['served_before'] == block['served_after']):
+        return 'the app that answered was not the recorded build'
+    record_path = block['record']
+    if not record_path.startswith(BUILDS + '/') or '..' in Path(record_path).parts:
+        return 'build record path is not under ' + BUILDS
+    try:
+        path = Path(root) / record_path
+        if digest(path) != block['record_sha256']:
+            return 'the build record changed after the run'
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 'the build record is missing or unreadable'
+    if not isinstance(record, dict) or (record.get('build_id'), record.get('source_sha256'), record.get('artifact')) \
+            != (block['build_id'], block['source_sha256'], block['artifact']):
+        return 'the build record does not match the receipt'
+    return None
+
+
 def evidence_errors(root, flow, current, registry=None, support=None):
     """Verify a receipt. Detects drift, not dishonest assertions.
 
@@ -4387,6 +4454,11 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
         errors.extend(f'{fid}: {problem}' for problem in video_link_problems(receipt, paths))
+        if flow['status'] == 'pass' and build_declared(registry):
+            # A pass counts only if a build of this exact source answered it (docs/build-provenance.md).
+            problem = build_receipt_problem(root, receipt)
+            if problem:
+                errors.append(f'{fid}: {problem}')
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         errors.append(f'{fid}: invalid execution result: {exc}')
     return errors

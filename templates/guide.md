@@ -108,6 +108,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-double.py` | stand-in for outside services that records what the product sends | `docs/service-doubles.md` |
 | `ct-trace.py check\|convert` | rules over a recorded AI-agent trace | `docs/ai-checks.md` |
 | `ct.py doctor` | first-run check: Python, PyYAML, what to run next; works without PyYAML | `docs/runner.md` |
+| `ct.py build` | snapshot the current source (uncommitted changes included), build it with `run.build.command` and record the artifact; `ct.py run` then checks that this build is what answers | `docs/build-provenance.md` |
 | `ct.py run` / `ct.py record` | execute a flow's test / keep a walk made with your own tools (agent-reported) | `docs/runner.md`, `docs/native-evidence.md` |
 | `ct-parallel.py`, `ct-repeat.py` | many flows at once; one flow many times (flaky?) | `docs/parallel.md`, `docs/flaky.md` |
 | `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook. It never gates: run `ct-check.py --require-ready` after it | `docs/github-checks.md` |
@@ -151,6 +152,27 @@ and where it did run (`last_run.target`). `ct.py run` and `ct.py record`
 refuse a `--target` other than the flow's declared `target:`, and a receipt
 from another target is invalid data in `ct-check.py`. A flow is `blocked` only when it
 can run on none of them.
+
+## The build that answers
+
+A receipt binds the checkout, not the app that answered. Declare how to build
+the app from the current source and how to ask what answers, then build
+before running flows:
+
+```yaml
+run:
+  base_url: http://127.0.0.1:3000
+  build:
+    command: docker build -t myapp:ct . && docker compose -f "$CT_PROJECT_ROOT/compose.yml" up -d --force-recreate app
+    artifact: docker image inspect --format '{{.Id}}' myapp:ct
+    served: docker   # the image of the one container publishing base_url's port; or a command printing one line
+```
+
+`ct.py build` runs `command` in a snapshot of the source (`CT_SNAPSHOT_DIR`),
+so build from the current folder, not from `$CT_PROJECT_ROOT`. `ct.py run`
+refuses while the source changed after the last build or another build
+answers; build again and rerun. The listed-flows gate answers CANNOT TELL
+without `run.build` (`docs/build-provenance.md`).
 
 ## Asking the human for what is missing
 

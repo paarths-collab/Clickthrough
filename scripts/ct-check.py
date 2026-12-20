@@ -25,7 +25,7 @@ from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CA
                      trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, named_problem, runner_problem, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns,
-                     imports_text_problem, test_imports)
+                     imports_text_problem, test_imports, build_declared, build_receipt_problem, build_spec_problem)
 import hashlib
 import json
 import os
@@ -998,6 +998,10 @@ def main():
     if not product.get("intent_sources"):
         warn("product.intent_sources is empty: flows built from code alone miss features that were never built")
     run = data.get("run") or {}
+    build_problem = build_spec_problem(data) if (listed_scope or build_declared(data)) else None
+    if build_problem:
+        # Without it no pass can show that a build of this source answered it (docs/build-provenance.md).
+        err(build_problem)
     for field in ("boot", "base_url"):
         if not run.get(field):
             warn(f"run.{field} is empty (ct-preflight fills this in)")
@@ -1159,6 +1163,7 @@ def main():
     visual_flagged = {}  # passing flow -> the ct-visual.py options a passing comparison in it rests on
     targets = {}  # flow id -> environment.target of its receipt, for flows with a result
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
+    build_unproven = {}  # passing flow id -> why its receipt does not show a build of this source answered it
     unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
@@ -1257,6 +1262,10 @@ def main():
                 options = [o for a in (listed if isinstance(listed, list) else []) for o in visual_flag_options(a) or ()]
                 if options:
                     visual_flagged[fid] = list(dict.fromkeys(options))
+            if status == "pass" and build_declared(data):
+                why = build_receipt_problem(root, receipt)  # reported by evidence_errors below
+                if why:
+                    build_unproven[fid] = why
             if status in ("pass", "fail"):
                 errors.extend(evidence_errors(root, f, current, data, support))
                 sources[fid] = receipt_source(root, f)
@@ -2308,7 +2317,8 @@ def main():
             # Never plain READY: a listed-scope pass says what it covers and what it did not check.
             passed = sum(1 for f in flows if f.get("status") == "pass")
             verdict = (f"{LISTED_READY} (" + "; ".join([f"{passed} of {len(flows)} listed flows passed with "
-                                                         "current evidence, every P0 among them"]
+                                                         "current evidence, every P0 among them, each answered by a "
+                                                         "verified build of this source"]
                                                         + qualifiers + [LISTED_NOT_CHECKED]) + ")")
         elif ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
@@ -2325,6 +2335,8 @@ def main():
         builtins.print(json.dumps({"version": 1, "verdict": verdict, "scope": args.scope,
             "application_coverage": "not checked" if listed_scope else "checked",
             "errors": errors, "warnings": warnings,
+            "build": {"required": bool(listed_scope or build_declared(data)), "problem": build_problem,
+                      "unproven": build_unproven},
             "coverage": {"total": len(flows),
                          "executed": sum(f.get("status") in tested_statuses and sources.get(f["id"]) != AGENT_REPORTED for f in flows),
                          "agent_reported": sum(sources.get(f["id"]) == AGENT_REPORTED for f in flows),

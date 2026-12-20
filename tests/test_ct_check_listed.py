@@ -17,6 +17,7 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_ct_check as T  # noqa: E402
+from _support import BUILD_FIXTURE  # noqa: E402
 
 LISTED = ("--scope", "listed")
 READY_PREFIX = "LISTED FLOWS READY ("
@@ -29,6 +30,7 @@ def listed_registry(flows=None):
     for key in ("areas", "surfaces", "goals"):
         registry.pop(key)
     registry["inventory_review"] = None
+    registry["run"]["build"] = dict(BUILD_FIXTURE)  # listed scope needs to know which build answered
     base_flow = registry["flows"][0]
     for key in ("goal", "surfaces", "route"):
         base_flow.pop(key, None)
@@ -88,7 +90,9 @@ class ListedScopeTest(unittest.TestCase):
 
     def test_the_listed_verdict_is_never_plain_ready(self):
         # A full project judged in listed scope still says what it covers.
-        code, out = self.run_check(T.BASE, extra_args=LISTED + ("--require-ready",))
+        full = copy.deepcopy(T.BASE)
+        full["run"]["build"] = dict(BUILD_FIXTURE)
+        code, out = self.run_check(full, extra_args=LISTED + ("--require-ready",))
         self.assertEqual(code, 0, out)
         self.assertTrue(self.verdict(out).startswith(READY_PREFIX), out)
         self.assertNotEqual(self.verdict(out), "READY")
@@ -222,7 +226,10 @@ class ListedScopeKeepsTheChangedTestRule(T.HistoryKeyedRegressionTest):
     """A P0 flow that failed, then passed with an edited test, still needs a person in listed scope."""
 
     def check(self, bug, *hooks, files=("README.md", T.TEST), extra=("--require-ready",)):
-        return super().check(bug, *hooks, files=files, extra=tuple(extra) + LISTED)
+        registry = T.proven_registry()
+        registry["run"]["build"] = dict(BUILD_FIXTURE)  # listed scope needs to know which build answered
+        return self.run_check(registry, bugs=[bug] if bug else [], mutate=T.both(*hooks), files=files,
+                              extra_args=tuple(extra) + LISTED)
 
     def test_the_weakened_test_verdict_is_the_same_in_listed_scope(self):
         code, out = self.check(None, T.failed_on("r0", "2025-12-31T00:00:00Z"), T.later_run(content=self.WEAKENED))
@@ -232,8 +239,6 @@ class ListedScopeKeepsTheChangedTestRule(T.HistoryKeyedRegressionTest):
         self.assertNotIn(READY_PREFIX, out)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ParallelGateScopeTest(unittest.TestCase):
@@ -267,3 +272,119 @@ class ParallelGateScopeTest(unittest.TestCase):
                              capture_output=True, text=True, cwd=T.ROOT)
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("--scope needs --gate", out.stdout + out.stderr)
+
+
+def edit_receipts(change, listed=True):
+    """A mutate hook that rewrites every receipt's build block with change(block) (None removes it); listed also
+    removes discovery and approves the plan, as discovery_free does."""
+    def run(root):
+        if listed:
+            discovery_free(root)
+        for path in root.glob(".clickthrough/runs/r1/evidence/*/result.json"):
+            receipt = json.loads(path.read_text())
+            block = change(dict(receipt["build"]))
+            if block is None:
+                receipt.pop("build")
+            else:
+                receipt["build"] = block
+            path.write_text(json.dumps(receipt))
+    return run
+
+
+class ListedBuildIdentityTest(unittest.TestCase):
+    """Listed scope counts a pass only when a build of this exact source answered it (docs/build-provenance.md)."""
+    run_check, verdict = T.CheckTest.run_check, T.CheckTest.verdict
+    check, report = ListedScopeTest.check, ListedScopeTest.report
+
+    def cannot_tell(self, out, reason):
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL"), out)
+        self.assertIn(reason, out)
+
+    def test_ready_names_the_verified_build(self):
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("each answered by a verified build of this source", self.verdict(out))
+
+    def test_without_run_build_listed_scope_cannot_tell(self):
+        registry = listed_registry()
+        registry["run"].pop("build")
+        code, out = self.check(registry, extra=LISTED + ("--json",))
+        report = self.report(out)
+        self.assertTrue(report["verdict"].startswith("CANNOT TELL"), out)
+        self.assertIn("run.build is not declared", report["build"]["problem"])
+        self.assertTrue(report["build"]["required"])
+
+    def test_a_malformed_run_build_cannot_tell(self):
+        registry = listed_registry()
+        registry["run"]["build"] = {"command": "make", "artifact": "", "served": "docker"}
+        code, out = self.check(registry)
+        self.cannot_tell(out, "run.build.artifact must be a non-empty string")
+
+    def test_a_pass_without_a_build_identity_cannot_tell(self):
+        code, out = self.check(mutate=edit_receipts(lambda block: None), extra=LISTED + ("--json",))
+        report = self.report(out)
+        self.assertTrue(report["verdict"].startswith("CANNOT TELL"), out)
+        self.assertIn("no build identity", report["build"]["unproven"]["F1"])
+
+    def test_a_build_of_other_source_cannot_tell(self):
+        # The S1 case of the real-application validation: the app answering was built before the source changed.
+        def other(block):
+            block["source_sha256"] = "0" * 64
+            return block
+        code, out = self.check(mutate=edit_receipts(other))
+        self.cannot_tell(out, "made from other source")
+
+    def test_another_app_answering_cannot_tell(self):
+        def other(block):
+            block["served_before"] = block["served_after"] = "sha256:release-image"
+            return block
+        code, out = self.check(mutate=edit_receipts(other))
+        self.cannot_tell(out, "was not the recorded build")
+
+    def test_a_build_problem_recorded_by_the_runner_cannot_tell(self):
+        def changed(block):
+            block.update(served_after="sha256:other", verified=False,
+                         problem="the app changed while the test ran")
+            return block
+        code, out = self.check(mutate=edit_receipts(changed))
+        self.cannot_tell(out, "build not verified: the app changed while the test ran")
+
+    def test_an_edited_build_record_cannot_tell(self):
+        def edit(root):
+            discovery_free(root)
+            record = root / ".clickthrough/builds/b1/provenance.json"
+            data = json.loads(record.read_text())
+            data["artifact"] = "sha256:edited"
+            record.write_text(json.dumps(data))
+        code, out = self.check(mutate=edit)
+        self.cannot_tell(out, "the build record changed after the run")
+
+    def test_a_missing_build_record_cannot_tell(self):
+        code, out = self.check(mutate=then(discovery_free,
+                                           lambda root: (root / ".clickthrough/builds/b1/provenance.json").unlink()))
+        self.cannot_tell(out, "the build record is missing or unreadable")
+
+    def test_a_failure_still_counts_without_a_build_identity(self):
+        # An unproven build makes a pass not count; it never turns a failure into CANNOT TELL.
+        registry = listed_registry([flow("F1", status="fail")])
+        code, out = self.check(registry, mutate=edit_receipts(lambda block: None), extra=LISTED)
+        self.assertEqual(self.verdict(out), "NOT READY", out)
+
+    def test_the_full_gate_without_run_build_is_unchanged(self):
+        code, out = self.run_check(T.BASE, extra_args=("--json",))
+        report = self.report(out)
+        self.assertEqual((code, report["verdict"], report["build"]), (0, "READY", {
+            "required": False, "problem": None, "unproven": {}}), out)
+
+    def test_the_full_gate_with_run_build_requires_it_too(self):
+        full = copy.deepcopy(T.BASE)
+        full["run"]["build"] = dict(BUILD_FIXTURE)
+        code, out = self.run_check(full)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        code, out = self.run_check(full, mutate=edit_receipts(lambda block: None, listed=False))
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL"), out)
+        self.assertIn("no build identity", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

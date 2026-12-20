@@ -36,6 +36,12 @@ exist is still an error.
   (`ct.py run`) bound to the current product fingerprint, the flow's
   definition and its test file. A changed product, flow or test makes it
   stale.
+- **A verified build of this source answered each pass.** `run.build`
+  declares how to build the app and how to ask what answers; `ct.py build`
+  snapshots and builds the current source (uncommitted changes included) and
+  `ct.py run` refuses to run unless that build is what answers. Without
+  `run.build`, or for a pass whose receipt does not show such a build, the
+  verdict is `CANNOT TELL` ([build provenance](build-provenance.md)).
 - **Every listed flow tested.** An untested flow gives
   `CANNOT TELL (every P0 flow passed, but tested only X of Y flows)`.
 - **A person's approval of a test changed after its flow failed** (or of a
@@ -49,7 +55,7 @@ exist is still an error.
 
 ## Verdicts
 
-- `LISTED FLOWS READY (N of M listed flows passed with current evidence, every P0 among them; ...; application coverage not checked: no code map, areas or coverage checks, so flows nobody listed may be broken)`.
+- `LISTED FLOWS READY (N of M listed flows passed with current evidence, every P0 among them, each answered by a verified build of this source; ...; application coverage not checked: no code map, areas or coverage checks, so flows nobody listed may be broken)`.
   It is never the plain word `READY`. With `--require-ready` it exits 0.
 - `NOT READY`: a listed P0 flow failed, or a confirmed critical/high bug is
   open.
