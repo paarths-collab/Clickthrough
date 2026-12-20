@@ -2,6 +2,24 @@
 
 ## Unreleased (v1 preview)
 
+Skills-only install: `install.sh MODE PROJECT --skills-only`. It copies the
+five skills in `v1/skills-only/` (ct-run, ct-flows, ct-test,
+ct-ready-check, ct-fix) and adds the run folder, the tests' `.results/`,
+`node_modules/` and `.env`, and the installer's backup folder to
+`.gitignore`; no scripts, hook, rules block or build step. The agent checks
+that the app's data services are local or a test instance the user named,
+starts every service the journeys reach from the working tree on ports that
+were free, records the commit, the uncommitted files and a content
+fingerprint, and counts a test only when the fingerprint is unchanged before
+and after it. It writes one test per listed journey (`*.flow.ts` with
+Playwright, or the project's own end-to-end framework), reads saved data
+back from a new browser context, the API or the test database, and keeps a
+report and evidence in `.clickthrough/runs/<UTC time>/`. Each journey is
+checked, failed or couldn't verify; a test changed after its journey failed
+stays couldn't verify until a person reviews the change. Nothing enforces
+the steps or proves which build answered; `--v1` stays the stricter mode,
+and its skills of the same names replace these.
+
 Listed-flows scope ([docs/listed-flows.md](docs/listed-flows.md)).
 `ct-check.py --scope listed` judges only the flows listed in
 `.clickthrough/flows.yaml`: it skips the code map (`inventory.json` and its

@@ -4,18 +4,93 @@
 
 **Verify that the user journeys you care about actually work before you ship, with evidence from the current version of your application.**
 
-A skill pack and local toolkit for AI coding agents: you list the journeys
-that matter, a person approves the list, the agent writes one real test per
-journey against the running app, and a gate reports whether those journeys
-pass on this version.
+A skill pack for AI coding agents: you list the journeys that matter and
+confirm the list, the agent writes one real test per journey against the
+running app and reports each journey with evidence. An optional local engine
+adds a gate that checks that evidence against the current version.
 
-Early preview · web apps · Claude Code · Python 3.11+
+Early preview · web apps · Claude Code · Python 3.11+ for the engine
 
 </div>
 
 ---
 
-## What the v1 preview is
+## v1: skills only
+
+Five skills and nothing else: `ct-run` (the procedure), `ct-flows`,
+`ct-test`, `ct-ready-check` and `ct-fix`. No scripts, hooks, rules file or
+build step are installed. Claude Code uses what is already there (your
+project's own commands, git, and Playwright or your end-to-end framework)
+to learn the app and its journeys, start it with your existing dev setup,
+run a browser test per journey, check what was saved, collect evidence and
+say what it could not verify. It is for web apps, checked by an agent in
+Claude Code.
+
+**1. Install** into your project. The installer runs with `python3` (3.9 or
+newer) and needs nothing else:
+
+```bash
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough
+bash /tmp/clickthrough/install.sh claude . --skills-only
+```
+
+**2. Ask**, in a new session (not the one that built the product):
+
+```
+Check that the user journeys I care about work. Use ct-run.
+```
+
+The agent asks which journeys matter, writes them to
+`.clickthrough/flows.yaml` and asks you to confirm the list. Then it starts
+the app from your working tree, writes one test per journey in
+`clickthrough-tests/` and runs them. Before it starts the app, it checks
+that the app's database, auth, storage, email and payment services are
+local or a test instance you named; otherwise it asks you (with
+`/ct-run auto`, it runs no tests and says why). It asks before installing
+Playwright (the browser download is hundreds of MB). `/ct-run auto` does
+not stop for you; the report then says the list was not reviewed by a
+person. No rules file is installed, so ask the session that built
+something to run `ct-ready-check` before it says it is done. `ct-fix` fixes
+failed journeys.
+
+**Test accounts:** write them yourself in `clickthrough-tests/.env`, which
+git ignores, with names such as `CT_P1_EMAIL` and `CT_P1_PASSWORD` for
+persona P1. The agent reads only the variable names and never asks for
+credentials in chat.
+
+**What you get:** a folder per check, `.clickthrough/runs/<UTC time>/`,
+with `report.md` and `evidence/` (for each journey: the Playwright trace,
+screenshots, the saved data read back, the test command with its exit code,
+and a copy of the test as it ran). Screens and traces can hold personal
+data and what the tests typed, test passwords included, so the run folder
+is kept out of git: do not share it. The report names the commit, the
+uncommitted files and a fingerprint of their content, where the app's data
+services point, and how the app was started and confirmed, and gives each
+listed journey one result:
+
+- `checked`: a test drove the running app through the journey and every
+  expected result was seen, on screen and in what was saved;
+- `failed`: an expected result was not seen; the report says what the user
+  hits;
+- `couldn't verify`: with the reason, for example the app did not start, a
+  test account was missing, or the agent could not confirm which version of
+  the app answered.
+
+Journeys not on the list are not checked, and the report says so.
+
+**What it cannot do:** skills alone cannot guarantee build identity (that
+the app that answered was built from your current source), workflow
+compliance (that the agent followed every step) or a trustworthy readiness
+verdict. The results come from an agent following the skills; nothing
+enforces the steps or stops the agent from claiming completion. The
+evidence files are what support each result.
+
+**Stricter mode:** `install.sh ... --v1`, in the next section, installs the
+engine: the runner, the listed-flows gate, approvals by a person and an
+optional Stop hook. Its five skills have the same names and replace these,
+and it starts from the same journey list in `.clickthrough/flows.yaml`.
+
+## Stricter option: the v1 preview engine
 
 - **For:** web apps (browser or HTTP API), checked by an agent in Claude Code.
 - **Five skills:** `ct-run` (the procedure), `ct-flows` (write the journeys),
@@ -88,7 +163,7 @@ Claude Code feature.
 ## The full pack
 
 Everything below describes the full pack. It is unchanged by the v1 preview and is what
-`install.sh` installs without `--v1`: discovery of pages, endpoints and jobs, workflow cards,
+`install.sh` installs without `--v1` or `--skills-only`: discovery of pages, endpoints and jobs, workflow cards,
 coverage checks and the full gate, whose plain `READY` also requires the code map, every area
 covered and the coverage checks. Its route discovery (`ct-inventory.py`) is heuristic and misses
 routes in some frameworks; read its warnings.

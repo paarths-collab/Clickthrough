@@ -191,13 +191,14 @@ def interrupts_held():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--v1] [--with-hook] [--with-mcp] '
-         '[--agents=claude,codex,cursor]')
-FLAGS = ('--with-hook', '--with-mcp', '--v1')
+USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--v1 | --skills-only] [--with-hook] '
+         '[--with-mcp] [--agents=claude,codex,cursor]')
+FLAGS = ('--with-hook', '--with-mcp', '--v1', '--skills-only')
 # --v1: the lightweight preview install (docs/listed-flows.md). Every script is still installed, because the
 # runner, gate and hook load each other; only these five skills (short versions under v1/skills/) and the
 # listed-scope Stop hook differ.
 V1_SKILLS = ('ct-run', 'ct-flows', 'ct-test', 'ct-ready-check', 'ct-fix')
+# --skills-only: the same five skills, as skill files only (v1/skills-only/): no scripts, rules, hook or MCP entry.
 V1_HOOK_EXAMPLE = 'hooks/claude-code-stop-hook.listed.example.json'
 MIN_PYTHON = (3, 11)
 AGENTS = ('claude', 'codex', 'cursor')
@@ -256,8 +257,17 @@ def main():
     pack = Path(__file__).resolve().parent.parent
     if target not in ('claude', 'codex', 'cursor', 'both', 'plugin') or not root.is_dir():
         raise ValueError(USAGE)
+    skills_only = '--skills-only' in flags
+    if skills_only:
+        others = [f for f in flags if f != '--skills-only'] + (['--agents'] if agent_values else [])
+        if target == 'plugin':
+            raise ValueError('--skills-only copies the five skills into the project; plugin mode copies none. Use claude, '
+                             'codex, cursor or both mode with --skills-only. No files changed')
+        if others:
+            raise ValueError('--skills-only installs the skill files and nothing else, so it cannot be combined with %s. '
+                             'No files changed' % ' or '.join(others))
     v1 = '--v1' in flags
-    claude_flags = [f for f in flags if f != '--v1']
+    claude_flags = [f for f in flags if f not in ('--v1', '--skills-only')]
     if claude_flags and target not in CLAUDE_MODES:
         raise ValueError('%s registers something for Claude Code; use it with claude, both or plugin mode. No files changed'
                          % ' and '.join(claude_flags))
@@ -273,14 +283,16 @@ def main():
     lock_fd = acquire_lock(lock)
     try:
         install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents,
-                v1=v1)
+                v1=v1, skills_only=skills_only)
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
 
 
-def skill_folders(pack, v1=False):
-    """The skill folders this install copies: every skill, or with --v1 the five short v1 skills."""
+def skill_folders(pack, v1=False, skills_only=False):
+    """The skill folders this install copies: every skill, or the five of --v1 or --skills-only."""
+    if skills_only:
+        return [pack / 'v1' / 'skills-only' / name for name in V1_SKILLS]
     if v1:
         return [pack / 'v1' / 'skills' / name for name in V1_SKILLS]
     return [skill for skill in (pack / 'skills').iterdir() if skill.is_dir()]
@@ -499,11 +511,12 @@ def migrate_registry_paths(root, registry, renamed):
         return changes
 
 
-def run_transaction(pack, target, root, v1=False):
+def run_transaction(pack, target, root, v1=False, skills_only=False):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
     # install.sh copies through this script (put), with the interpreter running it now.
-    env = {k: v for k, v in os.environ.items() if k != 'CT_INSTALL_V1'}
-    env.update(CT_INSTALL_PYTHON=sys.executable, **({'CT_INSTALL_V1': '1'} if v1 else {}))
+    env = {k: v for k, v in os.environ.items() if k not in ('CT_INSTALL_V1', 'CT_INSTALL_SKILLS_ONLY')}
+    env.update(CT_INSTALL_PYTHON=sys.executable, **({'CT_INSTALL_V1': '1'} if v1 else {}),
+               **({'CT_INSTALL_SKILLS_ONLY': '1'} if skills_only else {}))
     process = subprocess.Popen(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'],
                                start_new_session=True, env=env)
     try:
@@ -547,16 +560,16 @@ def refuse_link(name, why):
                      'then rerun. No files changed' % (name, why))
 
 
-def check_destinations(root, pack, target, rule_files, v1=False):
+def check_destinations(root, pack, target, rule_files, v1=False, skills_only=False):
     """Refuse, before any change, when a path the install writes has a symlink in it or resolves outside root.
 
     Sweep N03: cp, mkdir -p and >> follow links, so a link at bin/<tool>.py, sandbox/, a skill file or any
     folder above them would make the install overwrite files outside the project."""
-    names = list(WRITTEN_PATHS)
-    trees = list(WRITTEN_TREES)
+    names = ['.gitignore', '.gitignore.ct-tmp', '.clickthrough-backups'] if skills_only else list(WRITTEN_PATHS)
+    trees = [] if skills_only else list(WRITTEN_TREES)
     for mode, directory in [('claude', '.claude/skills'), ('codex', '.agents/skills')]:
         if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            trees.extend('%s/%s' % (directory, skill.name) for skill in skill_folders(pack, v1))
+            trees.extend('%s/%s' % (directory, skill.name) for skill in skill_folders(pack, v1, skills_only))
     names.extend(name + '.ct-tmp' for name in rule_files)
     names.extend(trees)
     # A folder from before the rename becomes the new one: its contents are written too.
@@ -684,14 +697,16 @@ def put(project, destination, sources):
         os.close(top)
 
 
-def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=False):
-    paths = ['.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
-             '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
+def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=False, skills_only=False):
+    paths = ['.gitignore'] if skills_only else [
+        '.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
+        '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
     rules = []
     for mode, directory, rule in [('claude', '.claude/skills', 'CLAUDE.md'), ('codex', '.agents/skills', 'AGENTS.md')]:
         if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            rules.append(rule)
-            paths.extend(str(Path(directory) / skill.name) for skill in skill_folders(pack, v1))
+            if not skills_only:
+                rules.append(rule)
+            paths.extend(str(Path(directory) / skill.name) for skill in skill_folders(pack, v1, skills_only))
     if target == 'plugin':
         rules.append('CLAUDE.md')
     if target == 'plugin' or with_hook:
@@ -706,7 +721,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
         path = root / name
         if any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
             raise ValueError(f'refusing symlink in managed path: {name}. No files changed')
-    check_destinations(root, pack, target, rule_files, v1)
+    check_destinations(root, pack, target, rule_files, v1, skills_only)
     for name in rule_files:
         path = root / name
         if not path.exists():
@@ -731,7 +746,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
         else:
             agent_texts[agent] = plan_json_agent(root, agent)
     migrations = []
-    for old, new in RENAMES:
+    for old, new in ([] if skills_only else RENAMES):
         old_present = (root / old).exists() or (root / old).is_symlink()
         if old_present and ((root / new).exists() or (root / new).is_symlink()):
             raise ValueError(f'both {old}/ and {new}/ exist. {old}/ is from before the rename to Clickthrough and '
@@ -744,7 +759,8 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
             paths.append(old)
     # Paths in the registry that still name a renamed folder would point at nothing
     # once that folder is moved (now, or by an earlier install).
-    renamed = [(old, new) for old, new in RENAMES if (old, new) in migrations or not (root / old).exists()]
+    renamed = [] if skills_only else [(old, new) for old, new in RENAMES
+                                      if (old, new) in migrations or not (root / old).exists()]
     registry = root / ('.userflow' if ('.userflow', '.clickthrough') in migrations else '.clickthrough') / 'flows.yaml'
     backup = root / '.clickthrough-backups' / uuid.uuid4().hex
     existed = []
@@ -773,7 +789,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
                 staged.write_text(text, encoding='utf-8')
                 put(str(root), AGENT_FILES[agent], [str(staged)])
                 staged.unlink()
-        if run_transaction(pack, target, root, v1):
+        if run_transaction(pack, target, root, v1, skills_only):
             raise ValueError('installer step failed')
     except BaseException as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)

@@ -9,6 +9,11 @@
 #                                         the clickthrough plugin (see the note below)
 #
 # Options, after the project path (--with-hook and --with-mcp: claude, both and plugin modes only):
+#   --skills-only (claude, codex, cursor, both) the five v1 skills as skill files and
+#                 nothing else (v1/skills-only/): no scripts, rules, hook or MCP entry,
+#                 and no Python version check. .gitignore gets the run folder, the
+#                 tests' .results/, node_modules/ and .env, and .clickthrough-backups/.
+#                 Cannot be combined with plugin mode, --v1, --with-hook, --with-mcp or --agents
 #   --v1          (claude, codex, cursor, both) the lightweight preview: only the five v1
 #                 skills (ct-run, ct-flows, ct-test, ct-ready-check, ct-fix), whose gate
 #                 judges the listed flows (docs/listed-flows.md); every script is still
@@ -36,7 +41,7 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"
@@ -118,7 +123,14 @@ keep_tools() {
 install_skills() { # $1 = skills folder inside the project
   local dest="$project/$1"
   # Each skill folder is merged into $1/<skill>/, as cp -R would.
-  if [ "${CT_INSTALL_V1:-}" = 1 ]; then
+  if [ "${CT_INSTALL_SKILLS_ONLY:-}" = 1 ]; then
+    put "$1/" "$pack"/v1/skills-only/ct-run/ "$pack"/v1/skills-only/ct-flows/ "$pack"/v1/skills-only/ct-test/ "$pack"/v1/skills-only/ct-ready-check/ "$pack"/v1/skills-only/ct-fix/
+    echo "skills   -> $1/ (skills only: ct-run ct-flows ct-test ct-ready-check ct-fix)"
+    others=$(cd "$dest" && ls -d ct-*/ 2>/dev/null | grep -vxE 'ct-(run|flows|test|ready-check|fix)/' | tr '\n' ' ' || true)
+    if [ -n "$others" ]; then
+      echo "skills   -> NOTE: skills from another install are still in $1/: $others- they come from another install and were left alone (the install never deletes)" >&2
+    fi
+  elif [ "${CT_INSTALL_V1:-}" = 1 ]; then
     put "$1/" "$pack"/v1/skills/ct-run/ "$pack"/v1/skills/ct-flows/ "$pack"/v1/skills/ct-test/ "$pack"/v1/skills/ct-ready-check/ "$pack"/v1/skills/ct-fix/
     echo "skills   -> $1/ (v1: ct-run ct-flows ct-test ct-ready-check ct-fix)"
     others=$(cd "$dest" && ls -d ct-*/ 2>/dev/null | grep -vxE 'ct-(run|flows|test|ready-check|fix)/' | tr '\n' ' ' || true)
@@ -178,9 +190,18 @@ add_rules() { # $1 = instructions file inside the project
   touch_path "$1"
 }
 
+skills_only=0
+[ "${CT_INSTALL_SKILLS_ONLY:-}" = 1 ] && skills_only=1
+# --skills-only leaves a rules block from another install as it is, and says so.
+note_rules() { # $1 = instructions file inside the project
+  if [ -f "$project/$1" ] && grep -qE '(clickthrough|user-flow-qa):start' "$project/$1"; then
+    echo "rules    -> NOTE: $1 holds a Clickthrough rules block from another install, left alone (the install never deletes); it still tells agents to use the engine's gate, so remove the block to use skills only" >&2
+  fi
+}
+
 if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
   install_skills ".claude/skills"
-  add_rules "CLAUDE.md"
+  if [ "$skills_only" = 1 ]; then note_rules "CLAUDE.md"; else add_rules "CLAUDE.md"; fi
   # The plugin's skills would load next to the copied ones, possibly at another version.
   for settings in .claude/settings.json .claude/settings.local.json; do
     if [ -f "$project/$settings" ] && grep -qE '"clickthrough@clickthrough"[[:space:]]*:[[:space:]]*true' "$project/$settings"; then
@@ -190,7 +211,45 @@ if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
 fi
 if [ "$target" = "codex" ] || [ "$target" = "cursor" ] || [ "$target" = "both" ]; then
   install_skills ".agents/skills"
-  add_rules "AGENTS.md"
+  if [ "$skills_only" = 1 ]; then note_rules "AGENTS.md"; else add_rules "AGENTS.md"; fi
+fi
+
+if [ "$skills_only" = 1 ]; then
+  if [ -d "$project/.clickthrough/bin" ]; then
+    echo "folder   -> NOTE: .clickthrough/bin/ is from another install and was left alone (the install never deletes)" >&2
+  fi
+  for settings in .claude/settings.json .claude/settings.local.json; do
+    if [ -f "$project/$settings" ] && grep -q 'ct-hook\.py' "$project/$settings"; then
+      echo "hook     -> NOTE: $settings runs the Clickthrough Stop hook from another install, left alone (the install never deletes); remove it to use skills only" >&2
+    fi
+  done
+  ignore="$project/.gitignore"
+  # Run evidence can hold screens with personal data and what the tests typed; clickthrough-tests/.env holds the
+  # test accounts the user writes; every install keeps a backup in .clickthrough-backups/.
+  # A line may end in CRLF, so match it with or without the CR.
+  for line in '.clickthrough/runs/' 'clickthrough-tests/.results/' 'clickthrough-tests/node_modules/' 'clickthrough-tests/.env' '.clickthrough-backups/'; do
+    if [ -f "$ignore" ] && grep -qxF -e "$line" -e "$line"$'\r' "$ignore"; then
+      echo "ignore   -> .gitignore already has $line"
+    else
+      if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
+      printf '# Clickthrough\n%s\n' "$line" >> "$ignore"
+      echo "ignore   -> added $line to .gitignore"
+      touch_path .gitignore
+    fi
+  done
+  cat <<EOF
+
+Installed the five skills (skills only: no scripts, hooks or rules). Next:
+  1. Review the installed files. If you choose to publish them:
+       git add$touched
+     Sessions only see what is on the branch they start from: merge it
+     into your default branch (or start sessions on this branch).
+  2. Open a NEW session (skills load when a session starts) and ask:
+       "Check that the user journeys I care about work. Use ct-run."
+
+Nothing enforces these steps: the skills ask the agent to keep evidence and to report what it could not verify.
+EOF
+  exit 0
 fi
 
 enable_plugin() { # project settings that make Claude Code load the plugin

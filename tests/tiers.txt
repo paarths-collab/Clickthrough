@@ -49,6 +49,7 @@ fast test_responsive_demo
 fast test_run_cost
 fast test_skill_guidance
 fast test_skill_references
+fast test_skills_only_content
 fast test_support
 fast test_verify
 fast test_verify_installer
@@ -78,6 +79,7 @@ slow test_ct_hook_listed
 slow test_ct_import_session
 slow test_ct_imported_helpers
 slow test_ct_install
+slow test_ct_install_skills_only
 slow test_ct_install_v1
 slow test_ct_lifecycle
 slow test_ct_mcp
