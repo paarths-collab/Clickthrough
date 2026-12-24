@@ -937,6 +937,45 @@ class CommitListTest(unittest.TestCase):
                     self.commit(root)
                     self.assertEqual(self.install(root, *args)[1], [])
 
+    def test_an_install_into_a_folder_of_a_repository_lists_its_files(self):
+        # A new app in a monorepo: Git tracks a file at the top and none in the app's folder yet.
+        token = '-'.join(('sk', 'test', 'a1b2c3'))
+        for tracked in (False, True):
+            for args, mine in ((('claude', '--skills-only'), []), (('claude',), []), (('claude', '--with-mcp'), ['.mcp.json'])):
+                with self.subTest(args=args, tracked=tracked), tempfile.TemporaryDirectory() as tmp:
+                    top = self.project(tmp, ['a', 'packages/other/CLAUDE.md', *(['packages/app/src.js'] if tracked else [])])
+                    run(top, 'git', 'add', '-A')
+                    self.commit(top)
+                    root = top / 'packages/app'
+                    root.mkdir(parents=True, exist_ok=True)
+                    for name in mine:
+                        self.write(root, name, json.dumps({'mcpServers': {'x': {'command': 'x', 'env': {'KEY': token}}}}))
+                    for _ in range(2):
+                        out, names = self.install(root, *args)
+                        self.assertEqual(self.left_out(out), mine)
+                        self.assertIn('.gitignore', names)
+                    self.assertIn('packages/app/.claude/skills/ct-run/SKILL.md', self.staged(root, names))
+                    self.assertNotIn(token, run(root, 'git', 'diff', '--cached').stdout)
+                    left = run(root, 'git', 'ls-files', '--others', '--exclude-standard').stdout.splitlines()
+                    self.assertEqual(left, mine)
+                    self.commit(root)
+                    self.assertEqual(self.install(root, *args)[1], [])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read every folder')
+    def test_an_earlier_backup_that_cannot_be_read_does_not_stop_an_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.project(tmp)
+            self.install(root, 'claude', '--with-mcp')
+            backup = next(path for path in (root / '.clickthrough-backups').iterdir() if path.is_dir())
+            mode = backup.stat().st_mode & 0o777
+            backup.chmod(0)
+            try:
+                out, names = self.install(root, 'claude', '--with-mcp')
+            finally:
+                backup.chmod(mode)
+            self.assertEqual(self.left_out(out), ['.mcp.json'])   # it may have held a key: a person looks at it
+            self.assertIn('.gitignore', names)
+
     def test_the_backup_is_named_only_when_a_file_was_backed_up(self):
         for flags in ((), ('--skills-only',)):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:

@@ -508,6 +508,18 @@ def plan_codex(root):
     return new_text, None
 
 
+def project_had(folder, pack, name):
+    """Whether the shared client file `name` in `folder` (the project, or an earlier backup of it) holds more than an
+    install writes there. One that cannot be looked at counts, so a person checks the file."""
+    try:
+        os.stat(folder / name)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return not only_installed(folder, pack, name)
+
+
 def only_installed(root, pack, name):
     """Whether the shared client file `name` in the folder `root` holds nothing but what an install writes there, such
     as one an earlier install created and nobody has committed yet."""
@@ -681,14 +693,19 @@ def commit_list(root, owned, folders=(), shared=()):
     tops = sorted({*owned, *KEPT_PATHS, *folders, *(new for _, new in RENAMES)})
     owned, kept, shared = ({fold(name) for name in names} for names in (owned, KEPT_PATHS, shared))
 
-    def listed(*options):
-        magic = ':(literal,icase)' if fold is str.casefold else ':(literal)'
+    def git(*args):
         try:
-            out = subprocess.run(['git', '--no-literal-pathspecs', '-C', str(root), 'ls-files', '-z', *options, '--',
-                                  *(magic + top for top in tops)], capture_output=True)
+            out = subprocess.run(['git', '--no-literal-pathspecs', '-C', str(root), *args], capture_output=True)
         except OSError:   # no git here
             return None
-        return None if out.returncode else {n for n in os.fsdecode(out.stdout).split('\0') if n}
+        return None if out.returncode else os.fsdecode(out.stdout)
+
+    def listed(*options):
+        # From the top of the repository: below it Git finds no untracked file for a name given with icase alone.
+        prefix = git('rev-parse', '--show-prefix')
+        magic = ':(top,literal%s)%s' % (',icase' if fold is str.casefold else '', (prefix or '').rstrip('\n'))
+        out = git('ls-files', '-z', *options, '--', *(magic + top for top in tops))
+        return None if prefix is None or out is None else {n for n in out.split('\0') if n}
     new, changed = listed('--others', '--exclude-standard'), listed('--modified')   # a deleted file is modified too
     if new is None or changed is None:
         first = {fold(top.split('/')[0]) for top in tops}
@@ -971,7 +988,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
     # The client settings the project had before its first install: as they are now, or as an earlier install found them.
     versions = [root, *(root / '.clickthrough-backups').glob('*')]
     shared = [name for name in SHARED_FILES if name in paths
-              and any((folder / name).exists() and not only_installed(folder, pack, name) for folder in versions)]
+              and any(project_had(folder, pack, name) for folder in versions)]
     migrations = []
     for old, new in ([] if skills_only else RENAMES):
         old_present = (root / old).exists() or (root / old).is_symlink()
