@@ -528,7 +528,7 @@ def main():
         for pattern in args.redact_pattern:
             try:
                 re.compile(pattern)
-            except re.error as exc:
+            except (re.error, OverflowError, RecursionError) as exc:
                 print(f'Clickthrough: --redact-pattern is not a valid regular expression: {exc}', file=sys.stderr)
                 return 2
         if bool(args.source) == bool(args.from_browser_run):
@@ -1103,6 +1103,8 @@ def blurred_videos(folder, flow):
         relative = f'{fid}/{name}'
         if not isinstance(name, str) or Path(name).name != name or not intact(relative):
             return [], None, 'a video its timeline names is missing or does not match its hash'
+        if not name.lower().endswith(('.webm', '.mp4')):    # a log or a trace is never copied as a video
+            return [], None, 'its timeline names a file that is not a video'
         chosen.append((str(actor), relative))
     if not chosen:
         return [], None, 'its timeline names no video'
@@ -1236,8 +1238,8 @@ def export_browser_run(root, args):
 
     def journey(flow):
         """A journey by its id, or by its place in the run when the id has another shape (it may be a name)."""
-        return clean(flow.get('id', '?')) if args.include_raw else \
-            view.fact(flow.get('id'), 'id') or f'journey-{flows.index(flow) + 1}'
+        shown = None if 'id' in keys else clean(flow.get('id', '?')) if args.include_raw else view.fact(flow.get('id'), 'id')
+        return shown or f'journey-{flows.index(flow) + 1}'
 
     def actors(flow, names):
         """The actors of a step: as named with --include-raw, else by their place in the journey (actor-1)."""
@@ -1249,43 +1251,44 @@ def export_browser_run(root, args):
 
     counts = {}
     for flow in flows:
-        status = view(label(flow.get('status')), 'status')
+        status = view.field(flow, 'status', 'status', show=label)
         counts[status] = counts.get(status, 0) + 1
-    status = view(label(report.get('status')), 'status')
+    status = view.field(report, 'status', 'status', show=label)
     lines = [f'# Clickthrough browser check: {status}', '',
              'Configured browser checks only. This is not a whole-product readiness verdict.', '',
-             f'- Status: {status}', f'- Mode: {view(report.get("mode", "unknown"), "status")}',
-             f'- Recorded: {view(report.get("recorded_at", "unknown"), "timestamp")}',
-             f'- Journeys: {len(flows)} checked of {view(report.get("configured_flows", len(flows)), "number")} configured ('
+             f'- Status: {status}', f'- Mode: {view.field(report, "mode", "status", "unknown")}',
+             f'- Recorded: {view.field(report, "recorded_at", "timestamp", "unknown")}',
+             f'- Journeys: {len(flows)} checked of {view.field(report, "configured_flows", "number", len(flows))} configured ('
              + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
     if report.get('error'):
-        lines.append(f'- Run error: {view(report["error"])}')
+        lines.append(f'- Run error: {view.field(report, "error")}')
     withheld, copies = 0, []
     for flow in flows:
         own = routes(flow.get('steps'))
-        lines += ['', f'## {journey(flow)} · {view(flow.get("title", ""), keep=own)}: '
-                      f'{view(label(flow.get("status")), "status")}', '']
-        lines.append(f'Error: {view(flow["error"], keep=own)}' if flow.get('error') else
-                     ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
+        lines += ['', f'## {journey(flow)} · {view.field(flow, "title", default="", keep=own)}: '
+                      f'{view.field(flow, "status", "status", show=label)}', '']
+        lines.append(f'Error: {view.field(flow, "error", keep=own)}' if flow.get('error') else
+                     'All configured assertions passed.' if flow.get('status') == 'pass' and 'status' not in keys else
+                     'No error text was recorded.')
         if flow.get('warnings'):
-            lines += ['', 'Warnings:'] + [f'- {view(w, keep=own)}' for w in flow['warnings']]
+            lines += ['', 'Warnings:'] + [f'- {view.field({"warnings": w}, "warnings", keep=own)}' for w in flow['warnings']]
         steps = [masked(s) for s in flow.get('steps') or []]
         log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
         if steps:
             lines += ['', 'Steps:']
         for number, step in enumerate(steps, 1):
             entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
-            who = f'[{actors(flow, entry["actor"])}] ' if entry.get('actor') else ''
-            tail = (f' ({view(entry["status"], "status")})' if entry.get('status') else '') \
-                + (f' **{view(entry["flag"], "status")}**' if entry.get('flag') else '')
+            who = f'[{actors(flow, entry["actor"])}] ' if entry.get('actor') and 'actor' not in keys else ''
+            tail = (f' ({view.field(entry, "status", "status")})' if entry.get('status') else '') \
+                + (f' **{view.field(entry, "flag", "status")}**' if entry.get('flag') else '')
             name = clean(describe_step(step), paths=False) if args.include_raw else view.step(step)
             lines.append(f'{number}. {who}{name}{tail}')
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
             lines += ['', 'Accessibility (axe-core covers only part of accessibility):']
-            lines += [f'- Step {view(a.get("step"), "number")}: {view(a.get("violations"), "number")} violation(s), '
-                      f'{view(a.get("failing"), "number")} at or above {view(a.get("impact_threshold"), "status")} '
-                      f'(axe-core {view(a.get("axe_version"), "version")})' for a in checks]
+            lines += [f'- Step {view.field(a, "step", "number")}: {view.field(a, "violations", "number")} violation(s), '
+                      f'{view.field(a, "failing", "number")} at or above {view.field(a, "impact_threshold", "status")} '
+                      f'(axe-core {view.field(a, "axe_version", "version")})' for a in checks]
         names = list(flow.get('artifacts') or {})
         if video_dir is not None:
             videos, timeline_name, reason = blurred_videos(folder, flow)
@@ -1319,10 +1322,10 @@ def export_browser_run(root, args):
     if changes:
         lines += ['', '## Changes since the compared run', '']
         by_id = {str(flow.get('id')): journey(flow) for flow in flows}
-        lines += [f'- {by_id.get(str(c.get("id"))) or view(c.get("id"), "id")}: {view(c.get("before"), "status")} → '
-                  f'{view(c.get("after"), "status")}' for c in changes]
+        lines += [f'- {by_id.get(str(c.get("id"))) or view.field(c, "id", "id")}: {view.field(c, "before", "status")} → '
+                  f'{view.field(c, "after", "status")}' for c in changes]
         if report.get('comparison_note'):
-            lines += ['', view(report['comparison_note'])]
+            lines += ['', view.field(report, 'comparison_note')]
     lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
               + ('text typed into the page is shown as <entered text>. This copy holds raw text, masked by pattern '
                  'only: masking is not complete, so a person must read all of it before it is shared.' if args.include_raw else

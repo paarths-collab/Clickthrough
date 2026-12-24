@@ -1060,7 +1060,7 @@ The copy of a JSON or JSON Lines file keeps its structure, the field names of
 known formats, statuses, counts, timings, timestamps, hashes, ids, methods and
 path templates; every other value becomes `[raw text left out; rerun with
 --include-raw]` and every other field name `[name N left out]`. The copy of a text file
-gives its name, sha256 and number of lines only. It copies only `.json`,
+gives its name, sha256 and number of lines and characters only. It copies only `.json`,
 `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces and
 report pages stay private. It never overwrites an existing file. The values of
 fields named with `--redact-key`, and values that match a `--redact-pattern`,

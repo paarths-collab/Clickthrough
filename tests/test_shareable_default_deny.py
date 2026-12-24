@@ -231,6 +231,8 @@ class FileExportTest(unittest.TestCase, Leaks):
             self.assertEqual(result.stdout, '')
             self.assertRegex(result.stderr, r'\AClickthrough: --redact-pattern is not a valid regular expression: .+\n\Z')
             self.assertFalse((self.root / 'bad.md').exists())
+        result = run(self.root, 'run.log', '--out', 'bad.md', '--redact-pattern', 'a{99999999999}')
+        self.assertEqual((result.returncode, result.stderr.count('\n')), (2, 1), result.stderr)
 
     def test_the_callers_own_keys_and_patterns_leave_facts_out(self):
         text, _ = self.export('result.json', 'own.json', '--redact-key', 'Exit_Code', '--redact-pattern', 'F0+1')
@@ -337,6 +339,21 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
         self.assertIn('1. [actor-1] goto (a path) (done)\n', text)
         self.assertIn('2. [actor-1] fill (an element) (done)\n', text)
 
+    def test_the_callers_own_keys_reach_every_field_of_the_run(self):
+        shown = {'recorded_at': '2026-01-02', 'mode': 'Mode: local', 'configured_flows': 'of 2 configured', 'axe_version': '4.10.2',
+                 'violations': '2 violation', 'impact_threshold': 'serious', 'flag': 'browser clock only', 'actor': '[actor-1]',
+                 'before': 'not_run', 'id': 'F001', 'status': '(failed)'}
+        plain, _ = self.export()
+        for extra in ((), ('--include-raw',)):
+            for name, fact in shown.items():
+                with self.subTest(name=name, extra=extra):
+                    self.assertIn(fact, plain)
+                    text, _ = self.export('--redact-key', name.upper(), *extra, out=f'{name}{len(extra)}.md')
+                    self.assertNotIn(fact, text)
+        text, _ = self.export('--redact-key', 'status', '--redact-key', 'before', '--redact-key', 'after', out='all.md')
+        for word in ('pass', 'fail'):
+            self.assertNotRegex(text, rf'\b{word}(?:ed)?\b')
+
     def test_include_raw_puts_the_text_back_redacted(self):
         text, printed = self.export('--include-raw')
         self.assertIn(BENIGN, text)
@@ -395,6 +412,23 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
         self.assertIn('video-jane.webm', shared)
         self.assertIn(BENIGN, shared)
         self.assertNotIn(V['possessive'], shared)
+
+    def test_only_a_video_is_copied_as_a_blurred_video(self):
+        for number, name in enumerate(('log.txt', 'trace.zip', 'video-user.' + V['js'])):
+            with self.subTest(name):
+                self.with_video()
+                folder = self.root / self.folder / 'F001'
+                (folder / name).write_text('password ' + V['possessive'])
+                timeline = json.loads((folder / 'timeline.json').read_text())
+                timeline['videos'] = {'jane': name}
+                (folder / 'timeline.json').write_text(json.dumps(timeline))
+                self.edit(lambda summary: summary['flows'][0]['artifacts'].update(
+                    {f'F001/{p.name}': hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir()}))
+                text, printed = self.export('--include-blurred-video', out=f'video{number}.md')
+                self.assertIn('Video withheld: its timeline names a file that is not a video.', text)
+                self.assertEqual(printed['blurred_videos'], [])
+                self.assertFalse((self.root / f'video{number}-videos').exists())
+                self.assertNotIn(V['js'].lower(), (text + json.dumps(printed)).lower())
 
     def test_a_missing_video_is_not_named(self):
         self.with_video()

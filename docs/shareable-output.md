@@ -63,7 +63,8 @@ knows cannot leak from there.
 
 Fields you name with `--redact-key` and values that match a `--redact-pattern`
 are left out as well, a URL also when the pattern matches only its path
-template. A pattern that is not a valid regular expression ends the command with
+template. With `--include-raw`, a step of a browser run is one line of text: use
+`--redact-pattern` for what it shows. A pattern that is not a valid regular expression ends the command with
 exit code 2, and nothing is written. The command prints how many values it left
 out (`raw_text`).
 
