@@ -45,7 +45,9 @@ python3 .clickthrough/bin/ct.py recheck
 ```
 
 `doctor` is the first-run check. It needs only Python, so it still answers
-when PyYAML or the install is missing. It prints JSON with a `checks` list,
+when PyYAML or the install is missing. Under a Python older than 3.11 every
+`ct.py` command, `doctor` included, prints one sentence that names the version
+it needs and exits 2. Otherwise `doctor` prints JSON with a `checks` list,
 each entry `{id, ok, required, detail, fix}`, where `fix` is the command or
 sentence that puts a failing check right:
 
@@ -1028,7 +1030,7 @@ runners, so read each tool's row.
 | `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
 | `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
 | `ct.py export` | done | bad input or refused | PyYAML missing | |
-| `ct.py doctor` | every required check passed | a required check failed | | |
+| `ct.py doctor` | every required check passed | a required check failed | Python is older than 3.11 | |
 | `ct.py check` (quick check) | every journey passed | a journey failed (observed) | a step could not run (not checked), or a setup error | |
 | `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
 | `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |

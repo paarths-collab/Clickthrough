@@ -7,6 +7,11 @@ a receipt for a walk an agent did with its own tools; it executes nothing.
 import os
 import sys
 
+if tuple(sys.version_info)[:2] < (3, 11):  # before ct_core.py is imported: an older Python cannot read its patterns
+    print('Clickthrough needs Python 3.11 or newer, and this is Python %s (%s): install a newer one, then run this '
+          'command with it.' % ('.'.join(str(part) for part in tuple(sys.version_info)[:3]), sys.executable), file=sys.stderr)
+    sys.exit(2)
+
 
 def _no_bytecode_in_project(argv):
     """Keep this process from writing compiled bytecode into the project. An inherited PYTHONPYCACHEPREFIX (or

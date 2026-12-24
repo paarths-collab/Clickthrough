@@ -1,8 +1,10 @@
 """`ct.py doctor` is the first command a new user runs: it must report, never crash."""
+import ast
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -136,16 +138,36 @@ class DoctorTest(unittest.TestCase):
                 self.assertIn('pip install', out.stderr)
                 self.assertNotIn('Traceback', out.stderr)
 
-    def test_old_python_fails_the_python_check(self):
+    def assert_told_which_python_it_needs(self, out, version):
+        self.assertEqual((out.returncode, out.stdout), (2, ''), out.stderr)
+        self.assertEqual(len(out.stderr.splitlines()), 1, out.stderr)
+        self.assertIn('needs Python 3.11 or newer', out.stderr)
+        self.assertIn(version, out.stderr)
+
+    def test_old_python_is_told_which_python_it_needs(self):
+        # An older Python cannot compile ct_core.py's patterns, so ct.py must say so before it imports that file.
+        no_core = ('import sys\n'
+                   'class NoCore:\n'
+                   '    def find_spec(self, name, path=None, target=None):\n'
+                   '        if name == "ct_core":\n'
+                   '            raise RuntimeError("ct_core was imported")\n'
+                   'sys.meta_path.insert(0, NoCore())\n')
         with tempfile.TemporaryDirectory() as tmp:
             self.installed(tmp)
-            out = ct(tmp, 'doctor', setup=OLD_PYTHON)
-            self.assertEqual(out.returncode, 1, out.stderr)
-            check = checks(out)['python']
-            self.assertFalse(check['ok'])
-            self.assertIn('3.9', check['detail'])
-            self.assertIn('3.11', check['fix'])
-            self.assertIn('3.11', json.loads(out.stdout)['next_action'])
+            for command in ('doctor', 'status', '--help'):
+                with self.subTest(command=command):
+                    self.assert_told_which_python_it_needs(ct(tmp, command, setup=no_core + OLD_PYTHON), '3.9.6')
+            # An older Python reads the whole file before it runs the check, so all of it must parse there.
+            ast.parse(Path(CT).read_text(encoding='utf-8'), feature_version=(3, 9))
+            for name in ('/usr/bin/python3', 'python3.10', 'python3.9'):   # the real thing, where one is installed
+                found = shutil.which(name)
+                version = found and subprocess.run([found, '-c', 'import sys; print("%d.%d.%d" % sys.version_info[:3])'],
+                                                   text=True, capture_output=True).stdout.strip()
+                if version and tuple(map(int, version.split('.')))[:2] < (3, 11):
+                    with self.subTest(python=version):
+                        out = subprocess.run([found, '.clickthrough/bin/ct.py', 'doctor'], cwd=tmp, text=True,
+                                             capture_output=True)
+                        self.assert_told_which_python_it_needs(out, version)
 
     def test_no_install_names_the_installer(self):
         with tempfile.TemporaryDirectory() as tmp:
