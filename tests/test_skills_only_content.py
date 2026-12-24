@@ -137,6 +137,31 @@ class SkillFilesTest(unittest.TestCase):
         self.assertGreater(found, 0)
 
 
+class StandaloneTest(unittest.TestCase):
+    """A skill used on its own has no run folder, so it cannot be told to save there."""
+
+    def test_a_standalone_map_or_inventory_stays_in_chat(self):
+        discover = flat(read('ct-discover'))
+        for words in ('Return the map in chat and write no files', 'applies only when `ct-run` called this skill',
+                      'In a run save it as `.clickthrough/map.md`', 'For a standalone map give both in chat instead',
+                      'outside the checkout when there is no run', 'For a standalone map, end with the gaps in chat'):
+            self.assertIn(words, discover)
+        catalog = flat(read('ct-catalog'))
+        for words in ('return proposals in chat, write no files and stop',
+                      'During `ct-run` save them in `.clickthrough/map.md` under their part',
+                      'For a standalone inventory give the counts in chat', 'With no map, trace that area in the source'):
+            self.assertIn(words, catalog)
+
+    def test_every_write_into_the_run_folder_is_limited_to_a_run(self):
+        # The sentence that saves a file names the run, so a standalone request does not follow it.
+        for name, saved in (('ct-discover', ('`.clickthrough/map.md`, keep', '`entry-points.md`', '`discovery.md`')),
+                            ('ct-catalog', ('save them in `.clickthrough/map.md`',))):
+            for item in saved:
+                with self.subTest(name=name, file=item):
+                    text = flat(read(name))
+                    sentence = text[:text.index(item)].rsplit('. ', 1)[-1]
+                    self.assertRegex(sentence, r'^(In a run|During `ct-run`)')
+
 class RunReportTest(unittest.TestCase):
     def test_default_routing_covers_pack_with_explicit_opt_ins(self):
         run = read('ct-run')
