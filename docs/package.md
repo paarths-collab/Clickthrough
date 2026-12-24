@@ -59,7 +59,7 @@ stderr that untracked files cannot be told apart there.
 
 | Command | Runs |
 |---|---|
-| `clickthrough init [MODE [PROJECT]] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]` | `scripts/ct-install.py`, the path `install.sh` takes; MODE is `claude`, `codex`, `cursor`, `both` or `plugin` (default `both`), PROJECT defaults to the current folder |
+| `clickthrough init [MODE [PROJECT]] [--skills-only] [--v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]` | `scripts/ct-install.py`, as with `install.sh`. For engine installs MODE is `claude`, `codex`, `cursor`, `both` or `plugin` (default `both`). PROJECT defaults to the current folder |
 | `clickthrough mcp [--project DIR]` | the MCP server over stdio (`scripts/ct-mcp.py`, [MCP server](mcp.md); read-only unless `.clickthrough/mcp.yaml` turns on more, [one-mcp.md](one-mcp.md)) |
 | `clickthrough doctor` | `ct.py doctor` for the project in the current folder |
 | `clickthrough check ...` | the readiness gate, `scripts/ct-check.py` |
@@ -68,9 +68,17 @@ stderr that untracked files cannot be told apart there.
 | `clickthrough <tool> ...` | the matching tool script, `ct-<tool>.py`: `clickthrough history`, `clickthrough risk`, `clickthrough watch` and every other tool |
 | `clickthrough version` | the package version |
 
-`clickthrough init` accepts only `--with-hook`, `--with-mcp` and
-`--agents LIST` as options (`--agents` registers `clickthrough mcp` for each
-client named, [one-mcp.md](one-mcp.md)); any other option is refused with its usage before anything is written.
+`clickthrough init claude . --skills-only` copies all 20 Markdown skills and
+the report template and adds private paths to `.gitignore`. It accepts
+[12 clients](skills-only-integrations.md) or `both` and cannot be combined with other
+options. Without a client name it installs the Claude Code and Codex folders. The package still needs Python and its dependencies to install.
+The project needs no Clickthrough runtime. All 20 skills come from
+[`v1/skills-only/`](../v1/skills-only/), including complaint reproduction
+and independent review. Use `ct-run` to begin.
+
+Use `--v1` for the preview engine or omit both flags for the full pack.
+Engine installs also support `--with-hook`, `--with-mcp` and `--agents LIST`
+where applicable. See [MCP clients](one-mcp.md).
 `clickthrough help` lists every tool. Each command takes the options of the
 script it runs, and runs it with the Python that runs `clickthrough`.
 
@@ -78,8 +86,8 @@ script it runs, and runs it with the Python that runs `clickthrough`.
 mode, and has the same safety rules: it backs up the paths it replaces,
 restores them if a step fails, and refuses to write through a symlink (a
 `.clickthrough/bin` or `.claude/skills` that links elsewhere stops the install
-before any change). The installed project then works without the package: its
-tools are in `.clickthrough/bin/`, as after `install.sh`.
+before any change to that path). Only engine and full installs put tools
+in `.clickthrough/bin/`.
 
 ## MCP clients
 

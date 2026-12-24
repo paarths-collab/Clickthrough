@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
 # Folders renamed when the product became Clickthrough: (old, new).
@@ -191,14 +192,44 @@ def interrupts_held():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--v1 | --skills-only] [--with-hook] '
-         '[--with-mcp] [--agents=claude,codex,cursor]')
+SKILL_ROOTS = {
+    'vscode': '.github/skills',
+    'cursor': '.agents/skills',
+    'antigravity': '.agents/skills',
+    'devin': '.devin/skills',
+    'junie': '.junie/skills',
+    'kiro': '.kiro/skills',
+    'zed': '.agents/skills',
+    'visual-studio': '.github/skills',
+    'claude': '.claude/skills',
+    'codex': '.agents/skills',
+    'hermes': '.hermes/skills',
+    'opencode': '.opencode/skills',
+}
+
+
+def skill_destinations(target):
+    if target == 'both':
+        return [SKILL_ROOTS['claude'], SKILL_ROOTS['codex']]
+    return [] if target == 'plugin' else [SKILL_ROOTS[target]]
+
+
+USAGE = ('usage: install.sh TARGET EXISTING_PROJECT [--v1 | --skills-only] [--with-hook] '
+         '[--with-mcp] [--agents=claude,codex,cursor]\n'
+         'Targets: claude, codex, cursor, both, plugin (engine only). With --skills-only: '
+         + ', '.join(SKILL_ROOTS) + ', both')
 FLAGS = ('--with-hook', '--with-mcp', '--v1', '--skills-only')
 # --v1: the lightweight preview install (docs/listed-flows.md). Every script is still installed, because the
 # runner, gate and hook load each other; only these five skills (short versions under v1/skills/) and the
 # listed-scope Stop hook differ.
 V1_SKILLS = ('ct-run', 'ct-flows', 'ct-test', 'ct-ready-check', 'ct-fix')
-# --skills-only: the same five skills, as skill files only (v1/skills-only/): no scripts, rules, hook or MCP entry.
+# One allowlist for the Markdown edition, independent of the five-skill engine preview.
+MARKDOWN_SKILLS = ('ct-ai', 'ct-cases', 'ct-catalog', 'ct-code', 'ct-discover', 'ct-env', 'ct-evaluate',
+                   'ct-fix', 'ct-flows', 'ct-parallel', 'ct-patterns', 'ct-preflight', 'ct-ready-check',
+                   'ct-repro', 'ct-review', 'ct-run', 'ct-score', 'ct-security', 'ct-setup', 'ct-test')
+MARKDOWN_FILES = tuple(name + '/SKILL.md' for name in MARKDOWN_SKILLS) + ('ct-run/report-template.md',)
+PRIVATE_PATHS = ('.clickthrough/runs/', 'clickthrough-tests/.results/', 'clickthrough-tests/node_modules/',
+                 'clickthrough-tests/.env', '.clickthrough-backups/')
 V1_HOOK_EXAMPLE = 'hooks/claude-code-stop-hook.listed.example.json'
 MIN_PYTHON = (3, 11)
 AGENTS = ('claude', 'codex', 'cursor')
@@ -255,13 +286,14 @@ def main():
     target, destination = positional
     root = Path(destination).resolve()
     pack = Path(__file__).resolve().parent.parent
-    if target not in ('claude', 'codex', 'cursor', 'both', 'plugin') or not root.is_dir():
-        raise ValueError(USAGE)
     skills_only = '--skills-only' in flags
+    if not root.is_dir() or (target not in ('claude', 'codex', 'cursor', 'both', 'plugin')
+                             and not (skills_only and target in SKILL_ROOTS)):
+        raise ValueError(USAGE)
     if skills_only:
         others = [f for f in flags if f != '--skills-only'] + (['--agents'] if agent_values else [])
         if target == 'plugin':
-            raise ValueError('--skills-only copies the five skills into the project; plugin mode copies none. Use claude, '
+            raise ValueError('--skills-only copies the Markdown skills into the project; plugin mode copies none. Use claude, '
                              'codex, cursor or both mode with --skills-only. No files changed')
         if others:
             raise ValueError('--skills-only installs the skill files and nothing else, so it cannot be combined with %s. '
@@ -290,9 +322,9 @@ def main():
 
 
 def skill_folders(pack, v1=False, skills_only=False):
-    """The skill folders this install copies: every skill, or the five of --v1 or --skills-only."""
+    """The skill folders managed by the selected edition."""
     if skills_only:
-        return [pack / 'v1' / 'skills-only' / name for name in V1_SKILLS]
+        return [pack / 'v1' / 'skills-only' / name for name in MARKDOWN_SKILLS]
     if v1:
         return [pack / 'v1' / 'skills' / name for name in V1_SKILLS]
     return [skill for skill in (pack / 'skills').iterdir() if skill.is_dir()]
@@ -511,12 +543,68 @@ def migrate_registry_paths(root, registry, renamed):
         return changes
 
 
+def check_private_paths(root):
+    """Check the Git index and effective ignores before copying even the first backup."""
+    if not any(os.path.lexists(p / '.git') for p in (root, *root.parents)):
+        return  # A plain directory still gets .gitignore for a future git init.
+    # A sparse checkout can omit the tracked file. Creating an empty replacement
+    # would silently discard existing project exclusions when staged.
+    if not (root / '.gitignore').exists():
+        tracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--cached', '-z', '--', '.gitignore'],
+                                 capture_output=True)
+        if tracked.returncode:
+            raise ValueError('Git could not check .gitignore. No files changed')
+        if tracked.stdout:
+            raise ValueError('Tracked .gitignore is missing from the working tree. Include it in your checkout '
+                             'or review its deletion before installing. No files changed')
+    # Supply the planned rules at Git's lowest precedence, so a conflicting project
+    # exception (including one in a nested .gitignore) wins and stops the install.
+    # **/ also covers installing into a subdirectory of a monorepo.
+    with tempfile.NamedTemporaryFile() as excludes:
+        excludes.write(''.join('**/%s\n' % p for p in PRIVATE_PATHS).encode())
+        excludes.flush()
+        git = ['git', '-C', str(root), '-c', 'core.excludesFile=' + excludes.name]
+        files = subprocess.run(git + ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
+                                      *(p.rstrip('/') for p in PRIVATE_PATHS)], capture_output=True)
+        ignored = subprocess.run(git + ['check-ignore', '--no-index', '-z', '--stdin'],
+                                 input='\0'.join(PRIVATE_PATHS).encode() + b'\0', capture_output=True)
+    if files.returncode or ignored.returncode not in (0, 1):
+        raise ValueError('Git could not check private Clickthrough paths. Check the repository and rerun. No files changed')
+    listed = files.stdout.split(b'\0')
+    hidden = set(ignored.stdout.split(b'\0'))
+    visible = [p for p in PRIVATE_PATHS if p.encode() not in hidden or any(
+        f == p.rstrip('/').encode() or f.startswith((p.rstrip('/') + '/').encode()) for f in listed)]
+    if files.stdout or visible:
+        raise ValueError('Git tracks or explicitly unignores private Clickthrough files under %s. '
+                         'Review the index and ignore rules before installing. No files changed' % ', '.join(visible))
+
+
+def protect_backup(root, backup):
+    """Keep backups private even before installation and after a rollback of the root .gitignore."""
+    guard = backup.parent / '.gitignore'
+    if not os.path.lexists(guard):
+        with guard.open('x', encoding='utf-8') as stream:
+            stream.write('*\n')
+    if any(os.path.lexists(p / '.git') for p in (root, *root.parents)):
+        check = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', '--no-index', '--',
+                                backup.relative_to(root).as_posix() + '/'], capture_output=True)
+        if check.returncode:
+            raise ValueError('Git does not ignore the backup directory. Review .clickthrough-backups/.gitignore')
+    elif not guard.is_file() or guard.read_bytes().strip() != b'*':
+        raise ValueError('cannot verify custom backup ignore rules outside Git')
+
+
 def run_transaction(pack, target, root, v1=False, skills_only=False):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
     # install.sh copies through this script (put), with the interpreter running it now.
     env = {k: v for k, v in os.environ.items() if k not in ('CT_INSTALL_V1', 'CT_INSTALL_SKILLS_ONLY')}
-    env.update(CT_INSTALL_PYTHON=sys.executable, **({'CT_INSTALL_V1': '1'} if v1 else {}),
-               **({'CT_INSTALL_SKILLS_ONLY': '1'} if skills_only else {}))
+    env.update(CT_INSTALL_PYTHON=sys.executable)
+    if v1:
+        env['CT_INSTALL_V1'] = '1'
+    if skills_only:
+        env.update(CT_INSTALL_SKILLS_ONLY='1', CT_INSTALL_PRIVATE_PATHS='\n'.join(PRIVATE_PATHS),
+                   CT_INSTALL_SKILL_ROOTS='\n'.join(skill_destinations(target)),
+                   CT_INSTALL_SKILL_FILES='\n'.join(MARKDOWN_FILES))
     process = subprocess.Popen(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'],
                                start_new_session=True, env=env)
     try:
@@ -565,11 +653,10 @@ def check_destinations(root, pack, target, rule_files, v1=False, skills_only=Fal
 
     Sweep N03: cp, mkdir -p and >> follow links, so a link at bin/<tool>.py, sandbox/, a skill file or any
     folder above them would make the install overwrite files outside the project."""
-    names = ['.gitignore', '.gitignore.ct-tmp', '.clickthrough-backups'] if skills_only else list(WRITTEN_PATHS)
+    names = ['.gitignore', '.gitignore.ct-tmp', '.clickthrough-backups/.gitignore'] if skills_only else list(WRITTEN_PATHS)
     trees = [] if skills_only else list(WRITTEN_TREES)
-    for mode, directory in [('claude', '.claude/skills'), ('codex', '.agents/skills')]:
-        if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            trees.extend('%s/%s' % (directory, skill.name) for skill in skill_folders(pack, v1, skills_only))
+    for directory in skill_destinations(target):
+        trees.extend('%s/%s' % (directory, skill.name) for skill in skill_folders(pack, v1, skills_only))
     names.extend(name + '.ct-tmp' for name in rule_files)
     names.extend(trees)
     # A folder from before the rename becomes the new one: its contents are written too.
@@ -697,16 +784,29 @@ def put(project, destination, sources):
         os.close(top)
 
 
+def markdown_sources(pack):
+    """Check the complete pack before writing. Never copy neighboring local files."""
+    folder = pack / 'v1' / 'skills-only'
+    sources = {}
+    for name in MARKDOWN_FILES:
+        path = folder / name
+        if (path.is_symlink() or path.parent.is_symlink() or folder.is_symlink()
+                or folder.parent.is_symlink() or not path.is_file() or not path.stat().st_size):
+            raise ValueError('missing, empty or linked skill file: %s. No files changed' % name)
+        sources[name] = path
+    return sources
+
+
 def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=False, skills_only=False):
     paths = ['.gitignore'] if skills_only else [
         '.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
         '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
     rules = []
-    for mode, directory, rule in [('claude', '.claude/skills', 'CLAUDE.md'), ('codex', '.agents/skills', 'AGENTS.md')]:
-        if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            if not skills_only:
-                rules.append(rule)
-            paths.extend(str(Path(directory) / skill.name) for skill in skill_folders(pack, v1, skills_only))
+    destinations = skill_destinations(target)
+    for directory in destinations:
+        if not skills_only:
+            rules.append('CLAUDE.md' if directory == SKILL_ROOTS['claude'] else 'AGENTS.md')
+        paths.extend(str(Path(directory) / skill.name) for skill in skill_folders(pack, v1, skills_only))
     if target == 'plugin':
         rules.append('CLAUDE.md')
     if target == 'plugin' or with_hook:
@@ -722,6 +822,9 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
         if any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
             raise ValueError(f'refusing symlink in managed path: {name}. No files changed')
     check_destinations(root, pack, target, rule_files, v1, skills_only)
+    if skills_only:
+        sources = markdown_sources(pack)
+        check_private_paths(root)
     for name in rule_files:
         path = root / name
         if not path.exists():
@@ -767,6 +870,8 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
     backed_up = False
     try:
         backup.mkdir(parents=True, mode=0o700)
+        if skills_only:
+            protect_backup(root, backup)
         for name in paths:
             src, dst = root / name, backup / name
             if src.exists():
@@ -789,6 +894,16 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
                 staged.write_text(text, encoding='utf-8')
                 put(str(root), AGENT_FILES[agent], [str(staged)])
                 staged.unlink()
+        if skills_only:
+            # Stay inside the rollback boundary. One interpreter handles both clients.
+            for directory in destinations:
+                for name, source in sources.items():
+                    put(str(root), directory + '/' + name, [str(source)])
+                extras = sorted(p.name for p in (root / directory).glob('ct-*')
+                                if p.name not in MARKDOWN_SKILLS and p.is_dir())
+                if extras:
+                    print('skills   -> NOTE: extra skills in %s may be from another install. Left alone '
+                          '(the install never deletes): %s' % (directory, ' '.join(extras)), file=sys.stderr)
         if run_transaction(pack, target, root, v1, skills_only):
             raise ValueError('installer step failed')
     except BaseException as exc:

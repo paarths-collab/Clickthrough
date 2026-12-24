@@ -9,7 +9,7 @@
 #                                         the clickthrough plugin (see the note below)
 #
 # Options, after the project path (--with-hook and --with-mcp: claude, both and plugin modes only):
-#   --skills-only (claude, codex, cursor, both) the five v1 skills as skill files and
+#   --skills-only (12 clients, see docs/skills-only-integrations.md) all 20 v1 skills as Markdown files and
 #                 nothing else (v1/skills-only/): no scripts, rules, hook or MCP entry,
 #                 and no Python version check. .gitignore gets the run folder, the
 #                 tests' .results/, node_modules/ and .env, and .clickthrough-backups/.
@@ -49,7 +49,9 @@ fi
 [ $# -eq 3 ] && [ "$3" = "--transaction" ] || usage
 set -- "$1" "$2"
 target="$1"
-case "$target" in claude|codex|cursor|both|plugin) ;; *) usage ;; esac
+if [ "${CT_INSTALL_SKILLS_ONLY:-}" != 1 ]; then
+  case "$target" in claude|codex|cursor|both|plugin) ;; *) usage ;; esac
+fi
 if [ ! -d "$2" ]; then
   echo "Project folder not found: $2" >&2
   exit 1
@@ -120,16 +122,61 @@ keep_tools() {
   fi
 }
 
+# An ignored parent must be re-included for Git to descend into it. Keep all
+# of its children ignored except the specific directories and files we ship.
+local_skills_only=0
+keep_skill_files() {
+  local dir="$1" ignore="$project/.gitignore" hidden path
+  shift
+  git -C "$project" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  if hidden=$(git -C "$project" check-ignore --no-index -- "$dir" "$dir/skills" "$@"); then
+    # A previously hidden .gitignore can expose settings or hide managed
+    # files when we reopen a parent. Preserve the user's rules in that case.
+    for path in "$dir" "$dir/skills" "$@"; do
+      if [ -d "$project/$path" ] && { [ -e "$project/$path/.gitignore" ] || [ -L "$project/$path/.gitignore" ]; }; then
+        echo "ignore   -> WARNING: nested .gitignore in $path/. Keeping the local install and existing skill ignore rules. Review them before sharing." >&2
+        local_skills_only=1
+        return 0
+      fi
+    done
+    if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
+    {
+      printf '# Clickthrough skills\n'
+      while IFS= read -r path; do
+        if [ -d "$project/$path" ]; then
+          printf '!/%s/\n/%s/*\n' "$path" "$path"
+        else
+          printf '!/%s\n' "$path"
+        fi
+      done <<< "$hidden"
+    } >> "$ignore"
+    if git -C "$project" check-ignore --no-index -- "$@" >/dev/null; then
+      echo "ignore   -> Git still hides Clickthrough files in $dir/ after adding exceptions" >&2
+      return 1
+    elif [ "$?" -ne 1 ]; then
+      return 1
+    fi
+    touch_path .gitignore
+    echo "ignore   -> .gitignore hid $dir/ skill files; added exceptions for the Clickthrough files only"
+  elif [ "$?" -ne 1 ]; then
+    return 1
+  fi
+}
+
 install_skills() { # $1 = skills folder inside the project
   local dest="$project/$1"
   # Each skill folder is merged into $1/<skill>/, as cp -R would.
   if [ "${CT_INSTALL_SKILLS_ONLY:-}" = 1 ]; then
-    put "$1/" "$pack"/v1/skills-only/ct-run/ "$pack"/v1/skills-only/ct-flows/ "$pack"/v1/skills-only/ct-test/ "$pack"/v1/skills-only/ct-ready-check/ "$pack"/v1/skills-only/ct-fix/
-    echo "skills   -> $1/ (skills only: ct-run ct-flows ct-test ct-ready-check ct-fix)"
-    others=$(cd "$dest" && ls -d ct-*/ 2>/dev/null | grep -vxE 'ct-(run|flows|test|ready-check|fix)/' | tr '\n' ' ' || true)
-    if [ -n "$others" ]; then
-      echo "skills   -> NOTE: skills from another install are still in $1/: $others- they come from another install and were left alone (the install never deletes)" >&2
-    fi
+    local file
+    local -a managed=()
+    # ct-install.py already copied the allowlisted files inside its transaction.
+    while IFS= read -r file; do
+      if [[ "$file" == */SKILL.md ]]; then managed+=("$1/${file%/*}"); fi
+      managed+=("$1/$file")
+      touch_path "$1/$file"
+    done <<< "$CT_INSTALL_SKILL_FILES"
+    keep_skill_files "${1%%/*}" "${managed[@]}"
+    echo "skills   -> $1/ (20 Markdown skills and one report template)"
   elif [ "${CT_INSTALL_V1:-}" = 1 ]; then
     put "$1/" "$pack"/v1/skills/ct-run/ "$pack"/v1/skills/ct-flows/ "$pack"/v1/skills/ct-test/ "$pack"/v1/skills/ct-ready-check/ "$pack"/v1/skills/ct-fix/
     echo "skills   -> $1/ (v1: ct-run ct-flows ct-test ct-ready-check ct-fix)"
@@ -146,8 +193,10 @@ install_skills() { # $1 = skills folder inside the project
   if [ -n "$old" ]; then
     echo "skills   -> WARNING: old skills from before the rename are still in $1/: $old- delete them so they do not load twice" >&2
   fi
-  touch_path "$1"
-  keep_tracked "${1%%/*}" "skills/"
+  if [ "${CT_INSTALL_SKILLS_ONLY:-}" != 1 ]; then
+    touch_path "$1"
+    keep_tracked "${1%%/*}" "skills/"
+  fi
 }
 
 snippet="$pack/templates/rules-snippet.md"
@@ -200,8 +249,10 @@ note_rules() { # $1 = instructions file inside the project
 }
 
 if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
-  install_skills ".claude/skills"
-  if [ "$skills_only" = 1 ]; then note_rules "CLAUDE.md"; else add_rules "CLAUDE.md"; fi
+  if [ "$skills_only" != 1 ]; then
+    install_skills ".claude/skills"
+    add_rules "CLAUDE.md"
+  fi
   # The plugin's skills would load next to the copied ones, possibly at another version.
   for settings in .claude/settings.json .claude/settings.local.json; do
     if [ -f "$project/$settings" ] && grep -qE '"clickthrough@clickthrough"[[:space:]]*:[[:space:]]*true' "$project/$settings"; then
@@ -210,11 +261,25 @@ if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
   done
 fi
 if [ "$target" = "codex" ] || [ "$target" = "cursor" ] || [ "$target" = "both" ]; then
-  install_skills ".agents/skills"
-  if [ "$skills_only" = 1 ]; then note_rules "AGENTS.md"; else add_rules "AGENTS.md"; fi
+  if [ "$skills_only" != 1 ]; then
+    install_skills ".agents/skills"
+    add_rules "AGENTS.md"
+  fi
 fi
 
 if [ "$skills_only" = 1 ]; then
+  while IFS= read -r directory; do
+    case "$directory" in
+      .claude/skills|.agents/skills|.github/skills|.devin/skills|.junie/skills|.kiro/skills|.hermes/skills|.opencode/skills)
+        install_skills "$directory" ;;
+      *) usage ;;
+    esac
+  done <<< "$CT_INSTALL_SKILL_ROOTS"
+  note_rules "CLAUDE.md"
+  note_rules "AGENTS.md"
+  if [ "$target" = hermes ]; then
+    echo "Hermes only loads project skills in trusted repositories. Review the project before enabling trust."
+  fi
   if [ -d "$project/.clickthrough/bin" ]; then
     echo "folder   -> NOTE: .clickthrough/bin/ is from another install and was left alone (the install never deletes)" >&2
   fi
@@ -227,7 +292,7 @@ if [ "$skills_only" = 1 ]; then
   # Run evidence can hold screens with personal data and what the tests typed; clickthrough-tests/.env holds the
   # test accounts the user writes; every install keeps a backup in .clickthrough-backups/.
   # A line may end in CRLF, so match it with or without the CR.
-  for line in '.clickthrough/runs/' 'clickthrough-tests/.results/' 'clickthrough-tests/node_modules/' 'clickthrough-tests/.env' '.clickthrough-backups/'; do
+  while IFS= read -r line; do
     if [ -f "$ignore" ] && grep -qxF -e "$line" -e "$line"$'\r' "$ignore"; then
       echo "ignore   -> .gitignore already has $line"
     else
@@ -236,16 +301,23 @@ if [ "$skills_only" = 1 ]; then
       echo "ignore   -> added $line to .gitignore"
       touch_path .gitignore
     fi
-  done
+  done <<< "$CT_INSTALL_PRIVATE_PATHS"
+  if [ "$local_skills_only" = 1 ]; then
+    echo "Installed 20 skills locally. Some files remain ignored. Review the nested rules before sharing the skills."
+    echo "Open a new session in this project and ask to use ct-run."
+    exit 0
+  fi
   cat <<EOF
 
-Installed the five skills (skills only: no scripts, hooks or rules). Next:
+Installed 20 skills (skills only: no scripts, hooks or rules). Next:
   1. Review the installed files. If you choose to publish them:
-       git add$touched
+       git add --$touched
      Sessions only see what is on the branch they start from: merge it
      into your default branch (or start sessions on this branch).
-  2. Open a NEW session (skills load when a session starts) and ask:
-       "Check that the user journeys I care about work. Use ct-run."
+  2. Open a NEW session. Select ct-run or ask "Use ct-run."
+     Say what to test, for example: /ct-run test that a new user can sign up
+     It asks follow-up questions and maps your code first. Use ct-run auto
+     to run without questions, or ct-run review to approve the list first.
 
 Nothing enforces these steps: the skills ask the agent to keep evidence and to report what it could not verify.
 EOF

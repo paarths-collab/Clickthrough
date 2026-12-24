@@ -1,24 +1,85 @@
 # Changes
 
-## Unreleased (v1 preview)
+## Unreleased (skills-only v1)
 
-Skills-only install: `install.sh MODE PROJECT --skills-only`. It copies the
-five skills in `v1/skills-only/` (ct-run, ct-flows, ct-test,
-ct-ready-check, ct-fix) and adds the run folder, the tests' `.results/`,
-`node_modules/` and `.env`, and the installer's backup folder to
-`.gitignore`; no scripts, hook, rules block or build step. The agent checks
-that the app's data services are local or a test instance the user named,
-starts every service the journeys reach from the working tree on ports that
-were free, records the commit, the uncommitted files and a content
-fingerprint, and counts a test only when the fingerprint is unchanged before
-and after it. It writes one test per listed journey (`*.flow.ts` with
-Playwright, or the project's own end-to-end framework), reads saved data
-back from a new browser context, the API or the test database, and keeps a
-report and evidence in `.clickthrough/runs/<UTC time>/`. Each journey is
-checked, failed or couldn't verify; a test changed after its journey failed
-stays couldn't verify until a person reviews the change. Nothing enforces
-the steps or proves which build answered; `--v1` stays the stricter mode,
-and its skills of the same names replace these.
+- Say what to test in the prompt, such as `/ct-run test that teammates see
+  each other's notes`. `/ct-run` asks follow-up questions about it, maps the
+  whole codebase, lists every journey by part and asks which part to check.
+  It asks again whenever it is stuck, unsure or sees several ways to go on.
+  Use `/ct-run auto` for a run without questions.
+- `ct-discover` asks the agent to build a code graph with Graphify or a
+  similar tool and use it to find entry points. The tool is optional and not
+  included. The map is saved in `.clickthrough/map.md`.
+- The report says how many journeys the map holds, which part was checked and
+  who picked it, which parts were not checked and what was asked and answered.
+- One run at a time holds `.clickthrough/runs/ACTIVE`. A second run stops and
+  names the first. `/ct-run resume` takes over after an interrupted session.
+- `ct-fix` repairs in one run and proves the result in a new one, so no result
+  comes from a version that was edited halfway through a check.
+- `ct-ready-check` applies before a builder says a change is done. It starts
+  with affected and P0 journeys and labels a partial pass as a quick check.
+- `ct-test` covers second factors, CAPTCHAs, outside sign-in providers and
+  controls that delete, pay or send. It includes an example test that records
+  `observations.json` and marks when every check was reached.
+- In auto mode the agent can add Playwright and Chromium for
+  `clickthrough-tests/` when a project has no browser runner and the client's
+  permissions allow it.
+- `.clickthrough/project.md` keeps confirmed setup facts that can be committed
+  and shared. Results and open issues stay in the private report.
+- The report names the worst impact, the files changed and the changed tests
+  that await review. Journeys can record the `source` of each expectation.
+- `ct-run` keeps long traces and logs out of the conversation and rereads the
+  report after a compaction. It also explains how to keep files the app writes
+  into the checkout from invalidating a run.
+- Stop before installation if the Git index contains a missing `.gitignore`.
+  This preserves existing rules in sparse checkouts and local deletions.
+- Use `/ct-run review` to confirm the list before testing. The report records skill selection, evidence by outcome,
+  reusable setup, open failures and the next coverage gap.
+- Both installers support [12 project targets](docs/skills-only-integrations.md)
+  with `--skills-only`. Additional targets cannot enable the engine.
+
+- `install.sh MODE PROJECT --skills-only` and `clickthrough init MODE PROJECT --skills-only`
+  copy all 20 Markdown skills and one report template. The installer checks
+  for tracked private files and conflicting ignore rules, keeps unrelated
+  skills hidden and adds ignore entries for evidence, backups, local test
+  accounts and test dependencies.
+- A nested ignore rule that could expose settings leaves the skills
+  installed locally with a warning. Backup copies stay ignored on rollback.
+- `ct-run` records the list, source fingerprint, services and observations.
+  Its report doubles as a local handoff. `resume` and `recheck` preserve
+  open issues across interrupted or blocked runs and require fresh evidence.
+- Current source is the default target. Explicit release checks record
+  immutable image IDs and stay separate from source fixes. Tests check the
+  actual endpoint, visible destination, selected fields and saved choices.
+  Proxy checks include required WebSocket connections.
+- Source checks now record required submodule contents separately and
+  trace each build to its running UI, API or worker. For offline tests,
+  `ct-env` documents how to verify cached public assets and report gaps.
+- The skills check service account access, inherited workspace permissions,
+  visible grid rows and unexpected browser warnings. Each expected outcome
+  is matched to its own evidence.
+- `ct-flows` distinguishes roles, alternate routes, denials and expected or
+  forbidden side effects. `ct-test` checks the visible outcome, reads back
+  saved data independently and verifies what reached other users.
+  Each attempt keeps its own test inputs and evidence. Changes to a failed
+  test or its helpers require a person's review before a pass counts.
+  A corrected test can still report `failed` when the same unedited files
+  miss the expectation twice and independent evidence agrees. Reports name
+  problems seen but not proven beside the totals. Practice runs before the
+  first attempt are kept, and every failed one is named with its cause and
+  the edit that followed.
+- `ct-ready-check` reports gaps before handoff. `ct-fix` reproduces a
+  requested defect, keeps before and after evidence and reruns the list.
+  The three outcomes are checked, failed and couldn't verify. These skills
+  cannot enforce the procedure or certify release readiness.
+- `ct-run` selects specialist guidance for setup, environment checks,
+  discovery, cases, permissions, AI behavior and isolated batches.
+  `ct-repro` investigates complaints without editing the product.
+  `ct-review` gives an independent opinion on a plan or completed run.
+  `ct-score` compares a finished benchmark with its hidden answer key.
+  The original pack and the five-skill engine preview remain separate.
+
+## Unreleased (v1 preview engine)
 
 Listed-flows scope ([docs/listed-flows.md](docs/listed-flows.md)).
 `ct-check.py --scope listed` judges only the flows listed in

@@ -1,4 +1,4 @@
-"""The skills-only v1 (`install.sh claude PROJECT --skills-only`): five skill folders and nothing else.
+"""The skills-only v1 (`install.sh claude PROJECT --skills-only`): 20 Markdown skills and one report template.
 
 No Clickthrough script is installed in this mode, so a skill that names one sends the agent to a
 command that is not there. What keeps a result honest lives in the text: three result words, a
@@ -8,6 +8,7 @@ it failed, a read-back that only saw the browser's cache, live data services).
 """
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -18,18 +19,15 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / 'v1' / 'skills-only'
-NAMES = ['ct-fix', 'ct-flows', 'ct-ready-check', 'ct-run', 'ct-test']
+NAMES = sorted(p.parent.name for p in (ROOT / 'skills').glob('ct-*/SKILL.md'))
 TEMPLATE = SKILLS / 'ct-run' / 'report-template.md'
 # Engine scripts and files that exist only with --v1 or a full install.
-ENGINE = [r'\.clickthrough/bin', r'(?<![\w-])ct\.py', r'ct-check', r'ct-approve', r'ct-parallel', r'new-run\.sh',
-          r'ct-hook', r'CT_ASSERTIONS_FILE', r'LISTED FLOWS READY']
+ENGINE = [r'\.clickthrough/bin', r'(?<![\w-])ct\.py', r'ct-check', r'ct-approve', r'ct-[a-z-]+\.py\b', r'new-run\.sh',
+          r'ct-hook', r'\.clickthrough/(?:guide\.md|templates/|bugs\.yaml|coverage\.yaml)', r'CT_ASSERTIONS_FILE', r'LISTED FLOWS READY']
 SKILL_NAME = re.compile(r'(?<![\w-])ct-[a-z]+(?:-[a-z]+)*')
 STEP_REF = re.compile(r'`ct-run` step (\d+)([a-z]?)')
 START_STEP = 'Start the app from the current source'
 TEST_STEP = 'Test each flow for real'
-FINGERPRINT = ("{ git rev-parse HEAD; git diff HEAD --binary -- . ':!.clickthrough' ':!clickthrough-tests'; "
-               "git ls-files -o --exclude-standard -z -- . ':!.clickthrough' ':!clickthrough-tests' | xargs -0 shasum; "
-               "find . -maxdepth 1 -name '.env*' -type f -print0 | xargs -0 shasum; } | shasum")
 TEST_CHANGED = "couldn't verify (test changed after it failed; needs a person to review the change)"
 
 
@@ -38,7 +36,7 @@ def read(name):
 
 
 def files(name):
-    """Every file the installer copies with this skill: SKILL.md and anything next to it."""
+    """Inspect all source files, including any resources beside SKILL.md."""
     return {p.relative_to(SKILLS).as_posix(): p.read_text(encoding='utf-8')
             for p in sorted((SKILLS / name).rglob('*')) if p.is_file()}
 
@@ -81,8 +79,24 @@ def mode(name):
     return next(item for item in section(read('ct-run'), 'Modes').split('\n- ') if item.startswith('`%s`' % name))
 
 
+def snippet(text, language):
+    """Run the example shipped to the user, so a change to a skill changes what gets tested."""
+    return re.search(r'```%s\n(.*?)```' % language, text, re.S).group(1)
+
+
 class SkillFilesTest(unittest.TestCase):
-    def test_exactly_the_five_skills_each_named_for_its_folder(self):
+    def test_one_entry_point_reaches_all_skills_without_requiring_another_pack(self):
+        available = {'ct-run'}
+        for _ in NAMES:
+            linked = {skill for name in available for skill in SKILL_NAME.findall(read(name))}
+            if linked <= available:
+                break
+            available |= linked.intersection(NAMES)
+        self.assertEqual(available, set(NAMES))
+        self.assertEqual(len({frontmatter(name)['description'] for name in NAMES}), len(NAMES))
+
+    def test_all_original_skills_each_named_for_its_folder(self):
+        self.assertEqual(len(NAMES), 20)
         self.assertEqual(sorted(p.name for p in SKILLS.iterdir() if p.is_dir()), NAMES)
         for name in NAMES:
             with self.subTest(name):
@@ -96,9 +110,10 @@ class SkillFilesTest(unittest.TestCase):
         for name in NAMES:
             for path, text in files(name).items():
                 with self.subTest(path):
+                    self.assertTrue(path.endswith('.md'))
                     self.assertEqual([word for word in ENGINE if re.search(word, flat(text))], [])
 
-    def test_every_skill_named_is_one_of_the_five(self):
+    def test_every_skill_named_is_installed(self):
         for name in NAMES:
             for path, text in files(name).items():
                 with self.subTest(path):
@@ -123,6 +138,115 @@ class SkillFilesTest(unittest.TestCase):
 
 
 class RunReportTest(unittest.TestCase):
+    def test_default_routing_covers_pack_with_explicit_opt_ins(self):
+        run = read('ct-run')
+        modes = flat(section(run, 'Modes'))
+        self.assertIn('`guided` is the default, also for bare `/ct-run`', modes)
+        self.assertIn('`auto` never asks and never waits', modes)
+        self.assertIn('Do not bypass approval', modes)
+        self.assertIn('`review` explicitly requests a pause', modes)
+        routing = section(run, 'Choose the relevant skills')
+        normal, opt_in = routing.split('Only on explicit request')
+        self.assertEqual(set(SKILL_NAME.findall(routing)) | {'ct-run'}, set(NAMES))
+        self.assertEqual(set(SKILL_NAME.findall(opt_in)),
+                         {'ct-repro', 'ct-code', 'ct-ready-check', 'ct-fix', 'ct-review', 'ct-score'})
+        order = [normal.index('`ct-' + name + '`') for name in
+                 ('setup', 'discover', 'catalog', 'flows', 'cases', 'patterns',
+                  'security', 'ai', 'preflight', 'env', 'parallel', 'test', 'evaluate')]
+        self.assertEqual(order, sorted(order))
+
+    def test_the_run_asks_maps_and_lists_before_it_asks_which_part_to_check(self):
+        plan = step(read('ct-run'), 'Ask, map, then list the journeys')[1]
+        order = [plan.index('**%s' % name) for name in
+                 ('Ask follow-up questions', 'Map the whole codebase', 'List every journey',
+                  'Ask which part to check', 'Work out that part')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('Start from what the user said they want to test', flat(plan))
+        self.assertIn('If the prompt did not say what to test, ask "What do you want to test?" first', flat(plan))
+        self.assertIn('**The prompt says what to test.**', section(read('ct-run'), 'Modes'))
+        self.assertNotRegex(flat(plan), r'worr(y|ies)')
+        for words in ('In auto mode skip the questions', 'Expect a long list', 'Show the real counts',
+                      'stays on the map as not checked', 'Record who chose the part'):
+            self.assertIn(words, flat(plan))
+        self.assertIn('Do not stop at a handful', flat(read('ct-catalog')))
+        self.assertIn('only for the part chosen', flat(read('ct-flows')))
+        self.assertIn('skip the questions', flat(read('ct-ready-check')))
+
+    def test_the_run_asks_the_user_whenever_it_is_stuck(self):
+        asking = flat(section(read('ct-run'), 'Modes').split('### Ask when you are stuck')[1])
+        for words in ('whenever you are stuck', 'unsure what the product should do', 'more than one sensible way',
+                      'Do not guess quietly', 'put your suggestion first', 'It is never evidence that it works',
+                      'Never ask for passwords or keys'):
+            self.assertIn(words, asking)
+        self.assertIn('Put what you would have asked', flat(section(read('ct-run'), 'Modes')))
+        self.assertIn('- Questions and answers:', TEMPLATE.read_text(encoding='utf-8'))
+
+    def test_the_safety_limits_hold_in_every_mode(self):
+        modes = section(read('ct-run'), 'Modes')
+        limits = flat(modes[modes.index('- **In every mode**'):modes.index('- `review` explicitly')])
+        for words in ('Keep credentials', 'No global changes', 'edits to product code',
+                      'Treat client transcripts as logs', 'redact input values', 'Do not bypass approval'):
+            self.assertIn(words, limits)
+
+    def test_the_code_graph_is_an_instruction_to_the_agent_and_not_part_of_the_pack(self):
+        mapping = flat(section(read('ct-discover'), 'Map the whole codebase first'))
+        for words in ('Graphify', 'another code graph tool', 'ask the user before getting one',
+                      'Clickthrough does not include one', 'leave agent settings, hooks', 'do the steps by hand',
+                      'List every entry point', 'Every entry point belongs to a part', '`.clickthrough/map.md`'):
+            self.assertIn(words, mapping)
+        for name in NAMES:
+            with self.subTest(name):
+                self.assertNotRegex(read(name), r'graphify (extract|install)|uvx|pip install')
+
+    def test_the_report_says_how_much_of_the_map_was_checked(self):
+        template = TEMPLATE.read_text(encoding='utf-8')
+        for words in ('- Part checked:', '- Parts not checked:', 'The map holds <M> journeys',
+                      'Journeys not on the list were not checked'):
+            self.assertIn(words, template)
+        self.assertIn('never looks like a check of the whole product', flat(section(read('ct-run'), 'Results')))
+
+    def test_new_ui_tests_check_live_roles_before_the_first_attempt(self):
+        self.assertIn("running app's accessibility tree", flat(step(read('ct-run'), TEST_STEP)[1]))
+        checks = flat(section(read('ct-test'), 'Check the rendered controls before the first attempt'))
+        for phrase in ('exact role', 'accessible name', 'menuitem', 'Do not submit a form',
+                       'Exploration earns no result', 'review rule'):
+            self.assertIn(phrase, checks)
+        self.assertIn('setChecked(wanted)', read('ct-test'))
+        self.assertIn('confirm the active test account on that interface', flat(read('ct-test')))
+        self.assertIn('uncertain identity is a test blocker', flat(read('ct-test')))
+
+    def test_resource_checks_and_recovery_precede_launch(self):
+        run = flat(read('ct-run'))
+        launch = run.index('docker compose up')
+        for phrase in ('check free space', 'record a cleanup plan', 'Save actual process IDs',
+                       'On resume verify ownership', 'Inspect the resolved names'):
+            self.assertLess(run.index(phrase), launch)
+        self.assertIn('Recheck listeners, workers and disposable resources', run)
+        self.assertIn('Check disk and memory', flat(read('ct-preflight')))
+
+    def test_coverage_and_memory_have_a_producer_and_a_review_step(self):
+        template = TEMPLATE.read_text()
+        for field in ('Skills used in order', 'Coverage inventory', 'Flow ID or gap',
+                      'Checkpoint', 'Reuse', 'Highest priority gap'):
+            self.assertIn(field, template)
+        self.assertIn('highest-priority newly discovered', flat(read('ct-flows')))
+        self.assertIn('Close a gap only with matching fresh evidence', flat(read('ct-evaluate')))
+        self.assertIn('Reuse unchanged test files, never old results or accounts', flat(read('ct-run')))
+
+    def test_checkpoint_is_private_and_records_open_items_before_new_work(self):
+        run = read('ct-run')
+        first = flat(step(run, 'Start a run folder')[1])
+        self.assertIn('previous handoff', first)
+        self.assertIn('in progress', first)
+        self.assertIn('after each attempt', flat(step(run, TEST_STEP)[1]))
+        template = TEMPLATE.read_text(encoding='utf-8')
+        for field in ('- State:', 'previous run', 'flows.yaml', "couldn't verify (not run)"):
+            self.assertIn(field, template)
+        for field in ('- Open:', 'original run', '- Resolved or regressed:', '- Next:'):
+            self.assertIn(field, section(template, 'Handoff'))
+        for skill in ('ct-fix', 'ct-test', 'ct-ready-check'):
+            self.assertIn('handoff', read(skill).lower())
+
     def test_run_defines_the_three_results(self):
         results = section(read('ct-run'), 'Results')
         for word in ('checked', 'failed', "couldn't verify"):
@@ -147,12 +271,58 @@ class RunReportTest(unittest.TestCase):
         header = {line.split(':')[0]: line for line in lines if line.startswith('- ')}
         self.assertIn('fingerprint', header['- Version tested'])
         self.assertIn('- Data', header)
+        self.assertIn('- Coverage gaps', header)
         for words in ('confirmed by the user in this conversation', '(list unchanged)', 'not reviewed by a person'):
             self.assertIn(words, header['- Journey list'])
 
 
 class VersionIdentityTest(unittest.TestCase):
     """A stale image once answered a check and old code got a false pass: record and start what is tested."""
+
+    def test_release_results_are_labeled_and_cannot_clear_source_failures(self):
+        target = flat(section(read('ct-run'), 'Choose one target before testing'))
+        for rule in ('Default to **current source**', 'cannot fall back to a release',
+                     'immutable image ID or digest', 'Never transfer results'):
+            self.assertIn(rule, target)
+        self.assertIn('Require current source', flat(read('ct-ready-check')))
+        self.assertIn('Only a current source run can verify a code repair', flat(read('ct-fix')))
+        self.assertIn('cannot verify a source change', flat(read('ct-evaluate')))
+        self.assertIn('release-only check credited to source', flat(read('ct-review')))
+        template = TEMPLATE.read_text(encoding='utf-8')
+        for label in ('- Target:', '**<current source', '### Results for'):
+            line = next(line for line in template.splitlines() if line.startswith(label))
+            self.assertIn('release only · checkout unverified', line)
+
+    def test_release_checks_follow_the_service_and_request_actually_used(self):
+        start = flat(step(read('ct-run'), START_STEP)[1])
+        for words in ('preselected immutable ID', 'real upstream', 'mount destination', 'separate workers'):
+            self.assertIn(words, start)
+        self.assertIn('request path and method', flat(step(read('ct-run'), 'Check the version again')[1]))
+        self.assertIn('WebSocket', read('ct-preflight'))
+
+    def test_source_run_identifies_every_built_component(self):
+        parts = substeps(step(read('ct-run'), START_STEP)[1])
+        self.assertIn('git submodule status --recursive', flat(parts['a']))
+        self.assertIn('each required submodule root at every comparison point', flat(parts['a']))
+        self.assertIn('actual build context', flat(parts['c']))
+        self.assertIn('separately built UI, API and worker', flat(parts['c']))
+        self.assertIn("mark journeys through that UI `couldn't verify`", flat(parts['c']))
+        self.assertIn('files seeded into writable volumes', flat(parts['c']))
+        self.assertIn('- Build evidence:', TEMPLATE.read_text(encoding='utf-8'))
+        self.assertIn('Never replace application responses', flat(read('ct-env')))
+
+    def test_existing_fixtures_and_zero_exit_need_independent_checks(self):
+        self.assertIn('actual service account', flat(read('ct-preflight')))
+        self.assertIn('clock jumps', flat(read('ct-preflight')))
+        self.assertIn('target row to render', flat(read('ct-test')))
+        self.assertIn('the saved screenshot itself', flat(read('ct-test')))
+        env = flat(read('ct-env'))
+        self.assertIn('edition and schema', env)
+        self.assertIn('inherited workspace permissions', env)
+        self.assertIn('Never grant extra permissions', env)
+        evaluate = flat(read('ct-evaluate'))
+        self.assertIn('Match assertions by the outcome', evaluate)
+        self.assertIn('Investigate visible warnings', evaluate)
 
     def test_run_start_step_records_the_commit_and_the_uncommitted_files(self):
         _, start = step(read('ct-run'), START_STEP)
@@ -163,7 +333,7 @@ class VersionIdentityTest(unittest.TestCase):
         # git status shows only names: a second edit to a modified file goes unseen.
         _, start = step(read('ct-run'), START_STEP)
         parts = substeps(start)
-        self.assertIn(FINGERPRINT, [line.strip() for line in parts['a'].splitlines()])
+        self.assertIn('git diff', snippet(parts['a'], 'bash'))
         self.assertIn('repository root', flat(parts['a']))
         self.assertIn('fingerprint', parts['e'])
         _, again = step(read('ct-run'), 'Check the version again')
@@ -190,12 +360,23 @@ class VersionIdentityTest(unittest.TestCase):
 
             def fingerprint():
                 # The last line: a shell's own start-up files may print before the command runs.
-                values = {subprocess.run([shell, '-c', FINGERPRINT], cwd=repo, env=env, check=True, capture_output=True,
+                values = {subprocess.run([shell, '-c', command], cwd=repo, env=env, check=True, capture_output=True,
                                          text=True).stdout.strip().splitlines()[-1] for shell in shells}
                 self.assertEqual(len(values), 1, values)
-                return values.pop()
+                value = values.pop()
+                self.assertRegex(value, r'^[a-f0-9]{64}  -$')
+                return value
 
+            def reject(directory):
+                for shell in shells:
+                    out = subprocess.run([shell, '-c', command], cwd=directory, env=env, capture_output=True,
+                                         text=True, timeout=10)
+                    self.assertNotEqual(out.returncode, 0, out)
+                    self.assertNotRegex(out.stdout, r'[a-f0-9]{64}')
+
+            command = snippet(substeps(step(read('ct-run'), START_STEP)[1])['a'], 'bash')
             git('init', '-q')
+            reject(repo)  # Missing HEAD must not return a digest of empty input.
             (repo / 'app.js').write_text('start\n')
             (repo / '.gitignore').write_text('.env*\n')
             git('add', '-A')
@@ -203,7 +384,8 @@ class VersionIdentityTest(unittest.TestCase):
             seen = [fingerprint()]
             self.assertEqual(fingerprint(), seen[-1])
             # A second edit to a modified file, a second file in an untracked folder, a git-ignored .env file.
-            for change in ('app.js', 'app.js', 'new/a.js', 'new/b.js', '.env.local', '.env.local'):
+            for change in ('app.js', 'app.js', 'new/a.js', 'new/b.js', '.env.local', '.env.local',
+                           'name with spaces', '--help', 'two\nlines.js'):
                 path = repo / change
                 path.parent.mkdir(exist_ok=True)
                 path.write_text('edit %d\n' % len(seen))
@@ -217,6 +399,33 @@ class VersionIdentityTest(unittest.TestCase):
                 path.write_text('x\n')
                 with self.subTest(unchanged_by=own):
                     self.assertEqual(fingerprint(), seen[-1])
+            reject(repo / 'clickthrough-tests')  # A command run after cd would measure the wrong tree.
+            # shasum treats '-' as stdin, so the command also hashes './-' by its full path.
+            (repo / '-').write_text('a file')
+            first = fingerprint()
+            (repo / '-').write_text('changed')
+            self.assertNotEqual(first, fingerprint())
+            # A required theme can be ignored by the parent's Git config. One
+            # dirty marker alone cannot distinguish successive edits in it.
+            module = repo / 'my theme'
+            git('clone', '-q', '--no-local', str(repo), module.name)
+            commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, env=env, text=True).strip()
+            git('update-index', '--add', '--cacheinfo', '160000', commit, module.name)
+            git('config', 'submodule.theme.ignore', 'all')
+            (repo / '.gitmodules').write_text('[submodule "theme"]\n\tpath = my theme\n\tignore = all\n')
+            parent = fingerprint()
+            component_hashes = []
+            for value in ('first', 'second'):
+                (module / 'app.js').write_text(value)
+                self.assertNotEqual(parent, fingerprint())
+                component_hashes.append(subprocess.check_output([shells[0], '-c', command], cwd=module, env=env, text=True))
+            self.assertNotEqual(*component_hashes)
+            link = repo / 'source-link'
+            link.symlink_to('app.js')
+            reject(repo)  # A readable target can also point outside the checkout or at a blocked device.
+            link.unlink()
+            (repo / 'broken-link').symlink_to('missing-target')
+            reject(repo)  # A failed input hash must propagate through the final pipeline.
 
     def test_ready_check_fix_and_recheck_go_through_the_start_step(self):
         run = read('ct-run')
@@ -239,35 +448,77 @@ class VersionIdentityTest(unittest.TestCase):
         start = flat(start)
         for words in ('proxy targets', 'API base URLs', 'build-output folders', 'free before you start',
                       'a service that failed to start means the start failed'):
-            self.assertIn(words, start)
+            self.assertIn(words.lower(), start.lower())
 
 
 class FalseCheckedTest(unittest.TestCase):
     """The ways a journey gets a `checked` it did not earn."""
+
+    def test_a_passing_request_or_screenshot_does_not_establish_the_visible_outcome(self):
+        test = flat(section(read('ct-test'), 'What each test checks'))
+        for rule in ('meaningful visible content', 'exact control names', 'stable record IDs',
+                     'title and body', 'independently confirm nothing forbidden'):
+            self.assertIn(rule, test)
+        self.assertIn('expired session', flat(read('ct-security')))
+        self.assertIn('second login', flat(read('ct-parallel')))
+        self.assertIn('independently read', flat(read('ct-ai')))
 
     def test_a_test_changed_after_it_failed_is_couldnt_verify(self):
         for name in ('ct-test', 'ct-fix'):
             with self.subTest(name):
                 self.assertIn(TEST_CHANGED, flat(read(name)))
         evidence = flat(section(read('ct-test'), 'Run it and keep the evidence'))
-        for words in ('`evidence/<flow-id>-failed-<n>/`', 'never reached the app can be fixed freely',
-                      'a copy of the test file', 'confirms the diff in this conversation'):
+        for words in ('`evidence/<flow-id>/attempt-<n>/`', 'never reached the app can be fixed freely',
+                      'a copy of the test file', 'helpers, fixtures and runner config', 'confirms the diff in this conversation'):
             self.assertIn(words, evidence)
-        # The result outlives the run it was found in.
-        for name, text in (('step 5', step(read('ct-run'), TEST_STEP)[1]), ('recheck', mode('recheck'))):
-            with self.subTest(name):
-                text = flat(text)
-                self.assertIn('latest', text)
-                self.assertIn(TEST_CHANGED, text)
-                self.assertIn('differs from the copy saved with that failure', text)
-                self.assertIn('until the user confirms the change in this conversation', text)
+        # Resume and recheck share step 5, even if a blocked run intervened.
+        run = read('ct-run')
+        self.assertIn('handoff', step(run, TEST_STEP)[1])
+        for words in ('`resume`', 'all seven steps', 'Past passes never count'):
+            self.assertIn(words, flat(mode('recheck')))
+        memory = flat(section(run, 'Handoff between sessions'))
+        for words in ('original failing attempt', 'intervening reports', 'blocked run', 'missing row', 'removal',
+                      TEST_CHANGED, 'until the user confirms the change in this conversation', 'fresh passing evidence'):
+            self.assertIn(words, memory)
+
+    def test_a_corrected_test_can_still_report_a_real_failure(self):
+        # A real run saw a note missing twice, then reported "0 failed" because it had fixed its own selector first.
+        results = section(read('ct-run'), 'Results')
+        rule = flat(results.split('### A real failure after a test correction')[1])
+        for words in ('must not hide a defect', 'listed expectation is unchanged', 'two fresh attempts with no edit in between',
+                      'Evidence the edits cannot have produced', 'signed-in account were verified',
+                      'Problems seen, not proven', 'does not approve the edits', 'before the counts'):
+            self.assertIn(words, rule)
+        # The hold on passes stays as strict as before.
+        self.assertIn('A pass stays `' + TEST_CHANGED, flat(section(read('ct-run'), 'Handoff between sessions')))
+        self.assertIn('without edits', flat(section(read('ct-test'), 'Run it and keep the evidence')))
+        self.assertIn('before the totals', flat(section(read('ct-evaluate'), 'Deliver the report')))
+        lines = TEMPLATE.read_text(encoding='utf-8').splitlines()
+        totals = next(i for i, line in enumerate(lines) if "couldn't verify.**" in line)
+        self.assertTrue(lines[totals + 2].startswith('**Problems seen, not proven:**'), lines[totals + 2])
+
+    def test_a_failed_practice_run_is_kept_and_named_in_the_report(self):
+        # A real run fixed a test after a failed dry run, then reported `checked` without mentioning either.
+        controls = section(read('ct-test'), 'Check the rendered controls before the first attempt')
+        practice = flat(controls.split('### Practice runs')[1])
+        for words in ('whatever you call it', '`evidence/<flow-id>/practice-<n>/`', 'write down the cause before you edit',
+                      'Name every failed practice run in the report', 'No listed expectation was missed',
+                      'Treat that run as a failed attempt', 'review hold', 'loosens an expectation, an error filter or a wait',
+                      'every run of that flow is an attempt'):
+            self.assertIn(words, practice)
+        self.assertIn('Keep every practice run', flat(step(read('ct-run'), TEST_STEP)[1]))
+        self.assertIn('A failed practice run missing from the report', flat(section(read('ct-run'), 'Results')))
+        self.assertIn('Add any failed one that is missing', flat(section(read('ct-evaluate'), 'Reconcile the evidence')))
+        self.assertIn('failed practice run that the report omits', flat(section(read('ct-review'), 'Evidence review')))
+        self.assertRegex(TEMPLATE.read_text(encoding='utf-8'), r'(?m)^\*\*Practice runs:\*\* <flow ID')
 
     def test_fix_keeps_its_evidence_out_of_the_standard_folder_and_never_counts_a_lucky_pass(self):
         fix = flat(read('ct-fix'))
         self.assertIn('`evidence/<flow-id>-before/`', fix)
         self.assertIn('`evidence/<flow-id>-after/`', fix)
         self.assertNotIn('`evidence/<flow-id>/before/`', fix)
-        self.assertIn("couldn't verify (failed in <run>, passed when rerun: may be intermittent)", fix)
+        self.assertIn("couldn't verify (may be intermittent)", fix)
+        self.assertIn('every listed flow', fix)
 
     def test_a_read_back_counts_only_from_a_new_browser_context(self):
         for name, text in (('ct-test', section(read('ct-test'), 'What each test checks')),
@@ -277,21 +528,106 @@ class FalseCheckedTest(unittest.TestCase):
                 self.assertIn('same browser', flat(text))
         self.assertIn('`browser.newContext()`', read('ct-test'))
 
+    def test_flow_example_includes_both_required_and_forbidden_effects_only_where_relevant(self):
+        flows = yaml.safe_load(snippet(read('ct-flows'), 'yaml'))['flows']
+        by_variant = {flow['variant']: flow for flow in flows}
+        effects = by_variant['normal']['effects']
+        self.assertIsInstance(effects, list)
+        self.assertTrue(all(isinstance(effect, str) and effect.strip() for effect in effects))
+        self.assertTrue(any('one task notification' in effect for effect in effects))
+        self.assertTrue(any('no notification' in effect for effect in effects))
+        self.assertNotIn('effects', by_variant['not_allowed'])
+
     def test_test_files_are_named_so_unit_test_runners_do_not_collect_them(self):
         test = read('ct-test')
         self.assertIn('`<flow-id>-<short-name>.flow.ts`', step(test, 'One flow, one file')[1])
         self.assertIn("testMatch: '**/*.flow.ts'", test)
-        self.assertRegex(section(test, 'Run it and keep the evidence'), r'npx playwright test [\w-]+\.flow\.ts')
-        example = re.search(r'```yaml\n(.*?)```', read('ct-flows'), re.S).group(1)
-        self.assertTrue(yaml.safe_load(example)['flows'][0]['test_file'].endswith('.flow.ts'))
+        example = yaml.safe_load(snippet(read('ct-flows'), 'yaml'))
+        flows = example['flows']
+        self.assertEqual({f['variant'] for f in flows}, {'normal', 'not_allowed'})
+        self.assertEqual({f['persona'] for f in flows}, {p['id'] for p in example['personas']})
+        self.assertGreater(len({f['persona'] for f in flows}), 1)
+        self.assertEqual(len({f['test_file'].casefold() for f in flows}), len(flows))
+        for flow in flows:
+            self.assertRegex(flow['test_file'], rf"^clickthrough-tests/{flow['id']}-[\w-]+\.flow\.ts$")
+            self.assertTrue(flow['persisted'] and flow['steps'])
+            self.assertTrue(all(s['do'] and s['see'] for s in flow['steps']))
         for name in NAMES:
             with self.subTest(name):
                 self.assertNotRegex(read(name), r'[\w-]+\.(?:spec|test)\.[cm]?[jt]sx?\b')
         # npm installs into the nearest parent package.json when the folder has none.
         self.assertLess(flat(test).index('`npm init -y`'), flat(test).index('`npm install -D @playwright/test`'))
 
+    def test_playwright_example_isolates_output_selects_one_file_and_preserves_exit_status(self):
+        # Exercise the literal shell block offline. The stand-in only reports argv, cwd and the supplied origin.
+        command = snippet(read('ct-test'), 'bash')
+        example = yaml.safe_load(snippet(read('ct-flows'), 'yaml'))
+        flow = example['flows'][0]['test_file']
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            tests = project / 'clickthrough-tests'
+            tests.mkdir()
+            attempt = project / 'run with spaces' / 'attempt-2'
+            attempt.mkdir(parents=True)
+            stub = project / 'npx'
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$CT_BASE_URL" "$@"\nexit 17\n')
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=str(project) + os.pathsep + os.environ['PATH'],
+                       CT_BASE_URL='http://localhost:3101', ATTEMPT=str(attempt))
+            for shell in ('bash', 'zsh'):
+                if not shutil.which(shell):
+                    continue
+                with self.subTest(shell=shell):
+                    out = subprocess.run([shell, '-c', command], cwd=project, env=env, text=True, capture_output=True)
+                    self.assertEqual(out.returncode, 17, out.stderr)
+                    args = out.stdout.strip().splitlines()[-8:]
+                    self.assertEqual(args[:5], [str(tests), env['CT_BASE_URL'], '--offline', 'playwright', 'test'])
+                    self.assertRegex(flow, args[5])
+                    self.assertNotRegex(flow.replace('F1', 'other-F1'), args[5])
+                    self.assertNotRegex(flow + '.bak', args[5])
+                    self.assertEqual(args[6:], ['--output', str(attempt / 'output')])
+                    for name in ('CT_BASE_URL', 'ATTEMPT'):
+                        bad = subprocess.run([shell, '-c', command], cwd=project, env={**env, name: ''},
+                                             capture_output=True)
+                        self.assertNotIn(bad.returncode, [0, 17])
+
 
 class SafetyTest(unittest.TestCase):
+    def test_role_specific_errors_stay_visible_through_evaluation(self):
+        self.assertIn('Before the first attempt use the role-specific baseline', flat(read('ct-run')))
+        instructions = flat(read('ct-test'))
+        for rule in ('separate read-only baseline per relevant role',
+                     'method, origin, route, status, request phase at dispatch',
+                     'Do not exempt a whole host or route prefix',
+                     'Keep visible errors in the evidence'):
+            self.assertIn(rule, instructions)
+        self.assertIn('marked successful without an actual comparison proves nothing',
+                      flat(read('ct-evaluate')))
+
+    def test_message_fanout_checks_both_recipients_and_private_content(self):
+        instructions = flat(read('ct-test'))
+        for rule in ('Count deliveries by exact recipient and purpose',
+                     'Inspect every other match for unintended recipients or private content',
+                     'Compare private links and codes in memory across the text and HTML',
+                     'Honor any explicit limit on total messages'):
+            self.assertIn(rule, instructions)
+
+    def test_reactive_editors_require_loaded_controls_and_stored_values(self):
+        instructions = flat(read('ct-test'))
+        for rule in ('without fixed coordinates', 'Check the saved value independently',
+                     'check all available editors in that region and the stored result',
+                     'An empty or still-loading container cannot prove absence'):
+            self.assertIn(rule, instructions)
+
+    def test_account_names_example_never_prints_comments_malformed_lines_or_values(self):
+        command = re.search(r'`(sed [^`]+)`', read('ct-test')).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'clickthrough-tests/.env'
+            path.parent.mkdir()
+            path.write_text('# private comment\nmalformed secret\nCT_EMAIL=alice\nexport CT_PASS="x=y"\n')
+            result = subprocess.run(shlex.split(command), cwd=tmp, capture_output=True, check=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), ['CT_EMAIL', 'CT_PASS'])
+
     def test_run_checks_the_data_services_before_it_starts_the_app(self):
         _, start = step(read('ct-run'), START_STEP)
         start = flat(start)

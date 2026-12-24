@@ -2,93 +2,183 @@
 
 # Clickthrough
 
-**Verify that the user journeys you care about actually work before you ship, with evidence from the current version of your application.**
+**Check the journeys your users depend on. See what failed and what went untested.**
 
-A skill pack for AI coding agents: you list the journeys that matter and
-confirm the list, the agent writes one real test per journey against the
-running app and reports each journey with evidence. An optional local engine
-adds a gate that checks that evidence against the current version.
-
-Early preview · web apps · Claude Code · Python 3.11+ for the engine
+20 Markdown skills for local web apps · V1 preview
 
 </div>
 
----
-
 ## v1: skills only
 
-Five skills and nothing else: `ct-run` (the procedure), `ct-flows`,
-`ct-test`, `ct-ready-check` and `ct-fix`. No scripts, hooks, rules file or
-build step are installed. Claude Code uses what is already there (your
-project's own commands, git, and Playwright or your end-to-end framework)
-to learn the app and its journeys, start it with your existing dev setup,
-run a browser test per journey, check what was saved, collect evidence and
-say what it could not verify. It is for web apps, checked by an agent in
-Claude Code.
+Ask your coding agent to check a journey. It writes a reusable test, runs
+it against your app and saves evidence. For example, a task can appear in
+the list after you click Save and still be missing when you sign in again.
+Clickthrough asks the agent to check both.
 
-**1. Install** into your project. The installer runs with `python3` (3.9 or
-newer) and needs nothing else:
+**Start with `ct-run`.** The skills-only install includes all 20 skills.
+Say what you want to test in the prompt, for example
+`/ct-run test that teammates see each other's notes`. It asks follow-up
+questions, maps the whole codebase, lists every journey it finds and asks
+which part you want checked. It asks again whenever it is stuck or sees more than one way to
+go on. `/ct-run auto` does the same without asking anything.
+The agent records which skills it used and why. They share the
+same journey list, reusable tests and private run history.
+
+| What you need | Skills |
+|---|---|
+| Check the app | [ct-run](v1/skills-only/ct-run/SKILL.md) starts a run, resumes work or rechecks saved journeys. [ct-ready-check](v1/skills-only/ct-ready-check/SKILL.md) checks a builder's own change. |
+| Prepare a project | [ct-setup](v1/skills-only/ct-setup/SKILL.md) checks the installation and privacy. [ct-preflight](v1/skills-only/ct-preflight/SKILL.md) diagnoses startup. [ct-env](v1/skills-only/ct-env/SKILL.md) prepares isolated services and fixtures. |
+| Decide what to cover | [ct-discover](v1/skills-only/ct-discover/SKILL.md) maps the codebase and its entry points. [ct-catalog](v1/skills-only/ct-catalog/SKILL.md) lists every journey the map supports. [ct-flows](v1/skills-only/ct-flows/SKILL.md) maintains the agreed list. |
+| Choose revealing tests | [ct-cases](v1/skills-only/ct-cases/SKILL.md) selects inputs and state transitions. [ct-patterns](v1/skills-only/ct-patterns/SKILL.md) shows where to look for hidden failures. |
+| Run the checks | [ct-test](v1/skills-only/ct-test/SKILL.md) tests one journey and saves evidence. [ct-parallel](v1/skills-only/ct-parallel/SKILL.md) coordinates batches when the data and outputs can be isolated. |
+| Check specific risks | [ct-security](v1/skills-only/ct-security/SKILL.md) checks documented access rules. [ct-ai](v1/skills-only/ct-ai/SKILL.md) checks assistant actions and memory. [ct-code](v1/skills-only/ct-code/SKILL.md) traces a problem through the source. |
+| Interpret results | [ct-evaluate](v1/skills-only/ct-evaluate/SKILL.md) reconciles evidence with the plan. [ct-review](v1/skills-only/ct-review/SKILL.md) gives a fresh, read-only opinion. [ct-score](v1/skills-only/ct-score/SKILL.md) scores a completed benchmark against a hidden key. |
+| Investigate or repair | [ct-repro](v1/skills-only/ct-repro/SKILL.md) reproduces a complaint without editing the product. [ct-fix](v1/skills-only/ct-fix/SKILL.md) makes requested repairs and reruns the list. |
+
+For example, a private support note should be visible to an agent and
+absent from the customer portal and test inbox. If the mail worker never
+runs, the report flags email privacy as unverified.
+
+### Install from this checkout
+
+From the root of a Clickthrough checkout containing `v1/skills-only/`,
+replace the project path below. The skills-only installer uses Bash and
+`python3` (3.9 or newer) with the standard library.
 
 ```bash
-git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough
-bash /tmp/clickthrough/install.sh claude . --skills-only
+bash install.sh claude /path/to/your-web-app --skills-only
 ```
 
-**2. Ask**, in a new session (not the one that built the product):
+Choose a [target for any of 12 clients](docs/skills-only-integrations.md).
+`both` installs the Claude Code and Codex paths. The installer copies 20 `SKILL.md` files and
+the report template, backs up replaced files and adds private paths to
+`.gitignore`. You can also copy all 20 folders under
+[`v1/skills-only/`](v1/skills-only/) into your agent’s skills directory
+by hand. Keep `report-template.md` next to `ct-run/SKILL.md`.
 
+Upgrading from the earlier five-skill preview or a manual subset works
+with the same command. It replaces same-named skill files, keeps backups
+in `.clickthrough-backups/` and preserves the journey list, tests and
+reports. For a manual install, ask `ct-setup` to check the copy and
+protect the private paths before testing.
+
+If Git hides the skills and a nested `.gitignore` could expose other
+files, the installer leaves those rules intact and warns that the install
+is local. Review the rules before sharing. The backup directory has its
+own ignore rule to protect previous files even if installation fails.
+
+No Clickthrough runtime, rules, hooks or MCP server are needed. Keep
+`--skills-only` on installer commands. For the original engine targets, omitting it installs the full pack.
+Earlier engine settings, hooks and extra skills are left in place. Review
+installer warnings before mixing modes.
+
+### Run your first check
+
+Use a Git checkout with a commit, Bash or zsh, `shasum` or `sha256sum`, a way
+to check listening processes and your usual local development environment.
+Install at the Git root, also in a monorepo. The agent needs a YAML reader
+and an end-to-end test framework such as Playwright. The bundled Playwright
+example needs Node 20.12 or newer.
+Use disposable accounts and test data. The agent checks service destinations
+before startup. Within existing client permissions, it can restore locked
+dependencies and fetch public build images for an isolated source build.
+If the project has no browser test runner, it can add Playwright and Chromium
+for `clickthrough-tests/` only. Chromium goes into Playwright's shared browser
+cache. No global packages. Your product's own dependencies stay as they are. Missing permissions become explicit gaps.
+
+Open a new session in your project and **say what you want to test**.
+
+```text
+/ct-run test that teammates see each other's notes
 ```
-Check that the user journeys I care about work. Use ct-run.
+
+Name a feature, a page, a problem or a recent change in your own words. In
+clients without skill slash commands, write "Use ct-run to test that ...".
+The run starts like this.
+
+1. **It asks follow-up questions** about what you want to test. For example,
+   who should see the note, and whether anything is meant to stay private.
+   If you only enter `/ct-run`, it asks what you want to test first.
+2. **It maps the whole codebase.** Pages, endpoints, jobs and other ways in.
+   It asks your agent to build a code graph with a tool such as
+   [Graphify](https://github.com/Graphify-Labs/graphify) and use it. That
+   tool is separate and optional. Clickthrough does not include it, and
+   the agent asks before getting it. Without one it maps the code by hand.
+3. **It lists every journey** it finds, grouped into parts, in
+   `.clickthrough/map.md`.
+4. **It asks which part you want checked,** with the one that matches your
+   prompt first. The other parts stay on the map as not checked.
+
+Then it works out the journeys of that part, builds from source and runs
+the tests. It reconciles actual evidence with the plan and records unresolved
+failures, changed inputs and the next high-priority gap in a private report.
+
+- `/ct-run review` also pauses for confirmation of the list and priorities.
+  Give test account **variable names** only. Set values privately in the
+  ignored `clickthrough-tests/.env` or the environment.
+- `/ct-run auto` runs unattended, for example overnight or in CI. It tests
+  what the prompt names, or picks a part itself and says why. It records
+  what it would have asked.
+- `/ct-run resume` recovers unfinished work in this checkout. One run at a
+  time holds a lock. If a session ended early, `resume` takes over from it.
+- `/ct-run recheck` reruns the list after changes. Both resume and recheck
+  start a new run. A previous pass never counts as current evidence.
+
+By default, the agent rebuilds your current source and checks which
+files the running app serves. It checks required submodules separately.
+For example, a clean parent checkout can hide changes to a linked theme.
+If a new server still serves an old interface, the affected journeys
+stay unverified.
+
+If you explicitly request a particular release image, the agent
+records its immutable ID and labels the results **release only · checkout
+unverified**. A release run cannot clear a source failure or verify a fix
+in your checkout. A failed source build stays blocked.
+
+**To check every change before handoff**, add these lines to your
+`CLAUDE.md` or `AGENTS.md`. The installer leaves those files alone.
+
+```text
+After building or changing something users touch, use ct-ready-check before
+saying it is done, fixed or working. Link its report and name every journey
+it couldn't verify.
 ```
 
-The agent asks which journeys matter, writes them to
-`.clickthrough/flows.yaml` and asks you to confirm the list. Then it starts
-the app from your working tree, writes one test per journey in
-`clickthrough-tests/` and runs them. Before it starts the app, it checks
-that the app's database, auth, storage, email and payment services are
-local or a test instance you named; otherwise it asks you (with
-`/ct-run auto`, it runs no tests and says why). It asks before installing
-Playwright (the browser download is hundreds of MB). `/ct-run auto` does
-not stop for you; the report then says the list was not reviewed by a
-person. No rules file is installed, so ask the session that built
-something to run `ct-ready-check` before it says it is done. `ct-fix` fixes
-failed journeys.
+### Read the report and pick up later
 
-**Test accounts:** write them yourself in `clickthrough-tests/.env`, which
-git ignores, with names such as `CT_P1_EMAIL` and `CT_P1_PASSWORD` for
-persona P1. The agent reads only the variable names and never asks for
-credentials in chat.
+Each listed journey gets one result. **Checked** requires an executed test
+and evidence of its expected outcomes. **Failed** describes an observed
+product defect. **Couldn't verify** explains a blocker or uncertainty.
+If a run saw a problem it could not prove, the report names it next to
+the totals. It also lists practice runs that failed and what was edited
+afterwards.
+Journeys outside the list stay untested.
 
-**What you get:** a folder per check, `.clickthrough/runs/<UTC time>/`,
-with `report.md` and `evidence/` (for each journey: the Playwright trace,
-screenshots, the saved data read back, the test command with its exit code,
-and a copy of the test as it ran). Screens and traces can hold personal
-data and what the tests typed, test passwords included, so the run folder
-is kept out of git: do not share it. The report names the commit, the
-uncommitted files and a fingerprint of their content, where the app's data
-services point, and how the app was started and confirmed, and gives each
-listed journey one result:
+| Where | What survives between sessions |
+|---|---|
+| `.clickthrough/flows.yaml` | The journey list, roles, expected results, priorities and stable IDs. |
+| `.clickthrough/map.md` | The code map, your answers about the product and every journey found, by part. Review it, then commit it to share with teammates. |
+| `.clickthrough/project.md` | Confirmed setup facts such as start commands, test roles and slow screens. Review it, then commit it to share with teammates. |
+| `clickthrough-tests/` | Reusable tests and configuration. Review them before sharing. |
+| `.clickthrough/runs/<UTC time>/report.md` | A local handoff with setup, source version, previous run, open failures, decisions and next actions. |
+| `.clickthrough/runs/<UTC time>/evidence/` | Per-attempt test inputs, command, exit code, screenshots, traces and observations. |
 
-- `checked`: a test drove the running app through the journey and every
-  expected result was seen, on screen and in what was saved;
-- `failed`: an expected result was not seen; the report says what the user
-  hits;
-- `couldn't verify`: with the reason, for example the app did not start, a
-  test account was missing, or the agent could not confirm which version of
-  the app answered.
+Keep the run folders private. Traces and screenshots can contain credentials
+and personal data. This history stays in this checkout and disappears if
+you delete the run folders. A blocked run cannot clear a previous failure.
+When a test or its helpers change after failure, the agent asks a person to
+review the diff before accepting a new pass. The report lists what awaits
+your review. Reply with the journey IDs you accept and it runs them again.
 
-Journeys not on the list are not checked, and the report says so.
+**Update or remove.** Running the installer again replaces edited copies of
+the 20 skills and keeps the old ones in `.clickthrough-backups/`, which you
+can delete once you no longer need them. To remove Clickthrough, delete the
+20 `ct-*` folders from your agent's skills directory. Delete `.clickthrough/`
+and `clickthrough-tests/` too if you do not want the list, tests and history.
 
-**What it cannot do:** skills alone cannot guarantee build identity (that
-the app that answered was built from your current source), workflow
-compliance (that the agent followed every step) or a trustworthy readiness
-verdict. The results come from an agent following the skills; nothing
-enforces the steps or stops the agent from claiming completion. The
-evidence files are what support each result.
-
-**Stricter mode:** `install.sh ... --v1`, in the next section, installs the
-engine: the runner, the listed-flows gate, approvals by a person and an
-optional Stop hook. Its five skills have the same names and replace these,
-and it starts from the same journey list in `.clickthrough/flows.yaml`.
+**Limits.** The skills guide an agent. They cannot enforce the steps,
+prove the running build matches your source or guarantee release readiness.
+Review the evidence and gaps before making a release decision.
 
 ## Stricter option: the v1 preview engine
 

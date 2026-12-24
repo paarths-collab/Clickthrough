@@ -90,9 +90,9 @@ if not paths:
 v1 = sorted(glob.glob("v1/skills/*/SKILL.md"))  # the five short skills of install.sh --v1
 if v1 and len(v1) != 5:
     bad.append(f"v1/skills/ must hold the five v1 skills, found {len(v1)}")
-only = sorted(glob.glob("v1/skills-only/*/SKILL.md"))  # the five skill files of install.sh --skills-only
-if len(only) != 5:
-    bad.append(f"v1/skills-only/ must hold exactly the five v1 skills, found {len(only)}")
+only = sorted(glob.glob("v1/skills-only/*/SKILL.md"))
+if len(only) != 20 or {p.split("/")[-2] for p in only} != {p.split("/")[-2] for p in paths}:
+    bad.append("v1/skills-only/ must cover all 20 original skill names")
 for path in paths + v1 + only:
     text = open(path, encoding="utf-8").read()
     meta = yaml.safe_load(text.split("---\n")[1])

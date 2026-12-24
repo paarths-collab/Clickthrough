@@ -146,6 +146,12 @@ class SourceCommandTest(unittest.TestCase):
         self.assertEqual(cli.init_arguments([]), ['both', '.'])
         self.assertEqual(cli.init_arguments(['claude', 'app', '--with-mcp']), ['claude', 'app', '--with-mcp'])
         self.assertEqual(cli.init_arguments(['--with-hook']), ['both', '.', '--with-hook'])
+        self.assertEqual(cli.init_arguments(['--skills-only']), ['both', '.', '--skills-only'])
+        for client in ('vscode', 'antigravity', 'devin', 'junie', 'kiro', 'zed', 'visual-studio', 'hermes', 'opencode'):
+            args = [client, '.', '--skills-only']
+            self.assertEqual(cli.init_arguments(args), args)
+            with self.assertRaises(ValueError):
+                cli.init_arguments([client, '.'])
         for bad in (['app'], ['claude', 'a', 'b'], ['nope', '.'], ['claude', '.', '--force'], ['--with-mpc']):
             with self.subTest(args=bad), self.assertRaises(ValueError):
                 cli.init_arguments(bad)
@@ -423,7 +429,8 @@ class PackageTest(unittest.TestCase):
         self.assertTrue(where.endswith('site-packages/clickthrough/pack'), where)
 
     def test_init_installs_what_install_sh_installs(self):
-        for mode, flags in (('both', []), ('claude', ['--with-hook', '--with-mcp']), ('codex', []), ('plugin', [])):
+        for mode, flags in (('both', []), ('claude', ['--with-hook', '--with-mcp']), ('codex', []), ('plugin', []),
+                            ('both', ['--skills-only']), ('vscode', ['--skills-only'])):
             with self.subTest(mode=mode, flags=flags), tempfile.TemporaryDirectory() as tmp:
                 ours, theirs = new_project(tmp, 'ours'), new_project(tmp, 'theirs')
                 self.tool('init', mode, ours, *flags)
@@ -432,7 +439,13 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(sorted(a), sorted(b))
                 for rel in a:
                     self.assertEqual(a[rel], b[rel], rel)
-                self.assertIn('.clickthrough/bin/ct.py', a)
+                if '--skills-only' in flags:
+                    self.assertNotIn('.clickthrough', a)
+                    for target in (('.github',) if mode == 'vscode' else ('.agents', '.claude')):
+                        self.assertIn(target + '/skills/ct-run/report-template.md', a)
+                        self.assertEqual(sum(p.startswith(target + '/') and p.endswith('/SKILL.md') for p in a), 20)
+                else:
+                    self.assertIn('.clickthrough/bin/ct.py', a)
                 # Running it again is as safe as rerunning install.sh.
                 self.tool('init', mode, ours, *flags)
                 run(['bash', ROOT / 'install.sh', mode, theirs, *flags], cwd=theirs)

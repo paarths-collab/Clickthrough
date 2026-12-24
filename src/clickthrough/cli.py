@@ -3,10 +3,11 @@
 Every command runs an existing script of the pack, with the Python running this command, so a
 package install behaves as a clone does:
 
-  clickthrough init [MODE [PROJECT]] [--v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]
+  clickthrough init [MODE [PROJECT]] [--skills-only | --v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]
                                      install into a project (default: both .) through scripts/ct-install.py,
                                      the path install.sh takes, with the same backups and symlink refusals;
-                                     --v1 installs the five v1 skills and the listed-scope hook
+                                     --skills-only installs all 20 Markdown skills without the engine
+                                     --v1 installs the preview engine with an optional listed-scope hook
                                      (docs/listed-flows.md); --agents registers `clickthrough mcp` for each
                                      client (docs/one-mcp.md)
   clickthrough mcp [--project DIR]   the MCP server over stdio (scripts/ct-mcp.py); without --project it
@@ -29,12 +30,13 @@ from pathlib import Path
 from clickthrough import __version__
 
 HERE = Path(__file__).resolve().parent
-MODES = ('claude', 'codex', 'cursor', 'both', 'plugin')
+ENGINE_MODES = ('claude', 'codex', 'cursor', 'both', 'plugin')
+MODES = ENGINE_MODES + ('vscode', 'antigravity', 'devin', 'junie', 'kiro', 'zed', 'visual-studio', 'hermes', 'opencode')
 # ct.py commands reachable directly; anything else of ct.py goes through `clickthrough ct`.
 CT_PY_COMMANDS = ('doctor', 'run', 'status', 'resume', 'recheck', 'record', 'export')
 SHELL_TOOLS = {'collect-run': 'collect-run.sh'}
-INIT_FLAGS = ('--with-hook', '--with-mcp', '--v1')
-INIT_USAGE = ('usage: clickthrough init [%s [PROJECT]] [--v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]\n'
+INIT_FLAGS = ('--with-hook', '--with-mcp', '--v1', '--skills-only')
+INIT_USAGE = ('usage: clickthrough init [%s [PROJECT]] [--skills-only | --v1] [--with-hook] [--with-mcp] [--agents claude,codex,cursor]\n'
               'Installs Clickthrough into PROJECT (default: both, in the current folder), as install.sh does; '
               'docs/package.md' % '|'.join(MODES))
 
@@ -83,7 +85,7 @@ def usage(scripts):
 
 
 def init_arguments(args):
-    """ct-install.py arguments for `clickthrough init [MODE [PROJECT]] [--v1] [--with-hook] [--with-mcp] [--agents LIST]`.
+    """Translate `clickthrough init` arguments for ct-install.py.
 
     --agents LIST (or --agents=LIST) becomes --agents=LIST, which ct-install.py checks."""
     args = list(args)
@@ -104,6 +106,8 @@ def init_arguments(args):
             or any(f not in INIT_FLAGS for f in flags)):
         raise ValueError(INIT_USAGE)
     mode = positional[0] if positional else 'both'
+    if mode not in ENGINE_MODES and '--skills-only' not in flags:
+        raise ValueError(INIT_USAGE)
     project = positional[1] if len(positional) > 1 else '.'
     return [mode, project, *flags, *agents]
 
