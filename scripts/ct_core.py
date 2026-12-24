@@ -2090,6 +2090,212 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
     return value
 
 
+# Shareable output (docs/shareable-output.md) is default-deny for raw text. It holds facts of a known kind only:
+# a status from a closed list, a number under a count or timing key, a timestamp, a hash, an id as Clickthrough
+# writes one, an HTTP method, a path as a template, a step built from its parts, a file of the project. Everything
+# else came from the product or from a person and becomes RAW_LEFT_OUT, so a secret of a shape no pattern knows
+# cannot leak. Only --include-raw puts the raw text in, and then it goes through redact().
+RAW_LEFT_OUT = '[raw text left out; rerun with --include-raw]'
+_STATUS_WORDS = frozenset(('pass', 'passed', 'fail', 'failed', 'error', 'done', 'not run', 'not_run', 'not checked',
+                           'not_checked', 'not_catalogued', 'removed', 'untested', 'unverified', 'blocked',
+                           'likely_broken', 'not_applicable', 'skipped', 'running', 'interrupted', 'ready', 'not ready',
+                           'cannot tell', 'listed flows ready', 'open', 'fixed', 'wont_fix', 'duplicate', 'approved',
+                           'full', 'listed', 'checked', 'executed', 'agent_reported', 'local', 'docker', 'staging',
+                           'production', 'unknown', 'minor', 'moderate', 'serious', 'critical', 'low', 'medium', 'high',
+                           'p0', 'p1', 'p2', 'p3', 'browser clock only', 'loosened settings',
+                           'screenshot supplied by --image'))
+_HTTP_METHODS = frozenset(('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'))
+# The actions of a quick-check step (ct_quick.py).
+_STEP_ACTIONS = frozenset("""goto reload back forward click fill select upload press submit_twice together text count
+    usable accessibility denied focused fits clock_install clock_advance clear_cookies save_cookies restore_cookies
+    offline online clear_faults fail_request drop_response delay_request error_response""".split())
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})')
+_HASH = re.compile(r'(?:sha256:)?[0-9a-f]{64}|[0-9a-f]{40}')
+_RUN_ID = re.compile(r'\d{8}T\d{6,12}Z-[0-9a-f]{6,32}|[0-9a-f]{32}')
+# F001, P1, F001-C2 and a journey's viewport run (F001@mobile). An id of another shape may be a name.
+_ITEM_ID = re.compile(r'[A-Z]{1,4}\d{1,6}(?:[-_.][A-Z]{0,4}\d{1,6}){0,3}(?:@(?:mobile|phone|tablet|desktop))?')
+_VERSION = re.compile(r'\d{1,4}(?:\.\d{1,4}){1,3}')
+# A plain element: a tag, ids and classes made of letters. Text, attributes and generated names are left out.
+_SELECTOR = re.compile(r'(?:a|article|aside|body|button|dialog|div|fieldset|footer|form|h[1-6]|header|img|input|label|li|'
+                       r'main|nav|ol|option|p|section|select|span|summary|svg|table|tbody|td|textarea|th|tr|ul|video)?'
+                       r'(?:[#.][A-Za-z][A-Za-z_-]{0,30}){0,3}')
+_FIELD_NAME = re.compile(r'(?=.{1,48}$)_{0,2}[A-Za-z]{1,24}\d{0,3}(?:[-_.]{1,2}[A-Za-z]{1,24}\d{0,3})*')
+# Letters and digits mixed in a run this long may be a token.
+_TOKEN_RUN = re.compile(r'(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{12,}|[A-Za-z0-9]{25,}')
+# The words a path template shows. Any other segment (an id, a token, a name) is {param}.
+_ROUTE_WORDS = frozenset("""api v1 v2 v3 v4 graphql rest rpc auth login logout signin signout signup sign-in sign-out
+    sign-up register session sessions oauth callback me user users account accounts profile profiles settings
+    preferences admin dashboard home index search items item orders order products product cart checkout pay payment
+    payments billing invoice invoices health healthz ready status static assets public images img css js fonts media
+    upload uploads download downloads files file form forms comment comments post posts message messages notification
+    notifications new edit delete create update list view details reset verify confirm invite password forgot help
+    about contact docs blog news team teams project projects task tasks note notes event events report reports export
+    import data config webhooks""".split())
+# What follows one of these is a one-time token or the key of a shared link, whatever it looks like.
+_TOKEN_STEPS = frozenset('reset verify confirm invite token magic share unsubscribe callback'.split())
+# What a JSON file's fields hold, by exact name: the formats Clickthrough writes, and the method, URL and status of
+# a captured request. A field that is not here is left out.
+_FIELD_KINDS = {name: kinds for kinds, names in (
+    (('status', 'number'), 'status'),
+    (('status',), 'verdict outcome mode target severity priority impact impact_threshold evidence_source scope before '
+                  'after flag application_coverage'),
+    (('status', 'file'), 'result'),
+    (('number',), 'status_code statusCode exit_code duration duration_ms duration_seconds elapsed_ms t_ms start_ms end_ms '
+                  'ms step count failed skipped errors warnings violations failing attempts retries lapses '
+                  'sensitive_elements configured_flows selected_flows version executed agent_reported pass fail blocked '
+                  'untested unverified likely_broken'),
+    (('yes_no', 'number'), 'passed'),
+    (('yes_no',), 'blurred final_check screenshot_mask complete reproduced required'),
+    (('timestamp',), 'recorded_at started_at finished_at ended_at at timestamp'),
+    (('hash',), 'sha256 commit product_sha256 config_sha256 flow_sha256 test_sha256 test_support_sha256 '
+                'test_imports_sha256 runner_sha256'),
+    (('id',), 'id flow flow_id run_id case_id case_ids check_id check_ids bug_id journey failing_flows'),
+    (('method',), 'method'),
+    (('action',), 'action'),
+    (('selector',), 'selector'),
+    (('version',), 'axe_version'),
+    (('route',), 'url href route location redirect_to base_url'),
+    (('file', 'route'), 'path'),
+    (('file',), 'file test_file config_file artifact artifacts evidence receipt'),
+) for name in names.split()}
+
+
+def path_template(url):
+    """The path of a URL as a template, without its host, user, query and fragment: common route words stay
+    (_ROUTE_WORDS) and any other segment is {param}, as is whatever follows a step that carries a token
+    (/reset/{param}). A query shows as ?{query}."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return '/{param}'
+    segments = parts.path.lstrip('/').split('/')
+    shown = [s if s == '' or (s.lower() in _ROUTE_WORDS and (not i or segments[i - 1].lower() not in _TOKEN_STEPS))
+             else '{param}' for i, s in enumerate(segments)]
+    return '/' + '/'.join(shown) + ('?{query}' if parts.query else '')
+
+
+class ShareableView:
+    """What a shareable output shows (shareable_view). view(value, kind) is the value when it is a safe fact of that
+    kind, else RAW_LEFT_OUT; view.step(step) names a quick-check step from its parts; view.document(value) keeps the
+    structure and the safe facts of parsed JSON. With include_raw each returns raw(value, **options) instead, the
+    caller's redaction. `left_out` counts what was replaced. The caller's own `keys` (lower case) and `patterns`
+    leave a value out too, and so does any secret or personal shape ct_core knows."""
+
+    def __init__(self, include_raw=False, raw=redact, root=None, keys=(), patterns=()):
+        self.include_raw, self.raw, self.keys = include_raw, raw, keys
+        self.patterns = [re.compile(pattern) for pattern in patterns]
+        self.root = None if root is None else Path(root).resolve()
+        self.left_out = 0
+        self._seen = {}     # {(kind, text): fact}, for the names and statuses a long file repeats
+
+    def __call__(self, value, kind='text', **options):
+        if self.include_raw:
+            return self.raw(value, **options)
+        found = self.fact(value, kind)
+        return self._out() if found is None else found
+
+    def _out(self):
+        self.left_out += 1
+        return RAW_LEFT_OUT
+
+    def fact(self, value, kind):
+        """`value` as a safe fact of `kind`, or None. Kinds: status, number, yes_no, timestamp, hash, id, method,
+        action, selector, version, route, file, name. Text of any other kind is never one."""
+        if isinstance(value, bool):
+            return value if kind == 'yes_no' else None
+        if isinstance(value, (int, float)):
+            return value if kind == 'number' and abs(value) < 10 ** 9 and not self._refused(str(value)) else None
+        if not isinstance(value, str) or len(value) > 2000:
+            return None
+        if (kind, value) not in self._seen:
+            self._seen[kind, value] = self._text_fact(value, kind)
+        return self._seen[kind, value]
+
+    def _text_fact(self, value, kind):
+        if kind == 'route':
+            return path_template(value)
+        safe = {'status': lambda: value.lower() in _STATUS_WORDS,
+                'timestamp': lambda: _TIMESTAMP.fullmatch(value),
+                'hash': lambda: _HASH.fullmatch(value),
+                'id': lambda: _RUN_ID.fullmatch(value) or _ITEM_ID.fullmatch(value),
+                'method': lambda: value in _HTTP_METHODS,
+                'action': lambda: value in _STEP_ACTIONS,
+                'selector': lambda: value and _SELECTOR.fullmatch(value),
+                'version': lambda: _VERSION.fullmatch(value),
+                'name': lambda: _FIELD_NAME.fullmatch(value),
+                'file': lambda: self._project_file(value)}.get(kind)
+        return value if safe and safe() and not self._refused(value) else None
+
+    def _refused(self, text):
+        return unredacted(text, personal=True) or any(p.search(text) for p in self.patterns)
+
+    def _project_file(self, value):
+        """Whether `value` names a file that exists inside the project, with no part that looks like a token (the
+        folder of a run or an attempt is named by its id)."""
+        parts = value.split('/')
+        if self.root is None or not all(re.fullmatch(r'[\w.+-]{1,200}', part, re.A) and part not in ('.', '..') and (
+                _RUN_ID.fullmatch(part.split('.')[0]) or not _TOKEN_RUN.search(part)) for part in parts):
+            return False
+        try:
+            path = (self.root / value).resolve()
+            return path.is_relative_to(self.root) and path.is_file()
+        except (OSError, RuntimeError):     # a loop of links
+            return False
+
+    def step(self, step, **options):
+        """A quick-check step from its parts: the action, the HTTP method, its paths as templates and a plain
+        selector. What it types, expects, attaches or presses is left out."""
+        if self.include_raw:
+            return self.raw(step, **options)
+        if not isinstance(step, dict):
+            return self._out()
+        parts = [self.fact(step.get('action'), 'action') or 'step', self.fact(step.get('method'), 'method')]
+        parts += [self.fact(step.get(key), 'route') for key in ('path', 'redirect_to')]
+        if step.get('selector'):
+            parts.append(self.fact(step['selector'], 'selector') or '(an element)')
+        if isinstance(step.get('steps'), list):
+            parts.append('(' + ', '.join(self.step(s) for s in step['steps']) + ')')
+        return ' '.join(part for part in parts if part)
+
+    def document(self, value):
+        """Parsed JSON with its structure, its plain field names (another one is shown by its number) and, under the
+        fields of _FIELD_KINDS, their safe facts. A file name used as a field holds that file's hash."""
+        return self.raw(value) if self.include_raw else self._document(value, ())
+
+    def _document(self, value, kinds):
+        if value is None:
+            return None
+        if isinstance(value, list):
+            return [self._document(item, kinds) for item in value]
+        if not isinstance(value, dict):
+            found = [fact for fact in (self.fact(value, kind) for kind in kinds) if fact is not None]
+            return found[0] if found else self._out()
+        out = {}
+        for number, (key, item) in enumerate(value.items(), 1):
+            is_file = ('.' in key or '/' in key) and self.fact(key, 'file') is not None
+            inside = _FIELD_KINDS.get(key, ('hash',) if is_file else ())
+            secret = _names_secret(key, item) or key.lower() in self.keys
+            if not is_file and self.fact(key, 'name') is None:
+                self.left_out += 1
+                key = f'[name {number} left out]'
+            out[key] = self._out() if secret else self._document(item, inside)
+        return out
+
+
+def shareable_view(include_raw=False, raw=redact, root=None, keys=(), patterns=()):
+    """The one builder of what a shareable output shows (ShareableView). ct.py export uses it for a file and for a
+    browser run; another output that leaves the machine should too."""
+    return ShareableView(include_raw, raw, root, keys, patterns)
+
+
+def add_include_raw(parser):
+    """The --include-raw option of a command that writes a shareable output."""
+    parser.add_argument('--include-raw', action='store_true', help='also put raw text (logs, page text, error messages, '
+                        'titles, values, URLs with their queries) in the shared copy, redacted by pattern. By default it '
+                        'is left out and only structured facts go in (docs/shareable-output.md)')
+
+
 def flow_digest(flow):
     fields = ('id', 'goal', 'route', 'persona', 'surfaces', 'start', 'preconditions',
               'steps', 'persisted', 'side_effects', 'target', 'read_only', 'test_file')

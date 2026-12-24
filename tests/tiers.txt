@@ -47,6 +47,7 @@ fast test_release_limits_docs
 fast test_report_template
 fast test_responsive_demo
 fast test_run_cost
+fast test_shareable_default_deny
 fast test_skill_guidance
 fast test_skill_references
 fast test_skills_only_content

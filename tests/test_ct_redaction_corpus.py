@@ -370,7 +370,7 @@ class CoreTest(unittest.TestCase):
 
 class ExportTest(unittest.TestCase):
     def export(self, root, *args):
-        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', '--include-raw', *args], cwd=root, text=True,
                               capture_output=True, timeout=60)
 
     def test_file_export_removes_every_sentinel_and_keeps_ordinary_text(self):
@@ -675,7 +675,7 @@ class SplitTextTest(unittest.TestCase):
     terminal output events, a header and its value as two list items."""
 
     def export(self, root, *args):
-        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', '--include-raw', *args], cwd=root, text=True,
                               capture_output=True, timeout=60)
 
     def test_private_key_one_line_per_json_value_is_exported_redacted(self):
@@ -804,7 +804,7 @@ class Round3Test(unittest.TestCase):
                                                                for p in parts))
                     (Path(tmp) / 'c.json').write_text(json.dumps({'stdout_lines': parts, 'rc': 0}))
                     for name in ('c.jsonl', 'c.json'):
-                        out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--out', 'o-' + name],
+                        out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--include-raw', '--out', 'o-' + name],
                                              cwd=tmp, text=True, capture_output=True, timeout=60)
                         self.assertEqual(out.returncode, 0, out.stderr)
                         made['export ' + name] = (Path(tmp) / ('o-' + name)).read_text()

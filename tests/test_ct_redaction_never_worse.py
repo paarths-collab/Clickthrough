@@ -191,7 +191,7 @@ class NeverWorseThanV1Test(unittest.TestCase):
                     src.write_text(''.join(text.replace('\n', ' ') + '\n' for text, _ in cases))
                 else:
                     src.write_text(''.join(json.dumps({'text': text}) + '\n' for text, _ in cases))
-                out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', src.name, '--out', 'o' + suffix],
+                out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', src.name, '--out', 'o' + suffix],
                                      cwd=tmp, text=True, capture_output=True, timeout=600)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 made = (Path(tmp) / ('o' + suffix)).read_text()
@@ -221,7 +221,7 @@ class Round5Test(unittest.TestCase):
                     made = {}
                     (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps({'type': 'console', 'text': p}) + '\n'
                                                                for p in parts))
-                    out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'c.jsonl', '--out', 'o.jsonl'],
+                    out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', 'c.jsonl', '--out', 'o.jsonl'],
                                          cwd=tmp, text=True, capture_output=True, timeout=60)
                     self.assertEqual(out.returncode, 0, out.stderr)
                     made['export .jsonl'] = (Path(tmp) / 'o.jsonl').read_text()
@@ -261,7 +261,7 @@ class Round5Test(unittest.TestCase):
     def test_export_of_a_log_with_such_values_hides_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / 'a.log').write_text('password=Summer#2024LEAKA\ntoken=abc%LEAKB9\ntoken=abc\'LEAKF9\n')
-            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'a.log', '--out', 'o.log'],
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', 'a.log', '--out', 'o.log'],
                                  cwd=tmp, text=True, capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             made = (Path(tmp) / 'o.log').read_text()
@@ -330,7 +330,7 @@ class Round6Test(unittest.TestCase):
     def test_ct_export_hides_a_token_after_a_control_character(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / 'c.log').write_text('\x1b]0;deploy\x07ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123LEAKOSC\n')
-            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'c.log', '--out', 'o.log'],
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', 'c.log', '--out', 'o.log'],
                                  cwd=tmp, text=True, capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertNotIn('LEAKOSC', (Path(tmp) / 'o.log').read_text())
@@ -450,7 +450,7 @@ class Round7Test(unittest.TestCase):
             (Path(tmp) / 'c.log').write_text(''.join(t + '\n' for t in texts), encoding='utf-8')
             (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps({'text': t}) + '\n' for t in texts))
             for name in ('c.log', 'c.jsonl'):
-                out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--out', 'o-' + name,
+                out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', name, '--out', 'o-' + name,
                                       '--redact-key', 'pin', '--redact-pattern', 'note:.*'],
                                      cwd=tmp, text=True, capture_output=True, timeout=60)
                 self.assertEqual(out.returncode, 0, out.stderr)
@@ -475,7 +475,7 @@ class Round7Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             records = [{'type': 'log', 'text': p} for parts, _ in SPLIT_RECORDS for p in parts]
             (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
-            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'c.jsonl', '--out', 'o.jsonl'],
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', 'c.jsonl', '--out', 'o.jsonl'],
                                  cwd=tmp, text=True, capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             made = (Path(tmp) / 'o.jsonl').read_text()
@@ -535,7 +535,7 @@ class LastRoundTest(unittest.TestCase):
         self.assertNotIn('LEAK', CR.scrub_text(json.dumps(doc), '.json'))
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / 'h.json').write_text(json.dumps(doc))
-            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'h.json', '--out', 'o.json'],
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', '--include-raw', 'h.json', '--out', 'o.json'],
                                  cwd=tmp, text=True, capture_output=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertNotIn('LEAK', (Path(tmp) / 'o.json').read_text())

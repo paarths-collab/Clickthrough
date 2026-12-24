@@ -254,7 +254,7 @@ class LifecycleTest(unittest.TestCase):
             root = Path(tmp)
             original = {'password': 'fake-password', 'nested': {'api_key': 'fake-key'}, 'url': 'https://example.test/?token=fake-token', 'email': 'synthetic@example.test'}
             (root / 'input.json').write_text(json.dumps(original))
-            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct.py'), 'export', 'input.json', '--out', 'sanitized.json', '--redact-key', 'email')
+            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct.py'), 'export', 'input.json', '--out', 'sanitized.json', '--redact-key', 'email', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertNotIn('fake-', (root / 'sanitized.json').read_text())
             self.assertEqual(json.loads((root / 'input.json').read_text()), original)

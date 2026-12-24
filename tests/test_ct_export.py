@@ -65,7 +65,7 @@ class FileExportTest(unittest.TestCase):
                 if suffix.startswith('.json'):
                     text = json.dumps({'note': text, 'email': 'person8@example.com'})
                 (Path(tmp) / f'in{suffix}').write_text(text + '\n')
-                out = export(tmp, f'in{suffix}', '--out', f'out{suffix}{suffix}', '--redact-key', 'Email')
+                out = export(tmp, f'in{suffix}', '--out', f'out{suffix}{suffix}', '--redact-key', 'Email', '--include-raw')
                 self.assertEqual(out.returncode, 0, out.stderr)
                 made = (Path(tmp) / f'out{suffix}{suffix}').read_text()
                 self.assertNotRegex(made, r'person\d@|Person F', suffix)
@@ -86,7 +86,7 @@ class BrowserRunExportTest(unittest.TestCase):
     def test_report_has_the_results_and_none_of_the_private_details(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = self.project(tmp)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'shared/check.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'shared/check.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'shared/check.md').read_text()
             for wanted in ('F001', 'F002', 'Sign in', 'fail', 'pass', 'Mode: local', 'not a whole-product readiness verdict',
@@ -139,7 +139,7 @@ class BrowserRunExportTest(unittest.TestCase):
             data = summary(tmp)
             data['flows'][1]['title'] = 'Key ' + 'AKIA' + 'ABCDEFGHIJKLMNOP' + ' pasted in a title for customer-4711'
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--redact-pattern', r'customer-\d+')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--redact-pattern', r'customer-\d+', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             self.assertNotIn('AKIAABCDEFGHIJKLMNOP', text)
@@ -167,7 +167,7 @@ class BrowserRunExportTest(unittest.TestCase):
             steps.append({'action': 'together', 'steps': [{'actor': 'ann', 'action': 'fill', 'selector': '#c', 'value': 'hunter2-secret'}]})
             data['flows'] = [{'id': 'F001', 'title': 't', 'status': 'pass', 'steps': steps}]
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             self.assertNotIn('hunter2-secret', text)
@@ -180,7 +180,7 @@ class BrowserRunExportTest(unittest.TestCase):
             data['flows'][0]['error'] = (f'h1 not found; see {other}/F001/trace.png, {Path(other).resolve()}/F001/log.txt '
                                          'and /usr/local/share/ci-runner/run.log, /work/out/F001/x.png at http://127.0.0.1:4318/login')
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             for private in (other, str(Path(other).resolve()), '/usr/local/share', 'ci-runner', '/work/out'):
@@ -195,7 +195,7 @@ class BrowserRunExportTest(unittest.TestCase):
                                          'log written to:/srv/ci-agent-7/build/log.txt; trace in /Volumes/Jane Doe Backup/proj/'
                                          'run.log; retry at http://127.0.0.1:4318/login')
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             for private in ('acme-internal', 'ci-agent-7', '/srv', 'Jane', 'Doe', 'Backup', 'run.log'):
@@ -211,7 +211,7 @@ class BrowserRunExportTest(unittest.TestCase):
                                         {'action': 'goto', 'path': '/users/42/orders'},
                                         {'action': 'goto', 'path': '/private/messages/1'}]}]
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             for kept in ('/home/dashboard', '/users/42/orders', '/private/messages/1'):
@@ -225,7 +225,7 @@ class BrowserRunExportTest(unittest.TestCase):
                                          '/Volumes/Jane Doe Backup/My Notes.txt done; cc -I/opt/acme-internal/include '
                                          'failed; wrote /home/ci/out/Final Report.pdf; retry at http://127.0.0.1:4318/login')
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             for private in ('Big Backup', 'Disk', 'x.txt', 'Jane', 'Notes.txt', 'acme-internal', 'Final', 'Report.pdf'):
@@ -244,7 +244,7 @@ class BrowserRunExportTest(unittest.TestCase):
                 '/opt/work/app/[tenant-acme]/page.tsx; /opt/work/a,b/secret-client/x.js; '
                 'retry at http://127.0.0.1:4318/home/dashboard done')
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             for private in ('acme-internal', 'acme-merger', 'client/app.js', 'tenant-acme', 'page.tsx',
@@ -265,7 +265,7 @@ class BrowserRunExportTest(unittest.TestCase):
                                        'log in /private/var/ci/log.txt',
                               'warnings': ['navigation to /home/dashboard was slow']}]
             folder = self.project(tmp, data)
-            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             text = (Path(tmp) / 'a.md').read_text()
             self.assertIn('## F001 · A signed-out visitor cannot read /private/messages/1: fail', text)
@@ -278,7 +278,7 @@ class BrowserRunExportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             original = {'password': 'fake-password', 'note': 'kept', 'list': [{'api_key': 'fake-key'}]}
             (Path(tmp) / 'input.json').write_text(json.dumps(original))
-            out = export(tmp, 'input.json', '--out', 'out.json')
+            out = export(tmp, 'input.json', '--out', 'out.json', '--include-raw')
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(json.loads((Path(tmp) / 'out.json').read_text()),
                              {'password': '<redacted>', 'note': 'kept', 'list': [{'api_key': '<redacted>'}]})
