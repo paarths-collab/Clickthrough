@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -846,6 +847,47 @@ class CommitListTest(unittest.TestCase):
                 out = self.install(root, 'claude', *flags)[0].stdout
                 backup = Path(out.split('Backup of replaced files: ')[1].splitlines()[0])
                 self.assertTrue((backup / '.claude/skills/ct-run/SKILL.md').is_file())
+
+
+class InstallCommandTest(unittest.TestCase):
+    """Each documented command that downloads the pack and installs it works as it is printed, and works again."""
+
+    def commands(self):
+        blocks = re.findall(r'```bash\n(.*?)```', (ROOT / 'README.md').read_text(), re.S)
+        found = [block for block in blocks if 'git clone' in block and 'install.sh' in block]
+        self.assertEqual(len(found), 3, found)   # the skills only, the v1 preview and the full pack
+        fix = run(ROOT, sys.executable, '-c', 'import sys; sys.path.insert(0, "scripts"); import ct; print(ct.INSTALL_FIX)')
+        self.assertEqual(fix.returncode, 0, fix.stderr)
+        return [*found, fix.stdout]
+
+    def test_it_can_be_run_twice_in_bash_and_zsh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(os.path.realpath(tmp))
+            pack, project, tools, log = base / 'pack', base / 'my project', base / 'tools', base / 'log'
+            for folder in (pack, project, tools, base / 'new'):
+                folder.mkdir()
+            (pack / 'install.sh').write_text('printf "%s\\n" "$PWD $*" >> "$CT_TEST_LOG"\n')
+            for args in (('init', '-q', '-b', 'main'), ('add', '-A'),
+                         ('-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'commit.gpgsign=false',
+                          'commit', '-qm', 'pack')):
+                self.assertEqual(run(pack, 'git', *args).returncode, 0)
+            # The real mktemp, but in this test's own folder: macOS does not let TMPDIR choose it.
+            (tools / 'mktemp').write_text('#!/bin/sh\n[ "$*" = -d ] && exec %s -d %s/new/tmp.XXXXXX\n'
+                                          % (shlex.quote(shutil.which('mktemp')), shlex.quote(str(base))))
+            (tools / 'mktemp').chmod(0o755)
+            env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'CT_TEST_LOG': str(log),
+                   'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'url.file://%s.insteadOf' % pack,
+                   'GIT_CONFIG_VALUE_0': 'https://github.com/paarths-collab/Clickthrough.git'}
+            for command in self.commands():
+                expected = ' '.join(command.split('install.sh')[1].strip().strip('"').split())
+                for shell in filter(shutil.which, ('bash', 'zsh')):
+                    with self.subTest(command=command, shell=shell):
+                        log.write_text('')
+                        for _ in range(2):
+                            out = subprocess.run([shell, '-c', command], cwd=project, env=env, text=True, capture_output=True)
+                            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                        self.assertEqual(log.read_text().splitlines(), ['%s %s' % (project, expected)] * 2)
+            self.assertEqual(list(project.iterdir()), [])   # nothing is cloned into the project
 
 
 def example_stop_entries():

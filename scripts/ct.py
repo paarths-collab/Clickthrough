@@ -118,8 +118,9 @@ def pip_fix(packages):
 
 
 PYYAML_FIX = pip_fix("'PyYAML>=6,<7'") + (f' && {VENV_PYTHON} .clickthrough/bin/ct.py doctor' if MANAGED else '')
-INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
-               '&& bash /tmp/clickthrough/install.sh both .')
+# A new folder each time, so it can be run again. No double quotes: doctor prints this inside JSON.
+INSTALL_FIX = ('pack=$(mktemp -d) && git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git $pack '
+               '&& bash $pack/install.sh both .')
 # Every line install.sh adds to .gitignore: run logs, proof and complaints can hold private data, the
 # backups and lock are install state, .results/ holds saved sign-in state and stack/env.test holds local
 # test values. tests/test_ct_doctor.py fails when this list and install.sh's list differ.

@@ -39,18 +39,23 @@ For example, a private support note should be visible to an agent and
 absent from the customer portal and test inbox. If the mail worker never
 runs, the report flags email privacy as unverified.
 
-### Install from this checkout
+### Install the skills
 
-From the root of a Clickthrough checkout containing `v1/skills-only/`,
-replace the project path below. The skills-only installer uses Bash and
-`python3` (3.9 or newer) with the standard library.
+Run this in the root folder of your project. It downloads Clickthrough to a
+new temporary folder and installs the skills for Claude Code. It needs Git,
+Bash and `python3` (3.9 or newer) with the standard library.
 
 ```bash
-bash install.sh claude /path/to/your-web-app --skills-only
+pack=$(mktemp -d) &&
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git "$pack" &&
+bash "$pack/install.sh" claude . --skills-only
 ```
 
-Choose a [target for any of 12 clients](docs/skills-only-integrations.md).
-`both` installs the Claude Code and Codex paths. The installer copies 20 `SKILL.md` files and
+For another client, replace `claude` with its name from the
+[table of 12 clients](docs/skills-only-integrations.md), such as `cursor` or
+`codex`. `both` installs the Claude Code and Codex paths. If you already have
+a checkout of Clickthrough, run its `install.sh` in the same way, with your
+project's path in place of the dot. The installer copies 20 `SKILL.md` files and
 the report template, backs up replaced files and adds private paths to
 `.gitignore`. You can also copy all 20 folders under
 [`v1/skills-only/`](v1/skills-only/) into your agent’s skills directory
@@ -211,8 +216,9 @@ Review the evidence and gaps before making a release decision.
 Python 3.11 or newer with PyYAML):
 
 ```bash
-git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough
-bash /tmp/clickthrough/install.sh claude . --v1 --with-hook
+pack=$(mktemp -d) &&
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git "$pack" &&
+bash "$pack/install.sh" claude . --v1 --with-hook
 ```
 
 `--v1` installs the five v1 skills, rules that point at the listed-flows
@@ -280,7 +286,9 @@ own configured journeys. This is a scoped check, not a full release verdict.
 **1. Install.** Ask your agent, from your project root:
 
 ```bash
-git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough && bash /tmp/clickthrough/install.sh both .
+pack=$(mktemp -d) &&
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git "$pack" &&
+bash "$pack/install.sh" both .
 ```
 
 Commit what it adds and merge it into your default branch.
@@ -291,13 +299,17 @@ version, built from a clone; it is not on PyPI) and run `clickthrough init`,
 which installs the same files through the same installer:
 
 ```bash
-python3 -m pip wheel --no-deps -w /tmp/clickthrough/dist /tmp/clickthrough
-pipx install /tmp/clickthrough/dist/clickthrough-2.1.0.dev0-py3-none-any.whl   # or: uv tool install, or pip in a virtual environment
+pack=$(mktemp -d) &&
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git "$pack" &&
+python3 -m pip wheel --no-deps -w "$pack/dist" "$pack" &&
+pipx install "$pack/dist/clickthrough-2.1.0.dev0-py3-none-any.whl" &&
 clickthrough init both .
 ```
 
-The wheel is written inside the clone, so nothing is added to your project.
-`uvx --from /tmp/clickthrough/dist/clickthrough-2.1.0.dev0-py3-none-any.whl clickthrough mcp` runs the MCP server without
+In place of `pipx install` you can use `uv tool install`, or `python3 -m pip install`
+in a virtual environment. The wheel is written inside the clone, so nothing is added to your project.
+In the same terminal,
+`uvx --from "$pack/dist/clickthrough-2.1.0.dev0-py3-none-any.whl" clickthrough mcp` runs the MCP server without
 installing anything. Every tool is a subcommand (`clickthrough history`, `clickthrough check`);
 see [the package](docs/package.md).
 
