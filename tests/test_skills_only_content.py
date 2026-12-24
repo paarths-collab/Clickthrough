@@ -602,7 +602,7 @@ class FalseCheckedTest(unittest.TestCase):
         self.assertIn('before the totals', flat(section(read('ct-evaluate'), 'Deliver the report')))
         lines = TEMPLATE.read_text(encoding='utf-8').splitlines()
         totals = next(i for i, line in enumerate(lines) if "couldn't verify.**" in line)
-        self.assertTrue(lines[totals + 2].startswith('**Problems seen, not proven:**'), lines[totals + 2])
+        self.assertTrue(lines[totals - 2].startswith('**Problems seen, not proven:**'), lines[totals - 2])
 
     def test_a_failed_practice_run_is_kept_and_named_in_the_report(self):
         # A real run fixed a test after a failed dry run, then reported `checked` without mentioning either.

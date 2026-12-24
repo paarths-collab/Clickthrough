@@ -16,9 +16,9 @@
 - Independent: <yes | no, same session built or changed the product>
 - Installed for this check: <tools or nothing>
 
-**<current source | release only · checkout unverified>** · **<N> listed · <a> checked · <b> failed · <c> couldn't verify.** The map holds <M> journeys. Journeys not on the list were not checked.
-
 **Problems seen, not proven:** <flow ID, what the user saw and what is missing to prove it, or none>
+
+**<current source | release only · checkout unverified>** · **<N> listed · <a> checked · <b> failed · <c> couldn't verify.** The map holds <M> journeys. Journeys not on the list were not checked.
 
 **Practice runs:** <flow ID, how many ran and failed, cause of each failure, what was edited and the diff link, or none>
 
