@@ -1295,7 +1295,7 @@ def support_bytecode(parts):
             and parts[-1].lower().endswith('.pyc') and not support_skipped(parts[:-2]))
 
 
-MAX_LINKED_FOLDERS = 10_000   # folders _files_below lists again under another name before it stops adding names
+MAX_LINKED_FOLDERS = 1_000   # folders _files_below lists again under another name before it stops adding names
 
 
 def _files_below(root, folder, cut=None):
@@ -1339,9 +1339,10 @@ def _unlisted_files(root, missing, read, cut=None):
         parts = name.split('/')
         if parts[0] in ('', '.', '..') or '.git' in parts or GENERATED & set(parts):
             continue
-        if os.path.isfile(root / name):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
             out.add(name)
-        elif os.path.isdir(root / name):
+        elif os.path.isdir(path):
             out |= _files_below(root, name, cut)
     first = {}
     for name in sorted(out):

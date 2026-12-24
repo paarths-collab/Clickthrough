@@ -350,6 +350,70 @@ class HelperUnderAnotherNameTests(unittest.TestCase):
                              "e2e/made.js": "", "dist/app.js": "", ".gitignore": "made.js\ndist/\n"}, git=True)
         self.assertEqual(self.imports(root, "e2e/t.spec.js"), ["e2e/made.js"])
 
+    def test_a_script_helper_git_ignores_is_recorded_beside_a_listed_file_the_import_may_mean_too(self):
+        # Node loads the ignored file in each case: a compiled .js before the .ts, a file before a folder's index,
+        # and the index of a folder in which Git lists other files only.
+        for spec, listed, ignored in (("./made", "made.ts", "made.js"), ("./made.js", "made.ts", "made.js"),
+                                      ("./made", "made/index.js", "made.js"), ("./lib", "lib/util.js", "lib/index.js")):
+            with self.subTest(spec=spec, listed=listed):
+                root = self.project({"e2e/t.spec.js": f"require('{spec}');\n", f"e2e/{listed}": "", f"e2e/{ignored}": "",
+                                     ".gitignore": f"/e2e/{ignored}\n"}, git=True)
+                found = self.imports(root, "e2e/t.spec.js")
+                self.assertIn(f"e2e/{ignored}", found)
+                if not listed.startswith("lib/"):
+                    self.assertIn(f"e2e/{listed}", found)
+
+    def test_what_a_linked_helper_imports_is_recorded_beside_the_link_and_beside_the_real_file(self):
+        # Node looks a relative import up beside the real file: that is the last file named in each case.
+        cases = (
+            (".claude/t.spec.js", "require('./a/x.js');\n", (".claude/a", "m/c"),
+             {".claude/m/c/x.js": "require('../h.js');\n", ".claude/m/h.js": ""}, [".claude/a/x.js", ".claude/m/h.js"]),
+            ("clickthrough-tests/t.spec.js", "require('./helpers/login.js');\n", ("clickthrough-tests/helpers", "../shared/helpers"),
+             {"shared/helpers/login.js": "require('../config.js');\n", "shared/config.js": ""}, ["shared/config.js"]),
+            ("e2e/t.spec.js", "require('./x.js');\n", ("e2e/x.js", "../shared/x.js"),
+             {"shared/x.js": "require('./h.js');\n", "shared/h.js": "", "e2e/h.js": ""}, ["e2e/h.js", "e2e/x.js", "shared/h.js"]),
+            ("e2e/t.spec.js", "require('./x.js');\n", ("e2e/x.js", "../shared/x.js"),
+             {"shared/x.js": "const all = import.meta.glob('./parts/*.js');\n", "shared/parts/p.js": ""},
+             ["e2e/x.js", "shared/parts/p.js"]),
+            ("e2e/t.spec.js", "import './x.css';\n", ("e2e/x.css", "../shared/x.css"),
+             {"shared/x.css": "@import 'h.css';\n", "shared/h.css": ""}, ["e2e/x.css", "shared/h.css"]),
+            ("e2e/t.spec.js", "require('./x.js');\n", ("e2e/x.js", "../shared/x.js"),
+             {"shared/x.js": "require('./made.js');\n", "shared/made.js": "", ".gitignore": "made.js\n"},
+             ["e2e/x.js", "shared/made.js"]),
+        )
+        for test, text, link, files, expected in cases:
+            for git in (False, True):
+                with self.subTest(files=list(files), git=git):
+                    root = self.project({test: text, **files}, [link], git=git)
+                    self.assertEqual(self.imports(root, test), expected)
+
+    def test_a_linked_helper_that_imports_a_file_outside_the_project_is_listed_as_not_followed(self):
+        for text in ("require('./h.js');\n", "const all = import.meta.glob('./parts/*.js');\n"):
+            for git in (False, True):
+                with self.subTest(text=text, git=git):
+                    root = self.project({"app/e2e/t.spec.js": "require('./x.js');\nrequire('./lib/y.js');\n", "shared/x.js": text,
+                                         "shared/h.js": "", "shared/lib/y.js": "require('./z.js');\n", "shared/lib/z.js": ""},
+                                        [("app/e2e/x.js", "../../shared/x.js"), ("app/e2e/lib", "../../shared/lib")]) / "app"
+                    if git:
+                        subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+                        subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+                    found = ct_core.test_imports(root, "e2e/t.spec.js")
+                    # What the linked folder itself holds is reached through the link, so it is recorded.
+                    self.assertEqual(list(found["files"]), ["e2e/lib/y.js", "e2e/lib/z.js", "e2e/x.js"])
+                    self.assertEqual([u["path"] for u in found["unresolved"]], ["e2e/x.js"])
+                    self.assertIn("outside the project", found["unresolved"][0]["reason"])
+
+    def test_a_few_folders_that_all_link_to_each_other_are_not_listed_under_every_name(self):
+        # Seven folders of five files gave 50,036 names, and more than ten seconds for each flow.
+        many = range(7)
+        root = self.project({**{f".claude/d{i}/f{n}.js": "" for i in many for n in range(5)},
+                             ".claude/t.spec.js": "require('./d0/l1/l2/l3/l4/l5/l6/f0.js');\n"},
+                            [(f".claude/d{i}/l{j}", f"../d{j}") for i in many for j in many if i != j])
+        self.assertLess(len(ct_core._files_below(root, ".claude")), 10_000)
+        found = ct_core.test_imports(root, ".claude/t.spec.js")
+        self.assertEqual(list(found["files"]), [".claude/d0/l1/l2/l3/l4/l5/l6/f0.js"])
+        self.assertEqual([u["path"] for u in found["unresolved"]], [".claude"])
+
 
 class DotdotAfterLinkEndToEndTest(unittest.TestCase):
     """N6 repair round 2: `test_file: .claude/a/../F1.js` with a committed link `.claude/a -> b/c`. The resolver

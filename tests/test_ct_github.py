@@ -958,6 +958,27 @@ class TreeBindingTests(Fixture):
                 self.assert_policy_refusal(rel)
                 self.reset()
 
+    def test_a_script_helper_git_ignores_counts_until_it_is_committed(self):
+        import ct_core
+        self.commit_audit_files()
+        self.write(".gitignore", ".clickthrough/runs/\ngenerated/\n/e2e/made.js\n")
+        self.write("e2e/made.ts", "// source\n")
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: e2e/f001.spec.js\n"
+                   "  status: pass\n  last_run:\n    result: .clickthrough/runs/r1/result.json\n")
+        for name, rel in (("./generated/client.js", "e2e/generated/client.js"), ("./made", "e2e/made.js")):
+            with self.subTest(rel):
+                self.write("e2e/f001.spec.js", "require('%s')\n" % name)
+                self.commit_all()
+                self.write(rel, "// generated\n")
+                imports = ct_core.test_imports(self.project, "e2e/f001.spec.js")["files"]
+                self.assertIn(rel, imports)
+                self.write(".clickthrough/runs/r1/result.json", json.dumps({"test_imports": imports}))
+                self.assertEqual(GH.uncommitted_product_changes(self.project), [rel])
+                self.assert_policy_refusal(rel)
+                git(self.project, "add", "-f", rel)
+                self.commit_all()
+                self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+
     def link(self, rel, target):
         path = os.path.join(self.project, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
