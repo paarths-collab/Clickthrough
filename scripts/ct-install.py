@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -594,11 +595,17 @@ def protect_backup(root, backup):
         raise ValueError('cannot verify custom backup ignore rules outside Git')
 
 
-def run_transaction(pack, target, root, v1=False, skills_only=False):
+def run_transaction(pack, target, root, v1=False, skills_only=False, owned=()):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
-    # install.sh copies through this script (put), with the interpreter running it now.
+    with tempfile.NamedTemporaryFile(prefix='ct-install-') as log:
+        record_owned(log.name, owned)
+        return run_script(pack, target, root, v1, skills_only, log.name)
+
+
+def run_script(pack, target, root, v1, skills_only, log):
+    # install.sh copies through this script (put), with the interpreter running it now; put adds what it wrote to log.
     env = {k: v for k, v in os.environ.items() if k not in ('CT_INSTALL_V1', 'CT_INSTALL_SKILLS_ONLY')}
-    env.update(CT_INSTALL_PYTHON=sys.executable)
+    env.update(CT_INSTALL_PYTHON=sys.executable, CT_INSTALL_OWNED=log)
     if v1:
         env['CT_INSTALL_V1'] = '1'
     if skills_only:
@@ -614,6 +621,60 @@ def run_transaction(pack, target, root, v1=False, skills_only=False):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
         raise
+
+
+# Files an install creates once and leaves to the project from then on: a later change to one is not the install's.
+KEPT_PATHS = ('.clickthrough/flows.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/bugs.yaml',
+              '.clickthrough/coverage.yaml', 'clickthrough-tests/.gitattributes')
+OUTPUT_PATHS = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', 'clickthrough-tests/.results/')
+
+
+def record_owned(log, names):
+    """Add project-relative names to the list of the files this install wrote or edited."""
+    with open(log, 'a', encoding='utf-8', errors='surrogateescape') as stream:
+        stream.writelines(name + '\n' for name in names)
+
+
+def commit_list(root, owned, folders=()):
+    """What to give `git add` for this install: the files it owns that Git holds in no version yet, or in another
+    than the one on disk. Never a file it does not own, one Git ignores or a private one. A folder in `folders` (or
+    one below it) is given as one name when every changed file in it is the install's. Outside Git, where nothing is
+    committed yet, every file there is counts."""
+    owned, kept = set(owned), set(KEPT_PATHS)
+    folders = [*folders, *(old for old, _ in RENAMES)]
+    tops = sorted({*owned, *kept, *folders, *(new for _, new in RENAMES)})
+
+    def listed(*options):
+        try:
+            out = subprocess.run(['git', '--literal-pathspecs', '-C', str(root), 'ls-files', '-z', *options, '--', *tops],
+                                 capture_output=True)
+        except OSError:   # no git here
+            return None
+        return None if out.returncode else {n for n in os.fsdecode(out.stdout).split('\0') if n}
+    new, changed = listed('--others', '--exclude-standard'), listed('--modified')   # a deleted file is modified too
+    if new is None or changed is None:
+        files = {path for top in tops for path in (root / top, *(root / top).rglob('*')) if path.is_file()}
+        # Without what the rules the install adds to .gitignore keep out once this is a repository.
+        new, changed = {name for name in (path.relative_to(root).as_posix() for path in files)
+                        if not name.startswith(OUTPUT_PATHS)}, set()
+    changed |= new
+    for old, renamed in RENAMES:   # a folder this install, or an earlier one not committed yet, moved to its new name
+        gone = {name for name in changed if name.startswith(old + '/') and not (root / old).exists()}
+        owned |= gone | {renamed + name[len(old):] for name in gone}
+    # A private file is never the install's, so it also keeps its folder from being given as one name.
+    ours = {name for name in changed if not name.startswith(PRIVATE_PATHS)
+            and (name in owned or (name in kept and name in new))}
+
+    def cover(folder):
+        inside = {name for name in changed if name.startswith(folder + '/')}
+        if inside <= ours:
+            return {folder} if inside else set()
+        out = set()
+        for child in {folder + '/' + name[len(folder) + 1:].split('/')[0] for name in inside & ours}:
+            out |= {child} if child in ours else cover(child)
+        return out
+    names = {name for name in ours if not name.startswith(tuple(folder + '/' for folder in folders))}
+    return sorted(names.union(*(cover(folder) for folder in folders)))
 
 
 def rollback(root, backup, paths, existed, migrations):
@@ -687,7 +748,8 @@ def put(project, destination, sources):
     `destination` is relative to `project`. Ending in `/` it is a folder (created as needed) that receives
     each source under its own name, folders recursively and merged like `cp -R`; otherwise it is the one
     file to write. Each file goes to a new temporary file in its folder and is renamed over the old one,
-    which keeps a regular file's mode; a symlink or folder in the way is refused."""
+    which keeps a regular file's mode; a symlink or folder in the way is refused. Returns the names written."""
+    written = []
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     umask = os.umask(0)
     os.umask(umask)
@@ -733,6 +795,7 @@ def put(project, destination, sources):
                 shutil.copyfileobj(stream, target)
                 os.fchmod(target.fileno(), stat.S_IMODE(mode))
             os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            written.append(shown + name)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=fd)
@@ -782,6 +845,7 @@ def put(project, destination, sources):
                     os.close(fd)
     finally:
         os.close(top)
+    return written
 
 
 def markdown_sources(pack):
@@ -894,17 +958,23 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
                 staged.write_text(text, encoding='utf-8')
                 put(str(root), AGENT_FILES[agent], [str(staged)])
                 staged.unlink()
+        # What this install writes or edits, for the `git add` it prints; put adds each file install.sh copies.
+        owned = ['.gitignore', *rule_files]
+        owned += [SETTINGS] if SETTINGS in paths else []
+        owned += [MCP_FILE] if with_mcp else []
+        owned += [AGENT_FILES[agent] for agent in agents if agent not in agent_printed]
+        owned += ['.clickthrough/flows.yaml'] if changes else []
         if skills_only:
             # Stay inside the rollback boundary. One interpreter handles both clients.
             for directory in destinations:
                 for name, source in sources.items():
-                    put(str(root), directory + '/' + name, [str(source)])
+                    owned += put(str(root), directory + '/' + name, [str(source)])
                 extras = sorted(p.name for p in (root / directory).glob('ct-*')
                                 if p.name not in MARKDOWN_SKILLS and p.is_dir())
                 if extras:
                     print('skills   -> NOTE: extra skills in %s may be from another install. Left alone '
                           '(the install never deletes): %s' % (directory, ' '.join(extras)), file=sys.stderr)
-        if run_transaction(pack, target, root, v1, skills_only):
+        if run_transaction(pack, target, root, v1, skills_only, owned):
             raise ValueError('installer step failed')
     except BaseException as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
@@ -951,15 +1021,23 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
         print('agents   -> every client starts the same server, clickthrough mcp, on this project (docs/one-mcp.md)'
               + ('' if shutil.which('clickthrough') else '. clickthrough is not on PATH here: install the clickthrough package '
                  'where the clients find it on PATH (docs/package.md), or they cannot start the server'))
-    print('Backup of replaced files: ' + str(backup))
+    if any(path.is_file() and path != backup / 'manifest.json' for path in backup.rglob('*')):
+        print('Backup of replaced files: ' + str(backup))
 
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--put']:  # install.sh's copy step: --put PROJECT DESTINATION SOURCE...
         try:
-            put(sys.argv[2], sys.argv[3], sys.argv[4:])
+            names = put(sys.argv[2], sys.argv[3], sys.argv[4:])
+            if os.environ.get('CT_INSTALL_OWNED'):
+                record_owned(os.environ['CT_INSTALL_OWNED'], names)
         except (ValueError, OSError, IndexError) as exc:
             sys.exit('Install error: ' + str(exc))
+        sys.exit(0)
+    if sys.argv[1:2] == ['--commit-list']:  # install.sh's last step: --commit-list PROJECT [FOLDER...]
+        with open(os.environ.get('CT_INSTALL_OWNED') or os.devnull, encoding='utf-8', errors='surrogateescape') as stream:
+            names = commit_list(Path(sys.argv[2]), stream.read().splitlines(), sys.argv[3:])
+        sys.stdout.buffer.write(os.fsencode(' '.join(shlex.quote(name) for name in names)))
         sys.exit(0)
     signal.signal(signal.SIGTERM, stop)
     try:

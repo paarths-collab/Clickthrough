@@ -80,8 +80,7 @@ class SkillsOnlyInstallTest(unittest.TestCase):
                     hidden = subprocess.run(['git', 'check-ignore', '--', str(other), str(root / 'ct-run/SKILL.md')],
                                             cwd=tmp, text=True, capture_output=True, check=True)
                     self.assertEqual(hidden.stdout.splitlines(), [str(other)])
-                    if attempt == 0:
-                        self.assert_staging(out, parent)
+                    self.assert_staging(out, parent)
 
     def test_client_roots_do_not_follow_symlinks_or_enable_other_editions(self):
         for mode, parent in CLIENTS.items():
@@ -100,12 +99,12 @@ class SkillsOnlyInstallTest(unittest.TestCase):
                 self.assertIn('symlink', out.stderr)
                 self.assertEqual(list(outside.iterdir()), [])
 
-    def assert_staging(self, out, *folders, ignore=True):
+    def assert_staging(self, out, *folders):
         commands = [line.strip() for line in out.stdout.splitlines() if line.strip().startswith('git add')]
         self.assertEqual(len(commands), 1, out.stdout)
         args = commands[0].split()
         self.assertEqual(args[:3], ['git', 'add', '--'])
-        expected = ['.gitignore'] if ignore else []
+        expected = ['.gitignore']
         for folder in folders:
             expected.extend('%s/skills/%s/SKILL.md' % (folder, name) for name in SKILLS)
             expected.append('%s/skills/ct-run/report-template.md' % folder)
@@ -204,7 +203,7 @@ class SkillsOnlyInstallTest(unittest.TestCase):
             self.assertEqual(snapshot(project), before)
             for line in IGNORE_LINES:
                 self.assertIn('.gitignore already has ' + line, out.stdout)
-            self.assert_staging(out, '.claude', '.agents', ignore=False)
+            self.assert_staging(out, '.claude', '.agents')   # nothing is committed yet, so .gitignore is still to add
 
     def test_a_rerun_restores_an_edited_skill_file(self):
         with tempfile.TemporaryDirectory() as tmp:

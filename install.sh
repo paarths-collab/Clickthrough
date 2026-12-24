@@ -59,12 +59,21 @@ fi
 
 pack="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project="$(cd "$2" && pwd)"
-touched=""   # paths to commit, printed at the end
-touch_path() { case " $touched " in *" $1 "*) ;; *) touched="$touched $1" ;; esac; }
 # put DESTINATION SOURCE...: copy into the project without following a symlink (sweep N03). DESTINATION is
 # relative to the project; ending in / it is a folder that gets each source by name (folders merged, as
 # cp -R), otherwise the one file to write. Each file is written to a temporary file and renamed into place.
 put() { "${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --put "$project" "$@"; }
+# commit_step [FOLDER...]: the step that says what to commit, from what Git has now (commit_list in ct-install.py): also
+# after a second install, before the first was committed. A FOLDER is named whole when only this install changed it.
+commit_step() {
+  local names
+  names=$("${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --commit-list "$project" "$@") || return 1
+  if [ -z "$names" ]; then
+    printf 'Nothing to add: Git already has, or ignores, every file this install wrote.'
+  else
+    printf 'Review the installed files. If you choose to publish them:\n       git add -- %s' "$names"
+  fi
+}
 
 # Many repos ignore all of .claude/ or .agents/. Then the files we add
 # never reach git, and cloud sessions never see them. Re-include only what
@@ -92,7 +101,6 @@ keep_tracked() { # $1 = folder (.claude or .agents), $2 = path inside it to keep
     echo "ignore   -> WARNING: $dir/$keep is still git-ignored by another rule; add it with git add -f" >&2
   else
     echo "ignore   -> .gitignore hid $dir/; now it keeps $dir/$keep and still ignores the rest"
-    touch_path .gitignore
   fi
 }
 
@@ -109,7 +117,6 @@ keep_tools() {
       if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
       printf '!.clickthrough/%s/\n' "$folder" >> "$ignore"
       echo "ignore   -> a git ignore rule hid .clickthrough/$folder/; .gitignore now keeps it"
-      touch_path .gitignore
     done
   fi
   # Only what was installed above: runs/ and proof/ are private, and ignored on purpose.
@@ -156,7 +163,6 @@ keep_skill_files() {
     elif [ "$?" -ne 1 ]; then
       return 1
     fi
-    touch_path .gitignore
     echo "ignore   -> .gitignore hid $dir/ skill files; added exceptions for the Clickthrough files only"
   elif [ "$?" -ne 1 ]; then
     return 1
@@ -173,7 +179,6 @@ install_skills() { # $1 = skills folder inside the project
     while IFS= read -r file; do
       if [[ "$file" == */SKILL.md ]]; then managed+=("$1/${file%/*}"); fi
       managed+=("$1/$file")
-      touch_path "$1/$file"
     done <<< "$CT_INSTALL_SKILL_FILES"
     keep_skill_files "${1%%/*}" "${managed[@]}"
     echo "skills   -> $1/ (20 Markdown skills and one report template)"
@@ -194,7 +199,6 @@ install_skills() { # $1 = skills folder inside the project
     echo "skills   -> WARNING: old skills from before the rename are still in $1/: $old- delete them so they do not load twice" >&2
   fi
   if [ "${CT_INSTALL_SKILLS_ONLY:-}" != 1 ]; then
-    touch_path "$1"
     keep_tracked "${1%%/*}" "skills/"
   fi
 }
@@ -229,14 +233,12 @@ add_rules() { # $1 = instructions file inside the project
     else
       mv "$tmp" "$file"
       echo "rules    -> updated the Clickthrough block in $name"
-      touch_path "$1"
     fi
     return
   fi
   if [ -s "$file" ]; then printf '\n' >> "$file"; fi
   cat "$snippet" >> "$file"
   echo "rules    -> appended to $name"
-  touch_path "$1"
 }
 
 skills_only=0
@@ -299,7 +301,6 @@ if [ "$skills_only" = 1 ]; then
       if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
       printf '# Clickthrough\n%s\n' "$line" >> "$ignore"
       echo "ignore   -> added $line to .gitignore"
-      touch_path .gitignore
     fi
   done <<< "$CT_INSTALL_PRIVATE_PATHS"
   if [ "$local_skills_only" = 1 ]; then
@@ -307,11 +308,11 @@ if [ "$skills_only" = 1 ]; then
     echo "Open a new session in this project and ask to use ct-run."
     exit 0
   fi
+  commit=$(commit_step)
   cat <<EOF
 
 Installed 20 skills (skills only: no scripts, hooks or rules). Next:
-  1. Review the installed files. If you choose to publish them:
-       git add --$touched
+  1. $commit
      Sessions only see what is on the branch they start from: merge it
      into your default branch (or start sessions on this branch).
   2. Open a NEW session. Select ct-run or ask "Use ct-run."
@@ -367,7 +368,6 @@ PY
 
 if [ "$target" = "plugin" ]; then
   enable_plugin
-  touch_path .claude/settings.json
   keep_tracked .claude settings.json
   add_rules "CLAUDE.md"
   cat <<'NOTE'
@@ -392,8 +392,6 @@ for pair in .userflow:.clickthrough userflow-tests:clickthrough-tests; do
   if [ -d "$project/$old" ] && [ ! -e "$project/$new" ]; then
     mv "$project/$old" "$project/$new"
     echo "moved    -> $old/ to $new/"
-    touch_path "$old"
-    touch_path "$new"
   fi
 done
 
@@ -422,7 +420,6 @@ put .clickthrough/bin/ "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py"
 chmod +x "$ct/bin/ct-budget.py" "$ct/bin/ct-risk.py" "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-api.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-agent-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py" "$ct/bin/ct-github-app.py" "$ct/bin/ct-watch.py" "$ct/bin/ct-live.py"
 chmod +x "$ct/bin/ct-requirements.py" "$ct/bin/ct-complaint.py" "$ct/bin/ct-import-session.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
-touch_path .clickthrough
 
 for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do
   if [ -f "$ct/$keep" ]; then
@@ -444,7 +441,6 @@ for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complain
     if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
     printf '# Clickthrough\n%s\n' "$line" >> "$ignore"
     echo "ignore   -> added $line to .gitignore"
-    touch_path .gitignore
   fi
 done
 keep_tools
@@ -488,14 +484,14 @@ ask="Is this project ready for real users? Use ct-run."
 if [ "${CT_INSTALL_V1:-}" = 1 ]; then
   ask="Check that the user journeys I care about work. Use ct-run."
 fi
+commit=$(commit_step .claude/skills .agents/skills .clickthrough clickthrough-tests)
 cat <<EOF
 
 Installed.$( [ "${CT_INSTALL_V1:-}" = 1 ] && printf ' (v1 preview: five skills; the gate judges the flows you list, not the whole app: docs/listed-flows.md)' ) Next:
   1. Check the runner can start (needs Python 3.11+ and PyYAML):
        $py .clickthrough/bin/ct.py doctor
      It exits 0 on a fresh install and names the next step in next_action.
-  2. Review the installed files. If you choose to publish them:
-       git add$touched
+  2. $commit
      Sessions only see what is on the branch they start from: merge it
      into your default branch (or start sessions on this branch).
   3. Open a NEW session (skills load when a session starts), one that did

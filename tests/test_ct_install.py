@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -739,6 +740,112 @@ class IgnoredToolsTest(unittest.TestCase):
             root, out = self.installed(tmp, '.clickthrough/\n')
             self.assertIn('WARNING: git still ignores', out.stderr)
             self.assertNotIn('!.clickthrough', (root / '.gitignore').read_text())
+
+
+class CommitListTest(unittest.TestCase):
+    """The `git add` an install prints is run as it is printed: it must stage what the install owns and Git does not
+    have yet, also when the project was installed twice before the first commit, and nothing else."""
+    PRIVATE = ('clickthrough-tests/.env', '.clickthrough/runs/old/report.md', 'clickthrough-tests/.results/auth/owner.json')
+
+    def project(self, tmp, files=(), git=True):
+        root = Path(os.path.realpath(tmp)) / 'project'
+        root.mkdir()
+        if git:
+            self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+        for name in files:
+            self.write(root, name, 'mine')
+        return root
+
+    def write(self, root, name, text):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+    def install(self, root, mode, *flags):
+        out = run(root, 'bash', str(ROOT / 'install.sh'), mode, str(root), *flags)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        commands = [shlex.split(line) for line in out.stdout.splitlines() if line.strip().startswith('git add ')]
+        self.assertLessEqual(len(commands), 1, out.stdout)
+        self.assertEqual(bool(commands), 'Nothing to add: ' not in out.stdout, out.stdout)
+        return out, commands[0][3:] if commands else []
+
+    def staged(self, root, names):
+        added = run(root, 'git', 'add', '--', *names)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        return set(run(root, 'git', 'diff', '--cached', '--name-only').stdout.splitlines())
+
+    def commit(self, root):
+        out = run(root, 'git', '-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'commit.gpgsign=false',
+                  'commit', '-qm', 'install')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_second_install_before_the_commit_lists_the_same_files(self):
+        for mode, rules in (('claude', ['CLAUDE.md']), ('both', ['AGENTS.md', 'CLAUDE.md'])):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = self.project(tmp)
+                _, first = self.install(root, mode)
+                _, second = self.install(root, mode)
+                self.assertEqual(second, first)
+                skills = [f'{folder}/skills' for folder in ('.agents', '.claude') if mode == 'both' or folder == '.claude']
+                self.assertCountEqual(second, [*skills, '.clickthrough', '.gitignore', *rules, 'clickthrough-tests'])
+                self.staged(root, second)
+                self.assertEqual(run(root, 'git', 'status', '--porcelain', '--untracked-files=all').stdout.count('??'), 0)
+                self.commit(root)
+                self.assertEqual(self.install(root, mode)[1], [])   # nothing left to add
+
+    def test_files_of_the_project_and_private_ones_are_never_listed(self):
+        mine = ['.claude/skills/own/SKILL.md', '.claude/skills/ct-run/notes.md', '.claude/settings.local.json',
+                '.clickthrough/cases/S1.yaml', 'clickthrough-tests/F1.spec.ts', 'src/app.js']
+        for flags in ((), ('--skills-only',)):
+            for git in (True, False):
+                with self.subTest(flags=flags, git=git), tempfile.TemporaryDirectory() as tmp:
+                    root = self.project(tmp, [*mine, *self.PRIVATE], git=git)
+                    for _ in range(2):
+                        _, names = self.install(root, 'claude', *flags)
+                        self.assertIn('.gitignore', names)
+                    if not git:
+                        self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+                    staged = self.staged(root, names)
+                    self.assertEqual(staged & {*mine, *self.PRIVATE}, set())
+                    left = run(root, 'git', 'ls-files', '--others', '--exclude-standard').stdout.splitlines()
+                    self.assertLessEqual(set(left), {*mine, *self.PRIVATE})
+                    self.assertLessEqual({'.gitignore', '.claude/skills/ct-run/SKILL.md'}, staged)
+                    if not flags:
+                        self.assertLessEqual({'CLAUDE.md', '.clickthrough/bin/ct.py', '.clickthrough/flows.yaml',
+                                              'clickthrough-tests/.gitattributes'}, staged)
+
+    def test_an_upgrade_lists_only_what_it_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.project(tmp)
+            self.staged(root, self.install(root, 'claude')[1])
+            self.write(root, '.clickthrough/guide.md', 'an older guide')
+            self.write(root, '.claude/skills/ct-run/SKILL.md', 'an older skill')
+            run(root, 'git', 'add', '-A')
+            self.commit(root)
+            self.write(root, '.clickthrough/flows.yaml', 'flows: []\n')   # the audit's own change
+            out, names = self.install(root, 'claude')
+            self.assertCountEqual(names, ['.claude/skills', '.clickthrough/guide.md'])
+            self.assertEqual(self.staged(root, names), {'.clickthrough/guide.md', '.claude/skills/ct-run/SKILL.md'})
+
+    def test_settings_the_install_edits_and_folders_it_moves_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.project(tmp, ['userflow-tests/F1.spec.ts'])
+            run(root, 'git', 'add', '-A')
+            self.commit(root)
+            for _ in range(2):   # the second one finds the folder moved already
+                _, names = self.install(root, 'claude', '--with-hook', '--with-mcp')
+                self.assertLessEqual({'.claude/settings.json', '.mcp.json', 'clickthrough-tests', 'userflow-tests'}, set(names))
+            self.staged(root, names)
+            self.assertIn('R100\tuserflow-tests/F1.spec.ts\tclickthrough-tests/F1.spec.ts',
+                          run(root, 'git', 'diff', '--cached', '--name-status', '-M').stdout.splitlines())
+
+    def test_the_backup_is_named_only_when_a_file_was_backed_up(self):
+        for flags in ((), ('--skills-only',)):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                root = self.project(tmp)
+                self.assertNotIn('Backup of replaced files', self.install(root, 'claude', *flags)[0].stdout)
+                out = self.install(root, 'claude', *flags)[0].stdout
+                backup = Path(out.split('Backup of replaced files: ')[1].splitlines()[0])
+                self.assertTrue((backup / '.claude/skills/ct-run/SKILL.md').is_file())
 
 
 def example_stop_entries():
