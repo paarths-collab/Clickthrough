@@ -398,5 +398,27 @@ moving on.
   data without edits. Keep the diff and new observations even when the
   gate for accepting a changed test remains open.
 - When a corrected test reaches a listed expectation and the product misses
-  it, run the same files once more without edits. `ct-run` says when two
-  such misses are `failed`, under "A real failure after a test correction".
+  it, run the same files once more without edits. Then apply the rule below.
+
+### A real failure after a test correction
+
+The review hold keeps an edited test from earning a pass. It must not hide
+a defect. Record `failed`, link the diffs and write "test corrected first"
+in the row when all of these hold:
+
+- The listed expectation is unchanged, and the edits only corrected how
+  the test reaches or reads the app.
+- The same test and helpers missed that expectation in two fresh attempts
+  with no edit in between. When a corrected test first exposes a miss, run
+  it again unedited before you change anything or move on.
+- Evidence the edits cannot have produced shows the same miss, such as the
+  saved record or another person's view beside the screen.
+- Source, services and the signed-in account were verified both times.
+
+If one is missing, keep `couldn't verify` with its reason and name the flow
+under **Problems seen, not proven** in the report. Say what is missing.
+This `failed` does not approve the edits. A later pass of that test still
+waits for the review.
+
+Totals must never hide a problem. If any flow showed a user-facing problem,
+say so first in the report summary and in your reply, before the counts.

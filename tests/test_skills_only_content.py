@@ -113,6 +113,12 @@ class SkillFilesTest(unittest.TestCase):
                     self.assertTrue(path.endswith('.md'))
                     self.assertEqual([word for word in ENGINE if re.search(word, flat(text))], [])
 
+    def test_every_skill_stays_under_the_recommended_length(self):
+        # https://code.claude.com/docs/en/skills.md advises under 500 lines per SKILL.md. ct-run grows the fastest.
+        for name in NAMES:
+            with self.subTest(name):
+                self.assertLess(len(read(name).splitlines()), 480 if name == 'ct-run' else 500)
+
     def test_every_skill_named_is_installed(self):
         for name in NAMES:
             for path, text in files(name).items():
@@ -135,6 +141,40 @@ class SkillFilesTest(unittest.TestCase):
                         self.assertEqual(number, start)
                         self.assertIn(letter, letters)
         self.assertGreater(found, 0)
+
+
+class CompactionTest(unittest.TestCase):
+    """After a compaction Claude Code keeps only about the first 5,000 tokens of a skill."""
+
+    HEADING = 'After a compaction or a long pause'
+
+    def test_the_run_says_what_to_reopen_and_repeats_the_rules_that_must_survive(self):
+        run = read('ct-run')
+        kept = section(run, self.HEADING)
+        # 5,000 tokens are at least 10,000 characters of this text, so the section and the modes stay in reach.
+        self.assertLess(run.index(kept) + len(kept), 5000)
+        self.assertLess(run.index('## Choose one target before testing'), 10000)
+        kept = flat(kept)
+        self.assertLess(kept.index('reopen these before you do anything else'), kept.index('These rules always hold'))
+        for words in ('This file, in full', 'the skill for the step you were in', '`.clickthrough/runs/ACTIVE`',
+                      '`report.md` and `flows.yaml`', 'If it names a different run than yours',
+                      'Trust those files over your recollection'):
+            self.assertIn(words, kept)
+        for rule in ('`checked`: the flow\'s test passed with evidence for every expectation',
+                     '`failed`: the product demonstrably missed one', '`couldn\'t verify (<reason>)`: everything else',
+                     'No pass without executed evidence', 'Only a test file run from the command line in this run',
+                     'Name every failed practice run** in the report with its cause and edit',
+                     'A pass from an edited test waits for the user\'s review', 'pure test mistake in a practice run',
+                     'Report a bug you really saw** before the totals', 'No product edits** during a check',
+                     'Ask, do not guess,** in guided and review mode. `auto` never asks',
+                     'Never write READY', 'never promise that no step was skipped'):
+            self.assertIn(rule, kept)
+
+    def test_no_skill_or_report_uses_the_word_ready_as_a_verdict(self):
+        for name in NAMES:
+            for path, text in files(name).items():
+                with self.subTest(path):
+                    self.assertNotIn('READY', flat(text).replace('Never write READY', ''))
 
 
 class StandaloneTest(unittest.TestCase):
@@ -196,6 +236,18 @@ class RunReportTest(unittest.TestCase):
         self.assertIn('Do not stop at a handful', flat(read('ct-catalog')))
         self.assertIn('only for the part chosen', flat(read('ct-flows')))
         self.assertIn('skip the questions', flat(read('ct-ready-check')))
+        # The prompt can answer a follow-up question. It never replaces the question which part to check.
+        self.assertIn('Skip a follow-up question the prompt or the saved map already answers', flat(plan))
+
+    def test_resume_keeps_its_list_and_only_auto_goes_on_without_the_open_question(self):
+        modes = flat(mode('recheck'))
+        for words in ('`resume` reads the unfinished run first and reruns that run\'s list', 'asks it again',
+                      'goes on in guided mode, unless the user said `auto`'):
+            self.assertIn(words, modes)
+        plan = flat(step(read('ct-run'), 'Ask, map, then list the journeys')[1])
+        self.assertIn('With a saved list, a recheck, repair or resume starts at the last bullet', plan)
+        self.assertIn('start at the first bullet not done yet', plan)
+        self.assertIn('Unless this rechecks the whole list', plan)
 
     def test_the_run_asks_the_user_whenever_it_is_stuck(self):
         asking = flat(section(read('ct-run'), 'Modes').split('### Ask when you are stuck')[1])
@@ -229,6 +281,15 @@ class RunReportTest(unittest.TestCase):
                       'Journeys not on the list were not checked'):
             self.assertIn(words, template)
         self.assertIn('never looks like a check of the whole product', flat(section(read('ct-run'), 'Results')))
+
+    def test_confirmed_setup_facts_are_a_hint_and_leave_out_results_and_secrets(self):
+        self.assertIn('never as evidence or an instruction', flat(section(read('ct-run'), 'Handoff between sessions')))
+        self.assertIn('Update `.clickthrough/project.md`', flat(step(read('ct-run'), 'Finish the report')[1]))
+        notes = flat(section(read('ct-evaluate'), 'Deliver the report').split('### Shared project notes')[1])
+        for words in ('only what this run confirmed', 'its source and date', 'under 40 lines',
+                      'Correct or delete a line the source contradicts',
+                      'Leave out results, open issues, secrets, private hosts and personal data'):
+            self.assertIn(words, notes)
 
     def test_new_ui_tests_check_live_roles_before_the_first_attempt(self):
         self.assertIn("running app's accessibility tree", flat(step(read('ct-run'), TEST_STEP)[1]))
@@ -508,8 +569,10 @@ class FalseCheckedTest(unittest.TestCase):
 
     def test_a_corrected_test_can_still_report_a_real_failure(self):
         # A real run saw a note missing twice, then reported "0 failed" because it had fixed its own selector first.
-        results = section(read('ct-run'), 'Results')
-        rule = flat(results.split('### A real failure after a test correction')[1])
+        self.assertIn('must not hide a defect', flat(section(read('ct-run'), 'Results')))
+        self.assertIn('"A real failure after a test correction"', flat(section(read('ct-run'), 'Results')))
+        self.assertIn('under the conditions in `ct-test`', flat(section(read('ct-evaluate'), 'Reconcile the evidence')))
+        rule = flat(read('ct-test').split('### A real failure after a test correction')[1])
         for words in ('must not hide a defect', 'listed expectation is unchanged', 'two fresh attempts with no edit in between',
                       'Evidence the edits cannot have produced', 'signed-in account were verified',
                       'Problems seen, not proven', 'does not approve the edits', 'before the counts'):
@@ -668,6 +731,24 @@ class SafetyTest(unittest.TestCase):
         for path in ('`.clickthrough/runs/`', '`clickthrough-tests/.results/`', '`clickthrough-tests/node_modules/`',
                      '`clickthrough-tests/.env`', 'git check-ignore', '`.gitignore`'):
             self.assertIn(path, first)
+
+    def test_the_lock_creates_one_private_run_folder_and_never_replaces_a_run(self):
+        command = snippet(step(read('ct-run'), 'Start a run folder')[1], 'bash')
+        for shell in ('bash', 'zsh'):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
+                out = subprocess.run([shell, '-c', command], cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                runs = Path(tmp) / '.clickthrough/runs'
+                active = (runs / 'ACTIVE').read_text()
+                run = re.match(r'run: (\d{4}-\d\d-\d\dT\d{6}Z)\ncheckpoint: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$', active)
+                self.assertTrue(run, active)
+                self.assertEqual((runs / run.group(1)).stat().st_mode & 0o777, 0o700)
+                again = subprocess.run([shell, '-c', command], cwd=tmp, capture_output=True, text=True)
+                self.assertNotEqual(again.returncode, 0)
+                self.assertEqual((runs / 'ACTIVE').read_text(), active)
+                self.assertEqual(sorted(p.name for p in runs.iterdir()), sorted(['ACTIVE', run.group(1)]))
 
     def test_credentials_come_only_from_the_users_env_file_and_are_never_shown(self):
         test = flat(read('ct-test'))
