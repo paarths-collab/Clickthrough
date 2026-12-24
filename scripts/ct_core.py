@@ -146,11 +146,12 @@ _PASS_ORDINARY = (r'(?:(?:"' + _PASS_RESULT + r'"|\'' + _PASS_RESULT + r'?\'|\\"
                   r'(?:[,;|&]|&amp;)[a-z_]{2,40}=\d{1,5}(?!\w)|\\{0,3}["\'][,:}\]>]))')
 # A quote that ends the string it is in, by what follows it (a comma, a bracket, the end); a password may start with a
 # sign after its opening quote.
-_CLOSING = r'\\{0,3}["\'](?:\s|\Z|:(?:[\[{]|true|false|null)|[)\]},;:]{1,6}(?:\\{0,3}["\']|\s|\Z))'
-# A value without quotes around it, up to the next space, a closing tag, or a quote that ends a string; a quote before a
-# letter or digit is part of it.
+_AFTER = r'(?:\s|\Z|:(?:[\[{]|true|false|null)|[)\]},;:]{1,6}(?:\\{0,3}["\']|\s|\Z)|["\'`]{1,3}(?:\s|\Z))'
+_CLOSING = r'\\{0,3}["\']' + _AFTER
+# A value without quotes around it, up to the next space, a closing tag, or a quote that ends a string; any other quote is
+# part of it.
 _LESS = r'<(?!redacted|/[A-Za-z][\w-]{0,15}>)'
-_WORD = r'(?:[^\s"<\\]|"(?=\w)|\\(?!\\{0,3}"(?!\w))|' + _LESS + ')++'
+_WORD = r'(?:[^\s"<\\]|"(?!' + _AFTER + r')|\\(?!\\{0,3}"' + _AFTER + ')|' + _LESS + ')++'
 # A header or field named for authentication (X-Auth, proxyAuthorization), not author, authority or authenticated.
 _AUTH_NAME = r'[\w-]{0,64}(?i:auth(?!or(?!i[sz])|entic(?!ation)))[\w-]{0,64}'
 # Text that looks generated: a digit, a capital inside a word or after a sign, or a sign before a letter (not the * and
@@ -161,6 +162,10 @@ _GENERATED = r'(?=\S{0,200}?(?:\d|[a-z][^\w\s]{0,3}[A-Z]|[A-Z]{2}[a-z]{2}|[!@#$%
 _BASIC_VALUE = (r'(?i:basic)[ \t]{1,8}(?!<redacted|' + _PLACEHOLDER + r'|(?i:realm|charset)=|(?i:auth\w*|access|login|scheme|'
                 r'base64|credentials?|headers?)(?![\w~+/=:]|\.\w))(?:' + _GENERATED
                 + r'|(?=[^\s"\'<]{8,200}(?:\\{0,3}["\']|[ \t]{0,8}(?:[\r\n]|\Z))))')
+
+
+# What follows the colon when curl's argument is a URL (https://...) and not user:password.
+_URL_REST = '(?:' + '|'.join(rf'(?<={scheme}:)//' for scheme in ('http', 'https', 'ftp', 'socks4', 'socks5', 'socks5h')) + ')'
 
 
 def _header_lines():
@@ -260,9 +265,11 @@ def _text_rules():
     comma = r'\s{0,64},\s{0,64}'
     listed = (r'["\'](?:[^"\'\s]{0,200}/)?(?i:curl(?:\.exe)?)["\'](?:' + comma + r'(?!["\'](?i:curl)["\'])' + whole + '){0,200}?' + comma
               + r'(?:["\'](?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)["\']' + comma + r'["\']|["\']--(?:proxy-)?user=)')
-    rest = r'(?!//|<redacted|' + _PLACEHOLDER + ')'
+    rest = '(?!' + _URL_REST + '|<redacted|' + _PLACEHOLDER + ')'
     for quote, body in _QUOTED:
-        yield 'curl user', '(' + command + quote + r'[^:"\'\r\n]{0,128}:)' + rest + body, r'\1<redacted>'
+        # An apostrophe inside a shell argument is written '\\'' or '"'"'.
+        glued = r'(?:\'(?:\\\'|"\'")\'(?:' + body + ')?)*+' if quote == "'" else ''
+        yield 'curl user', '(' + command + quote + r'[^:"\'\r\n]{0,128}:)' + rest + body + glued, r'\1<redacted>'
     yield 'curl user', '(' + command + r'[^\s:"\'<]{0,128}:)' + rest + _WORD, r'\1<redacted>'
     yield 'curl user', ('(' + listed + r'[^:"\'\r\n]{0,128}:)' + rest + r'(?:[^"\\\r\n]|\\.)+?(?=["\']\s{0,64}[,\]])'), r'\1<redacted>'
 
@@ -331,6 +338,8 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     *_text_rules(),
 ))
 TEXT_RULES = frozenset(re.compile(pattern) for _, pattern, _ in _text_rules())
+# The other patterns: those that also read several strings as one text (redact_document).
+SHARED_PATTERNS = tuple(rule for rule in SECRET_PATTERNS if rule[1] not in TEXT_RULES)
 # The rules of the first version (v1), kept word for word: redact() and the export check used V1_PATTERNS,
 # the review packet ran V1_STRICT_PATTERNS first. They run as well as the patterns above (redact_text,
 # _own_spans), and where both match the larger part goes, so nothing v1 hid can come through.
@@ -354,8 +363,7 @@ V1_STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pa
 # without TEXT_RULES, for several strings in one text (JSON as written, strings read together): there the end of one
 # string and the start of the next would read as one command or assignment.
 SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]))
-JOINED_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]
-                                  if pattern not in TEXT_RULES))
+JOINED_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SHARED_PATTERNS + V1_PATTERNS[:1]))
 # Personal data, masked in what leaves the machine (ct.py export, ct-summary, the dashboard, the review
 # packet) and checked by ct-trace `personal: true`. Receipts and other local records keep it. A phone
 # number needs a shape a run of numbers does not have (a leading + with separated groups or 11 to 15
@@ -488,21 +496,21 @@ def _caller_rules(extra_keys=(), patterns=()):
     return rules + [(re.compile(pattern), '<redacted>') for pattern in patterns]
 
 
-def redact_text(text, personal=False, strict=False, extra=()):
+def redact_text(text, personal=False, strict=False, extra=(), text_rules=True):
     """`text` with every SECRET_PATTERNS match replaced (_redact_once), again until nothing changes (at most
     four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret.
     `extra`: the caller's own rules (_caller_rules), replaced after the others in the first round only (an
     unquoted value runs to the end of the line, so read again it would take what follows a quoted value)."""
     out = text
     for n in range(4):
-        new = _redact_once(out, personal, strict, () if n else extra)
+        new = _redact_once(out, personal, strict, () if n else extra, text_rules)
         if new == out:
             break
         out = new
     return out
 
 
-def _redact_once(text, personal=False, strict=False, extra=()):
+def _redact_once(text, personal=False, strict=False, extra=(), text_rules=True):
     """`text` with every SECRET_PATTERNS match replaced; also STRICT_PATTERNS and PERSONAL_PATTERNS when asked.
     Text with nothing to replace comes back as it was; otherwise as plain_text() with the matches replaced.
     The patterns replace in turn; then whatever is still there of
@@ -515,14 +523,15 @@ def _redact_once(text, personal=False, strict=False, extra=()):
       hid comes through,
     goes as well: next to a replacement it joins it, anywhere else it becomes <redacted>."""
     plain, src = _plain_map(text)
-    cur, origin = _replace_tracked([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+    cur, origin = _replace_tracked([(p, r) for _, p, r in (SECRET_PATTERNS if text_rules else SHARED_PATTERNS)
+                                    + (STRICT_PATTERNS if strict else ())
                                     + (PERSONAL_PATTERNS if personal else ())] + list(extra), plain)
     v1_hidden = _v1_hidden(text, plain, src, strict, extra)
     if origin is None and v1_hidden is None:
         return text
     hidden = bytearray(len(plain)) if v1_hidden is None else v1_hidden
     # Secrets only: an email address read on the text as it was can take a URL password's tail.
-    for a, b in _own_spans(plain, strict=strict) if origin is not None else ():
+    for a, b in _own_spans(plain, strict=strict, text_rules=text_rules) if origin is not None else ():
         hidden[a:b] = b'\x01' * (b - a)
     origin = list(range(len(plain))) if origin is None else origin
     cur = plain if cur is None else cur
@@ -582,10 +591,11 @@ def _put_leaves(value, new):
     return value
 
 
-def _patterns(personal=False, strict=False, patterns=()):
+def _patterns(personal=False, strict=False, patterns=(), text_rules=True):
     """(compiled pattern, replacement) for SECRET_PATTERNS and V1_PATTERNS, then STRICT_PATTERNS and
-    V1_STRICT_PATTERNS and PERSONAL_PATTERNS when asked, then the caller's own `patterns` (replaced whole)."""
-    return ([(p, r) for _, p, r in SECRET_PATTERNS + V1_PATTERNS
+    V1_STRICT_PATTERNS and PERSONAL_PATTERNS when asked, then the caller's own `patterns` (replaced whole). Without
+    `text_rules`, TEXT_RULES are left out."""
+    return ([(p, r) for _, p, r in (SECRET_PATTERNS if text_rules else SHARED_PATTERNS) + V1_PATTERNS
              + (STRICT_PATTERNS + V1_STRICT_PATTERNS if strict else ())
              + (PERSONAL_PATTERNS if personal else ())] + [(re.compile(p), '<redacted>') for p in patterns])
 
@@ -622,25 +632,6 @@ def _piece_starts(pattern, joined, heads):
             yield a, (end if m.end() == len(head) else a + m.end())
 
 
-def _cut_values(pattern, joined, starts):
-    """The values that `pattern`, one of TEXT_RULES, finds in `joined` and that run from one of its strings into the next,
-    as (start, end). Two records that follow each other may read as one command ('curl works', 'python3 -u run.py:12')
-    or one assignment ('pass=12', 'second run'), so a value counts only when the part of it before the cut is one by
-    itself, when the text was typed (a string for each character), or when a string starts with curl's user option."""
-    for m in pattern.finditer(joined):
-        start, end = m.end(1), m.end()
-        option = m.start(2) if pattern.groups > 1 else -1
-        if option > m.start() and option in starts:
-            yield start, end
-            continue
-        after = bisect.bisect_right(starts, start)      # the first string that begins after the value does
-        if after < len(starts) and starts[after] < end:
-            here = starts[after - 1]
-            typed = here == start and after > 1 and start - starts[after - 2] == 1
-            if typed or here < start and pattern.fullmatch(joined, m.start(), starts[after]):
-                yield start, end
-
-
 def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
     """(plain texts, {string index: [(start, end), ...]}): the parts of each string covered by a match that
     crosses from one string into another, the strings read joined by `joiner`."""
@@ -655,10 +646,7 @@ def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
     joined = joiner.join(plains)
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
     crossing = []
-    for pattern, _ in _patterns(personal, strict, patterns):
-        if pattern in TEXT_RULES:
-            crossing += _cut_values(pattern, joined, starts)
-            continue
+    for pattern, _ in _patterns(personal, strict, patterns, text_rules=False):
         for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
             if bisect.bisect_right(starts, start) < bisect.bisect_right(starts, max(start, end - 1)):
                 crossing.append((start, end))
@@ -694,13 +682,13 @@ def stream_secret_found(strings):
     return any(True for _ in _piece_starts(JOINED_TEXT, joined, heads))
 
 
-def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False):
+def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False, text_rules=True):
     """The parts of `text` (plain) that redact_text() and the caller's `patterns` replace, each match read
     on the text as it is: what a replacement keeps (a header name, `password=`) is left out. `v1_only`: only
     V1_PATTERNS (and V1_STRICT_PATTERNS)."""
     spans = []
     rules = ([(p, r) for _, p, r in V1_PATTERNS + (V1_STRICT_PATTERNS if strict else ())] if v1_only
-             else _patterns(personal, strict, patterns))
+             else _patterns(personal, strict, patterns, text_rules))
     for pattern, replacement in rules:
         groups = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
         for m in pattern.finditer(text):
@@ -746,7 +734,7 @@ def _lines_spans(strings, joiner='\n', personal=False, strict=False, patterns=()
 def _stream_spans(strings, personal=False, strict=False, patterns=()):
     """{string index: spans} for redact_stream."""
     plains, found = _across_spans(strings, '', False, strict, patterns)
-    return {i: spans + _own_spans(plains[i], personal, strict, patterns) + _v1_spans(strings[i], strict)
+    return {i: spans + _own_spans(plains[i], personal, strict, patterns, text_rules=False) + _v1_spans(strings[i], strict)
             for i, spans in found.items()}
 
 
@@ -802,8 +790,8 @@ def leaf_streams(value):
     return [g for g in groups.values() if len(g) > 1]
 
 
-def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
-    """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret
+def _redact_joined(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
+    """redact_document() without TEXT_RULES and the short names: redact() for a whole document, also catching a secret
     split across its strings (redact_across): all of them read as lines, and the strings under one path
     (leaf_streams) read as one text cut anywhere and as lines on their own, so a token cut mid-token between
     two records or two list items is caught, and so is a header whose value is in the next record."""
@@ -824,7 +812,7 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     found = {}
     rules = _caller_rules(extra_keys, patterns)
     for i, text in enumerate(leaves):
-        found[i] = _v1_spans(text, strict, rules) + _own_spans(plain_text(text), personal, strict, patterns)
+        found[i] = _v1_spans(text, strict, rules) + _own_spans(plain_text(text), personal, strict, patterns, text_rules=False)
     for group in leaf_streams(value):
         texts = [leaves[i] for i in group]
         for spans in (_stream_spans(texts, personal, strict, patterns),
@@ -836,7 +824,7 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
             leaves[i] = _masked_raw(leaves[i], spans)
     value = _put_leaves(value, iter(leaves))
     value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
-    value = redact(value, extra_keys, patterns, personal, strict)
+    value = redact(value, extra_keys, patterns, personal, strict, text_rules=False)
     # Personal data is not looked for across the streams: read with nothing between, a file name ending one
     # string and a word starting the next look like an email address (icon@3x.avif + http...).
     leaves = list(text_leaves(value))
@@ -845,7 +833,27 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
             leaves[i] = text
     # Last, the rules that read a string as a name (a {name, value} pair, a header name followed by its value
     # in a list) are read on the document as it was: a joined match may have masked the name itself.
-    return _keyed_hidden(original, _put_leaves(value, iter(leaves)))
+    return _keyed_hidden(original, _put_leaves(value, iter(leaves)), text_rules=False)
+
+
+def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
+    """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret split across
+    its strings (_redact_joined). TEXT_RULES and the short names come after that and read one string at a time: run
+    earlier, a value of theirs could take the name of a secret that the joined readings look for, and the rest of
+    that secret would stay. So they only ever hide more."""
+    options = {'extra_keys': extra_keys, 'patterns': patterns, 'personal': personal, 'strict': strict}
+
+    def added(original, seen):
+        if isinstance(original, str) and isinstance(seen, str):
+            # A string that the joined readings left alone is read as it was; another one, as they left it.
+            return redact(original, **options) if seen == redact(original, **options, text_rules=False) else redact_text(seen)
+        if isinstance(original, dict) and isinstance(seen, dict) and len(original) == len(seen):
+            return {k: added(o, v) for o, (k, v) in zip(original.values(), seen.items())}
+        if isinstance(original, list) and isinstance(seen, list) and len(original) == len(seen):
+            return [added(o, v) for o, v in zip(original, seen)]
+        return seen
+
+    return _keyed_hidden(value, redact(added(value, _redact_joined(value, **options, joiner=joiner))))
 
 
 _NAMED_PASS = re.compile(_PASS_NAME)
@@ -854,17 +862,17 @@ _ORDINARY_PASS = re.compile(_PASS_RESULT + '[.,;:!]{0,2}')
 _BASIC = re.compile(_BASIC_VALUE)
 _CURL = re.compile(r'(?i:(?:\S*[/\\])?curl(?:\.exe)?)')
 _CURL_USER_OPTION = re.compile(r'-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user')
-_CURL_USER_VALUE = re.compile(r'([^:]*:)(?!//).+', re.S)
-_CURL_USER_GLUED = re.compile(r'((?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user=)[^:]*:)(?!//).+', re.S)
+_CURL_USER_VALUE = re.compile(r'([^:]*:)(?!' + _URL_REST + ').+', re.S)
+_CURL_USER_GLUED = re.compile(r'((?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user=)[^:]*:)(?!' + _URL_REST + ').+', re.S)
 
 
-def _names_secret(name, value):
+def _names_secret(name, value, short_names=True):
     """Whether a field called `name` (a dict key, or the name of a {name, value} pair) holds a secret: SECRET_KEY
     names whatever the value; a short password name (DB_PASS) with text that is not a result or a folder, or with a
     number of six or more digits; and a header named like X-Auth with Basic credentials. A list holds one when an item
-    of it does, but not under a bare `pass`, which lists what passed."""
-    if SECRET_KEY.search(name):
-        return True
+    of it does, but not under a bare `pass`, which lists what passed. Without `short_names`, only SECRET_KEY counts."""
+    if SECRET_KEY.search(name) or not short_names:
+        return bool(SECRET_KEY.search(name))
     name = name.strip()
     if isinstance(value, list):
         return name.lower() != 'pass' and any(_names_secret(name, item) for item in value if not isinstance(item, (dict, list)))
@@ -879,17 +887,19 @@ def _names_secret(name, value):
     return bool(_NAMED_AUTH.fullmatch(name) and _BASIC.match(text))
 
 
-def _neighbour_hidden(items):
+def _neighbour_hidden(items, text_rules=True):
     """{index: part kept} for the items of a list that are secret because of an item before them: the value after a
     header name (Node's rawHeaders, [["Authorization", "..."]]), of which nothing is kept, and, in an argument list
-    that runs curl, the user:password of its user option, of which the user is."""
+    that runs curl, the user:password of its user option, of which the user is. Without `text_rules`, only the first."""
     out = {}
     for i in range(len(items) - 1):
         name, value = items[i], items[i + 1]
         if isinstance(name, str) and isinstance(value, str) and (
                 _HEADER_NAME.fullmatch(name.strip())
-                or (_NAMED_AUTH.fullmatch(name.strip()) and _BASIC.match(value.strip()))):
+                or (text_rules and _NAMED_AUTH.fullmatch(name.strip()) and _BASIC.match(value.strip()))):
             out[i + 1] = ''
+    if not text_rules:
+        return out
     curl = next((i for i, v in enumerate(items) if isinstance(v, str) and _CURL.fullmatch(v.strip())), None)
     for i in range(curl + 1, len(items)) if curl is not None else ():
         if isinstance(items[i], str):
@@ -900,18 +910,18 @@ def _neighbour_hidden(items):
     return out
 
 
-def _keyed_hidden(original, value):
+def _keyed_hidden(original, value, text_rules=True):
     """`value` (redact() of `original` after masking) with '<redacted>' wherever redact() hides a value
     because of a name read on `original`: the value of a {name, value} pair whose name names a secret, and
     the items of a list that _neighbour_hidden finds. `value` has `original`'s shape, item for item."""
     if isinstance(original, dict) and isinstance(value, dict) and len(original) == len(value):
-        pair = isinstance(original.get('name'), str) and _names_secret(original['name'], original.get('value'))
-        return {k: '<redacted>' if (pair and ok == 'value') or _names_secret(str(ok), ov) else _keyed_hidden(ov, v)
+        pair = isinstance(original.get('name'), str) and _names_secret(original['name'], original.get('value'), text_rules)
+        return {k: '<redacted>' if (pair and ok == 'value') or _names_secret(str(ok), ov, text_rules) else _keyed_hidden(ov, v, text_rules)
                 for (ok, ov), (k, v) in zip(original.items(), value.items())}
     if isinstance(original, list) and isinstance(value, list) and len(original) == len(value):
-        hidden = _neighbour_hidden(original)
+        hidden = _neighbour_hidden(original, text_rules)
         return [('<redacted>' if not (hidden[i] and v.endswith(':<redacted>')) else v) if i in hidden
-                else _keyed_hidden(o, v) for i, (o, v) in enumerate(zip(original, value))]
+                else _keyed_hidden(o, v, text_rules) for i, (o, v) in enumerate(zip(original, value))]
     return value
 
 
@@ -2141,32 +2151,33 @@ def support_digest_at(root, registry, commit):
     return h.hexdigest()
 
 
-def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
+def redact(value, extra_keys=(), patterns=(), personal=False, strict=False, text_rules=True):
     """`value` with secrets replaced: keys that name a secret (_names_secret), the value of a {name, value} pair
     whose name does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]) or after
     curl's user option in its argument list (_neighbour_hidden), and SECRET_PATTERNS in text, dict keys included;
     `personal` and `strict` add PERSONAL_PATTERNS and STRICT_PATTERNS (redact_text). A secret split across several
-    strings is redact_document's job."""
+    strings is redact_document's job, which first reads the document without TEXT_RULES and the short names
+    (`text_rules`)."""
     if isinstance(value, dict):
-        pair = isinstance(value.get('name'), str) and _names_secret(value['name'], value.get('value'))
+        pair = isinstance(value.get('name'), str) and _names_secret(value['name'], value.get('value'), text_rules)
         out = {}
         for k, v in value.items():
-            hidden = _names_secret(str(k), v) or str(k).lower() in extra_keys or (pair and k == 'value')
-            key = redact(k, extra_keys, patterns, personal, strict) if isinstance(k, str) else k
+            hidden = _names_secret(str(k), v, text_rules) or str(k).lower() in extra_keys or (pair and k == 'value')
+            key = redact(k, extra_keys, patterns, personal, strict, text_rules) if isinstance(k, str) else k
             n, unique = 1, key
             while unique in out:  # two keys redacted to the same text both stay
                 n += 1
                 unique = f'{key} ({n})'
-            out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict)
+            out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict, text_rules)
         return out
     if isinstance(value, list):
-        hidden = _neighbour_hidden(value)
-        return [redact(hidden[i], extra_keys, patterns, personal, strict) + '<redacted>' if i in hidden
-                else redact(v, extra_keys, patterns, personal, strict) for i, v in enumerate(value)]
+        hidden = _neighbour_hidden(value, text_rules)
+        return [redact(hidden[i], extra_keys, patterns, personal, strict, text_rules) + '<redacted>' if i in hidden
+                else redact(v, extra_keys, patterns, personal, strict, text_rules) for i, v in enumerate(value)]
     if isinstance(value, str):
         # The caller's own keys and patterns run with the others (redact_text), on the raw text as well as on
         # the plain text, so a value that runs on past U+2028 or a no-break space is hidden as v1 hid it.
-        value = redact_text(value, personal, strict, _caller_rules(extra_keys, patterns))
+        value = redact_text(value, personal, strict, _caller_rules(extra_keys, patterns), text_rules)
     return value
 
 
@@ -2370,6 +2381,13 @@ class ShareableView:
     def _out(self):
         self.left_out += 1
         return RAW_LEFT_OUT
+
+    def field(self, record, name, kind='text', default=None, show=lambda value: value, **options):
+        """view() of the field `name` of a record, passed through `show` first, or nothing of it when the caller named the
+        field in `keys`."""
+        if name in self.keys:
+            return '<redacted>' if self.include_raw else self._out()
+        return self(show(record.get(name, default)), kind, **options)
 
     def fact(self, value, kind):
         """`value` as a safe fact of `kind`, or None. Kinds: status, code (an HTTP status), exit (an exit code), number

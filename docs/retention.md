@@ -406,5 +406,14 @@ of a copy made with it before it is shared. These pass through, among others:
 - curl's user option after more than 200 arguments, after an argument with a quote
   inside it that opens no argument (`it's`), when user and password are quoted
   apart (`-u 'admin':'...'`), or in a config file (`user = "admin:..."`);
-- a password name, a curl command or `X-Auth: Basic` in one string and its value in
-  the next.
+- a quoted password that starts with a few signs which look like the end of a string
+  (`DB_PASS=":{..."`), and a value of letters and signs after "the password's" when no
+  sign comes right before a letter;
+- a password name, a curl command, `X-Auth: Basic` or "the password's" in one string
+  and its value in the next, or such a value cut into two strings (two records of a
+  log, or a terminal recording with a string for each key);
+- the end of a password with a quote inside it, when its record follows one that ends
+  in a token (`Basic ...`, `ghp_...`): the token is read on into the next record.
+
+They also hide some text that is no secret, such as a list or a sentence under a
+name that ends in `pass` (`"flows_pass": [...]`, `proxy_pass: http://...`).

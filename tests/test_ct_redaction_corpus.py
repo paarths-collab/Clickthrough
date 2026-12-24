@@ -19,8 +19,10 @@ import html
 import importlib.util
 import json
 from pathlib import Path
+import random
 import re
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -229,6 +231,13 @@ BYPASSES_5 = [(f'{name} {n}', text.format(planted(f'r{n}x')), planted(f'r{n}x'))
     ('basic in another authorization header', 'X-Authorization: Basic {}'),
     ('basic in a list as go prints it', 'map[X-Auth:[Basic {}]]'),
     ('curl by its path', '/usr/bin/curl -sS -u admin:{} https://app.test/'),
+    *((f'quote and a sign in {name}', text) for name, text in (
+        ('a yaml value', 'db_pass: k"^{}'), ('a shell value', 'DB_PASS=k"^{}'), ('a curl user', 'curl -u admin:k"^{} https://app.test/'),
+        ('a basic value', 'X-Auth: Basic 7k"^{}'), ('a possessive', 'the password\'s 7k"^{}'),
+        ('a basic value in json text', '{{"X-Auth": "Basic 7k\\"^{}"}}'))),
+    ('curl shell-escaped apostrophe', "curl -u 'admin:ab'\\''{}' https://app.test/"),
+    ('curl apostrophe in double quotes', "curl -u 'admin:ab'\"'\"'{}' https://app.test/"),
+    ('curl password with slashes', 'curl -u admin://{} https://app.test/'),
     ('curl by its path in a printed list', "['/usr/bin/curl', '--user=admin:{}']"),
 ), 1)]
 BYPASSES_5 = [(name, text.replace(leak, '4' * 6), '4829' + '4' * 6) if name.startswith('number as data') else (name, text, leak)
@@ -416,15 +425,30 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(redact(argv, personal=True)[2], '<redacted email>:<redacted>')
         self.assertEqual(redact_document(argv, personal=True)[2], '<redacted>:<redacted>')
 
-    def test_a_curl_command_cut_into_records_loses_its_password_only(self):
-        value = planted('cut')
-        for pieces in (['$ curl -sS ', '-u admin:' + value + ' https://app.test/'],
-                       ['$ curl -u admin:' + value[:5], value[5:] + ' https://app.test/'],
-                       list('$ curl -u admin:' + value + ' https://app.test/')):
-            made = ''.join(record['text'] for record in redact_document([{'text': piece} for piece in pieces]))
-            self.assertEqual(re.sub('(<redacted>)+', '<redacted>', made), '$ curl -u admin:<redacted> https://app.test/'
-                             if '-sS' not in pieces[0] else '$ curl -sS -u admin:<redacted> https://app.test/')
-        self.assertNotIn(value[5:], json.dumps(redact_document([{'text': 'DB_PASS=' + value[:5]}, {'text': value[5:] + ' ok'}])))
+    def test_a_password_hidden_in_one_record_leaves_the_next_record_as_it_would_be(self):
+        # Read on into the next record, the value took the name `password` there, and the rest of that password stayed.
+        signs, pick = string.ascii_letters + string.digits + string.punctuation, random.Random(7)
+        words = ['Zq7x"!Hunt' + 'er9kQ', *(''.join(pick.choice(signs) for _ in range(14)) for _ in range(40))]
+        # Not `Basic`: a token is read on into the next record (docs/retention.md, known limits).
+        firsts = ('DB_PASS={}', 'db_pass: {}', "the password's {}", '$ curl https://app.test/ -u admin:{}',
+                  'DB_PASS=', 'export MYSQL_PWD={}')
+        for n, word in enumerate(words):
+            first = firsts[n % len(firsts)].format(planted('first'))
+            for second in (json.dumps({'password': word}), 'password: ' + json.dumps(word), 'password: ' + word,
+                           "password: '" + word.replace("'", "'\\''") + "'", 'ordinary words'):
+                alone = redact_document([{'text': 'ok'}, {'text': second}])[1]
+                self.assertEqual(redact_document([{'text': first}, {'text': second}])[1], alone, (first, second))
+                self.assertEqual(redact_document([first, second])[1], alone['text'], (first, second))
+
+    def test_the_text_rules_only_add_to_what_the_other_rules_hide_in_a_document(self):
+        # The random records that showed it: a value of the new rules took a name that the joined readings look for.
+        for document, word in (
+                ([{'text': 'MYSQL_PWD: "-u passwd: \'\'api_key\'="'}, {'text': '<redacted:' + 'record' + 'rest('},
+                  {'text': 'x'}], 'record' + 'rest'),
+                ({'headers': [{'name': 'passphrase', 'value': '42 token="--user g'}, {'name': 'passwd', 'value': '\n'},
+                              {'name': '--user', 'value': '"J4ov' + 'RObC`'}]}, 'J4ov' + 'RObC')):
+            with self.subTest(document):
+                self.assertNotIn(word, json.dumps(redact_document(document)))
 
     def test_what_the_text_rules_miss_is_in_the_docs(self):
         docs = ' '.join((ROOT / 'docs/retention.md').read_text(encoding='utf-8').split())
@@ -436,10 +460,18 @@ class CoreTest(unittest.TestCase):
                                    ('DB_PASS_PROD=' + planted('prod'), '`DB_PASS_PROD=...`', limits),
                                    ('--db-pass ' + planted('option'), '`--db-pass ...`', limits),
                                    ("curl -u 'admin':'" + planted('apart') + "'", 'when user and password are quoted apart', limits),
-                                   ('X-Auth: Basic hunter', '`Basic` and a short plain word', limits)):
+                                   ('X-Auth: Basic hunter', '`Basic` and a short plain word', limits),
+                                   ('DB_PASS=":{' + planted('signs') + '"', 'start' + 's with a few signs', limits)):
             with self.subTest(text):
                 self.assertEqual(redact(text), text)
                 self.assertIn(words, where)
+
+    def test_a_token_before_a_password_with_a_quote_is_a_documented_limit(self):
+        tail = '!Hunt' + 'er9kQ'
+        records = redact_document([{'text': 'X-Auth: Basic ' + planted('first')}, {'text': 'password: "Zq7x\\"' + tail + '"'}])
+        self.assertIn(tail, records[1]['text'])
+        docs = ' '.join((ROOT / 'docs/retention.md').read_text(encoding='utf-8').split())
+        self.assertIn('the token is read on into the next record', docs)
 
     def test_a_long_argument_does_not_hide_the_curl_user_option(self):
         value = planted('longbody')
