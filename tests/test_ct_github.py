@@ -1608,7 +1608,12 @@ else:
                 code, out, err = self.run_main("status")
                 self.assertEqual(code, 1, err)
                 self.assertIn("cannot be checked against this commit", err)
-                self.assertIn(reason, err)
+                # The message shortens a long name (a project far down a temporary folder), so the reason is read
+                # in full where the message takes it from, and the message must hold that text as it shortens it.
+                problems = GH.named_paths(self.project)[1]
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(reason, problems[0])
+                self.assertIn("e.g. " + GH.CS.clean(problems[0], 120), err)
                 code, out, err = self.run_main("status", "--allow-mismatch")
                 self.assertNotIn('"state": "success"', out)
 
