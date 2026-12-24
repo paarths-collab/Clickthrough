@@ -191,13 +191,14 @@ audit) and `ct-score` (hidden benchmark) separate from the run.
      take the lock again and note this in the report. Leftover services alone
      are not an active run.
    - Read the previous handoff as described below. Start `report.md` as
-     `in progress` with the request, open issues and a link to the previous run.
+     `in progress` with the request (on a resume, the one from the unfinished
+     run), open issues and a link to the previous run.
 2. **Ask, map, then list the journeys.** Do these in order. Skip a follow-up
    question the prompt or the saved map already answers. In auto mode skip the
    questions. With a saved `.clickthrough/flows.yaml`, a recheck or repair
    starts at the last bullet. A resume does so only if the unfinished run saved
-   its own `flows.yaml`. Otherwise say so, take what the user asked for from the
-   unfinished run's report and start at the first bullet not done yet.
+   its own `flows.yaml`. Without a list to start from, say so and start at the
+   first bullet not done yet. On a resume, use the unfinished run's request.
    - **Ask follow-up questions.** Start from what the user said they want to
      test. If the prompt did not say what to test, ask "What do you want to
      test?" first. Read the README, docs and the code for that feature, then

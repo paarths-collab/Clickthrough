@@ -268,9 +268,12 @@ class RunReportTest(unittest.TestCase):
         plan = flat(step(read('ct-run'), 'Ask, map, then list the journeys')[1])
         for words in ('With a saved `.clickthrough/flows.yaml`, a recheck or repair starts at the last bullet',
                       'A resume does so only if the unfinished run saved its own `flows.yaml`',
-                      'take what the user asked for from the unfinished run\'s report and start at the first bullet not done yet'):
+                      'Without a list to start from, say so and start at the first bullet not done yet',
+                      'On a resume, use the unfinished run\'s request'):
             self.assertIn(words, plan)
-        self.assertIn('`in progress` with the request', flat(step(read('ct-run'), 'Start a run folder')[1]))
+        # A second interrupted resume still knows the first request.
+        self.assertIn('`in progress` with the request (on a resume, the one from the unfinished run)',
+                      flat(step(read('ct-run'), 'Start a run folder')[1]))
         self.assertIn('- Asked for: <what the user asked to test', TEMPLATE.read_text(encoding='utf-8'))
 
     def test_a_recheck_and_a_ready_check_run_the_whole_list(self):
@@ -279,8 +282,9 @@ class RunReportTest(unittest.TestCase):
                       flat(step(read('ct-run'), 'Ask, map, then list the journeys')[1]))
         self.assertIn('This run lists every saved journey, not only the change', flat(read('ct-ready-check')))
         flows = flat(read('ct-flows'))
-        for words in ('On later auto runs keep every listed flow in the file and run those of the picked part, '
-                      'or all of them when `ct-run` rechecks the whole list',
+        for words in ('On later auto runs keep every listed flow in the file, run those of the picked part, '
+                      'or all of them when `ct-run` rechecks the whole list, and promote the highest-priority '
+                      'newly discovered in-scope gap',
                       'A resume runs the list of the run it resumes'):
             self.assertIn(words, flows)
 

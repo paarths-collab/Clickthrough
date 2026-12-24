@@ -41,10 +41,10 @@ In auto mode with no part named, a first run chooses the highest-impact
 core journey with a durable outcome from the part `ct-run` picked, its
 negative case and a second distinct high-value outcome if present. Include
 required access and handoff checks. Prefer a real task over a page load. On
-later auto runs keep every listed flow in the file and run those of the
-picked part, or all of them when `ct-run` rechecks the whole list. A resume
-runs the list of the run it resumes. Promote the highest-priority newly
-discovered in-scope gap with a clear expectation.
+later auto runs keep every listed flow in the file, run those of the picked
+part, or all of them when `ct-run` rechecks the whole list, and promote the
+highest-priority newly discovered in-scope gap with a clear expectation. A
+resume runs the list of the run it resumes.
 Never silently expand a user-limited scope or rewrite an existing expectation.
 List deferred, ambiguous and out-of-scope gaps with priority and reason.
 If the list is malformed preserve it and report the blocker.
