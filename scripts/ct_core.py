@@ -119,6 +119,24 @@ _ONLY_REDACTED = r'(?:\\*"' + _REPLACED + r'\\*"|\'' + _REPLACED + r"'|" + _REPL
 # What is glued to a quoted value's closing quote ("abc"REST) belongs to the value.
 _GLUED = r'[\w%#.~+/=-]*'
 _PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
+# Short password names (DB_PASS, db_pass, dbPass, MYSQL_PWD, pass): the word whole or as the last part of a name.
+_PASS_WORD = r'(?:pass|pwd|pw|passphrase|passcode)(?:[_-]?\d{1,3})?(?![\w.-])'
+_PASS_CAMEL = r'[\w.]{0,64}[a-z](?:Pass|Pwd)(?![\w.-])'
+_PASS_NAME = r'(?<![\w.-])(?:(?i:(?:[\w.-]{0,64}[_.-])?' + _PASS_WORD + r')|' + _PASS_CAMEL + ')'
+# What such a name holds when it is not a password: a short number, a result (pass=12, first_pass: ok) or, for
+# PWD, a folder (PWD=/home/ci).
+_PASS_ORDINARY = (r'(?i:[-+]?\d{1,5}(?:\.\d+)?%?|true|false|yes|no|ok|on|off|none|null|all|pass(?:ed)?|fail(?:ed)?|'
+                  r'skip(?:ped)?|done)')
+_NOT_ORDINARY = r'(?!["\']?' + _PASS_ORDINARY + r'["\']?(?![\w.~+/=%#!@$^*-]))'
+_NOT_FOLDER = r'(?!["\']?(?i:[\w.-]{0,64}pwd)["\']?\s*[=:]\s*["\']?~?/)'
+_AUTH_NAME = r'[\w-]{0,64}(?i:auth)[\w-]{0,64}'
+# "Basic" followed by one of these is prose or a challenge (WWW-Authenticate: Basic realm="app"), not a credential.
+_NOT_BASIC = (r'(?!(?i:(?:realm|charset)=|(?:auth\w*|and|or|is|only|with|for|over|via|access|login|scheme|'
+              r'credentials?|headers?)(?![\w.~+/=:-])))')
+# "the password's hunter2": a value with a digit or an inner capital, so "the password's length", "the token's
+# expiresAt", "the password's 8-character minimum" and "the token's SHA-256 digest" stay.
+_POSSESSED = (r'(?!(?:\d{1,3}(?:-[a-z]+)*|[a-z]+(?:[A-Z][a-z]*)+|(?i:sha-?\d+|md5|base64|utf-?8|2fa|oauth2?))(?!\w))'
+              r'(?=[^\s"<>]*(?:\d|[a-z][^\s"<>]*[A-Z]|[!@#$%^&*][^\s"<>]*\w))[^\s"<>]{4,}')
 
 
 def _header_lines():
@@ -169,6 +187,19 @@ def _quoted_pairs():
                + body + r'(?:(?=' + quote + r')(?!' + quote + r'\s*:)|(?=[\r\n]|\Z))', r'\1<redacted>')
 
 
+def _curl_users():
+    """curl's user option (-u, also last in a group such as -sSu, -U, --user, --proxy-user) with user:password,
+    in a command line or a printed argument list: the user is kept. Only after `curl` in the same command (on one
+    line, or continued with a backslash or a comma), so `docker run --user node:node` stays."""
+    # The text between stops at the next `curl`, so a long text costs linear time.
+    curl = r'(?<![\w-])(?i:curl)\b'
+    option = (r'(' + curl + r'(?:(?![ \t][;|&]|' + curl + r')(?:[^\r\n]|(?<=[\\,])\r?\n)){0,1000}?(?<![\w-])'
+              r'(?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)(?:\\*["\'])?[ \t,=\r\n]{0,40}')
+    for quote, body in _QUOTED:
+        yield ('curl user', option + quote + r'[^\s:"\'\\]{0,128}:)(?!<redacted)(?!//)' + body, r'\1<redacted>')
+    yield 'curl user', option + r'[^\s:"\'\\]{0,128}:)(?!<redacted)(?!//)[^\s"<>]+', r'\1<redacted>'
+
+
 SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
     # A whole private key block, body included (also one that is cut off, even inside its BEGIN line).
     # The BEGIN and END lines match in any case ('-----begin rsa private key-----').
@@ -186,8 +217,12 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     ('digest credentials', r'(?i:(?<![a-z])digest)[ \t]+(?=(?:' + _DIGEST_PARAM + r'\s*,\s*)*'
                            r'(?i:username|response|nonce|cnonce|realm|opaque)=)(?:' + _DIGEST_PARAM + r'(?:\s*,\s*)?)+',
      '<redacted>'),
+    # Basic and any value after it in a header whose name says it is one (X-Auth: Basic ...), base64 or not.
+    ('basic credentials', r'((?<![\w-])' + _AUTH_NAME + r'(?:\\*["\'])?\s*[:=,]\s*(?:\\*["\'])?)(?i:basic)[ \t]+'
+                          + _NOT_BASIC + r'(?!<)(?:[^\s"\\]|\\[^\s"])+', r'\1<redacted>'),
     *_quoted_pairs(),
     *_header_lines(),
+    *_curl_users(),
     # Credentials in a URL: scheme://user:password@host keeps the user (which may be empty) and the host.
     # The password runs to the last '@' and may hold a '/' before it; a port and a path
     # (http://localhost:5173/@fs/..., http://localhost:3000?email=a@b.com) are not one unless the '@' is
@@ -230,7 +265,22 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                           r'''["']?[ \t]*[=:][ \t]*))'''
                           r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:(?:"[^"\r\n]+"|'[^'\r\n]+')''' + _GLUED + r'''|[^&\s"<>]+)''',
      r'\1<redacted>'),
+    # The same for the short password names: NAME=value, "NAME": "value" as data, and NAME: value for a name of
+    # several parts (db_pass: ...); a bare name or one with a hyphen there may be prose (PASS: test_login1).
+    ('secret assignment', '(' + _NOT_FOLDER + _PASS_NAME + r'[ \t]*=[ \t]*)(?!' + _ONLY_REDACTED + ')' + _NOT_ORDINARY
+                          + r'(?:(?:"[^"\r\n]+"|\'[^\'\r\n]+\')' + _GLUED + r'|[^&\s"<>]+)', r'\1<redacted>'),
+    ('secret assignment', '(' + _NOT_FOLDER + '(?:"' + _PASS_NAME + '"|\'' + _PASS_NAME + r'\')\s*:\s*)(?!' + _ONLY_REDACTED
+                          + ')' + _NOT_ORDINARY + r'(?:"(?:[^"\\\r\n]|\\.)+"|\'(?:[^\'\\\r\n]|\\.)+\')', r'\1"<redacted>"'),
+    ('secret assignment', r'(\\"' + _PASS_NAME + r'\\"\s*:\s*)(?!\\"(?:<redacted|' + _PASS_ORDINARY + r'\\"))'
+                          r'\\"(?:[^"\\\r\n]|\\[^"\r\n])+\\"', r'\1\\"<redacted>\\"'),
+    ('secret assignment', r'((?<![\w.-])(?:(?i:[\w.]{1,64}[_.]' + _PASS_WORD + ')|' + _PASS_CAMEL + r'):[ \t]+)(?!'
+                          + _ONLY_REDACTED + ')' + _NOT_ORDINARY + r'(?:"[^"\r\n]+"|\'[^\'\r\n]+\'|[^\s"<>]+)',
+     r'\1<redacted>'),
+    # "the password's hunter2" in a sentence.
+    ('possessive secret', r'((?i:\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\\*[\'\u2019]s)[ \t]*:?'
+                          r'[ \t]+(?:\\*["\'])?)(?!<redacted)' + _POSSESSED, r'\1<redacted>'),
 ))
+CURL_PATTERNS = frozenset(pattern for name, pattern, _ in SECRET_PATTERNS if name == 'curl user')
 # The rules of the first version (v1), kept word for word: redact() and the export check used V1_PATTERNS,
 # the review packet ran V1_STRICT_PATTERNS first. They run as well as the patterns above (redact_text,
 # _own_spans), and where both match the larger part goes, so nothing v1 hid can come through.
@@ -532,9 +582,13 @@ def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
     crossing = []
     for pattern, _ in _patterns(personal, strict, patterns):
-        for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
+        # A curl command may be long, and read with nothing between them two records look like one: what stands
+        # before the password stays.
+        kept = pattern in CURL_PATTERNS
+        for start, end, hidden in ([(*m.span(), m.end(1) if kept else m.start()) for m in pattern.finditer(joined)]
+                                   + [(a, b, a) for a, b in _piece_starts(pattern, joined, heads)]):
             if bisect.bisect_right(starts, start) < bisect.bisect_right(starts, max(start, end - 1)):
-                crossing.append((start, end))
+                crossing.append((hidden, end))
     # Overlapping matches as one part first, so a long run matched from every piece's start is split once.
     merged = []
     for start, end in sorted(crossing):
@@ -721,21 +775,63 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     return _keyed_hidden(original, _put_leaves(value, iter(leaves)))
 
 
+_NAMED_PASS = re.compile(_PASS_NAME)
+_NAMED_AUTH = re.compile(_AUTH_NAME)
+_ORDINARY_PASS = re.compile(_PASS_ORDINARY)
+_BASIC_VALUE = re.compile(r'(?i:basic)[ \t]+' + _NOT_BASIC + r'\S')
+_CURL = re.compile(r'(?i:(?:\S*[/\\])?curl(?:\.exe)?)')
+_CURL_USER_OPTION = re.compile(r'-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user')
+_CURL_USER_VALUE = re.compile(r'([^:]*:)(?!//).+', re.S)
+_CURL_USER_GLUED = re.compile(r'((?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user=)[^:]*:)(?!//).+', re.S)
+
+
+def _names_secret(name, value):
+    """Whether a field called `name` (a dict key, or the name of a {name, value} pair) holds a secret: SECRET_KEY
+    names whatever the value; a short password name (DB_PASS) with text that is not a result or a folder; and a
+    header named like X-Auth with Basic credentials."""
+    if SECRET_KEY.search(name):
+        return True
+    if not isinstance(value, str) or not value.strip():
+        return False
+    text = value.strip()
+    if _NAMED_PASS.fullmatch(name.strip()):
+        return not _ORDINARY_PASS.fullmatch(text) and not (name.lower().endswith('pwd') and text.startswith(('/', '~/')))
+    return bool(_NAMED_AUTH.fullmatch(name.strip()) and _BASIC_VALUE.match(text))
+
+
+def _neighbour_hidden(items):
+    """{index: part kept} for the items of a list that are secret because of an item before them: the value after a
+    header name (Node's rawHeaders, [["Authorization", "..."]]), of which nothing is kept, and, in an argument list
+    that runs curl, the user:password of its user option, of which the user is."""
+    out = {}
+    for i in range(len(items) - 1):
+        name, value = items[i], items[i + 1]
+        if isinstance(name, str) and isinstance(value, str) and (
+                _HEADER_NAME.fullmatch(name.strip())
+                or (_NAMED_AUTH.fullmatch(name.strip()) and _BASIC_VALUE.match(value.strip()))):
+            out[i + 1] = ''
+    curl = next((i for i, v in enumerate(items) if isinstance(v, str) and _CURL.fullmatch(v.strip())), None)
+    for i in range(curl + 1, len(items)) if curl is not None else ():
+        if isinstance(items[i], str):
+            after = isinstance(items[i - 1], str) and _CURL_USER_OPTION.fullmatch(items[i - 1])
+            match = (_CURL_USER_VALUE if after else _CURL_USER_GLUED).fullmatch(items[i])
+            if match:
+                out[i] = match.group(1)
+    return out
+
+
 def _keyed_hidden(original, value):
     """`value` (redact() of `original` after masking) with '<redacted>' wherever redact() hides a value
     because of a name read on `original`: the value of a {name, value} pair whose name names a secret, and
-    the item after a header name in a list. `value` has `original`'s shape, item for item."""
+    the items of a list that _neighbour_hidden finds. `value` has `original`'s shape, item for item."""
     if isinstance(original, dict) and isinstance(value, dict) and len(original) == len(value):
-        pair = isinstance(original.get('name'), str) and SECRET_KEY.search(original['name'])
-        return {k: '<redacted>' if pair and ok == 'value' else _keyed_hidden(ov, v)
+        pair = isinstance(original.get('name'), str) and _names_secret(original['name'], original.get('value'))
+        return {k: '<redacted>' if (pair and ok == 'value') or _names_secret(str(ok), ov) else _keyed_hidden(ov, v)
                 for (ok, ov), (k, v) in zip(original.items(), value.items())}
     if isinstance(original, list) and isinstance(value, list) and len(original) == len(value):
-        out = [_keyed_hidden(o, v) for o, v in zip(original, value)]
-        for i in range(len(original) - 1):
-            if isinstance(original[i], str) and _HEADER_NAME.fullmatch(original[i].strip()) \
-                    and isinstance(original[i + 1], str):
-                out[i + 1] = '<redacted>'
-        return out
+        hidden = _neighbour_hidden(original)
+        return [('<redacted>' if not (hidden[i] and v.endswith(':<redacted>')) else v) if i in hidden
+                else _keyed_hidden(o, v) for i, (o, v) in enumerate(zip(original, value))]
     return value
 
 
@@ -1966,15 +2062,16 @@ def support_digest_at(root, registry, commit):
 
 
 def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
-    """`value` with secrets replaced: keys that name a secret, the value of a {name, value} pair whose name
-    does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]), and
-    SECRET_PATTERNS in text, dict keys included; `personal` and `strict` add PERSONAL_PATTERNS and
-    STRICT_PATTERNS (redact_text). A secret split across several strings is redact_document's job."""
+    """`value` with secrets replaced: keys that name a secret (_names_secret), the value of a {name, value} pair
+    whose name does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]) or after
+    curl's user option in its argument list (_neighbour_hidden), and SECRET_PATTERNS in text, dict keys included;
+    `personal` and `strict` add PERSONAL_PATTERNS and STRICT_PATTERNS (redact_text). A secret split across several
+    strings is redact_document's job."""
     if isinstance(value, dict):
-        pair = isinstance(value.get('name'), str) and SECRET_KEY.search(value['name'])
+        pair = isinstance(value.get('name'), str) and _names_secret(value['name'], value.get('value'))
         out = {}
         for k, v in value.items():
-            hidden = SECRET_KEY.search(str(k)) or str(k).lower() in extra_keys or (pair and k == 'value')
+            hidden = _names_secret(str(k), v) or str(k).lower() in extra_keys or (pair and k == 'value')
             key = redact(k, extra_keys, patterns, personal, strict) if isinstance(k, str) else k
             n, unique = 1, key
             while unique in out:  # two keys redacted to the same text both stay
@@ -1983,12 +2080,9 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
             out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict)
         return out
     if isinstance(value, list):
-        out = [redact(v, extra_keys, patterns, personal, strict) for v in value]
-        # A header name followed by its value as the next item: Node's rawHeaders, [["Authorization", "..."]].
-        for i in range(len(value) - 1):
-            if isinstance(value[i], str) and _HEADER_NAME.fullmatch(value[i].strip()) and isinstance(value[i + 1], str):
-                out[i + 1] = '<redacted>'
-        return out
+        hidden = _neighbour_hidden(value)
+        return [redact(hidden[i], extra_keys, patterns, personal, strict) + '<redacted>' if i in hidden
+                else redact(v, extra_keys, patterns, personal, strict) for i, v in enumerate(value)]
     if isinstance(value, str):
         # The caller's own keys and patterns run with the others (redact_text), on the raw text as well as on
         # the plain text, so a value that runs on past U+2028 or a no-break space is hidden as v1 hid it.

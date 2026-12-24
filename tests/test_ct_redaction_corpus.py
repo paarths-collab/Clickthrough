@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -165,7 +166,36 @@ BYPASSES_3 = [
     ('github key with an underscore tail', 'ghp_' + 'Und3rsc0re' * 2 + '_t4ilplanted', 't4ilplanted'),
     ('password value holding a quote', 'password: abc"qu0tetail', 'qu0tetail'),
 ]
-BYPASSES += BYPASSES_2 + BYPASSES_3
+
+
+def planted(name):
+    """A fake value, joined at run time."""
+    return 'pl' + '4nted' + name
+
+
+# What `ct.py export` still showed: short password names, curl's user option, a possessive in a sentence, and Basic
+# with a value that is not base64 in a header of another name than Authorization.
+BYPASSES_4 = [(name, text.format(planted(leak)), planted(leak)) for name, text, leak in (
+    ('short password name', 'DB_PASS={}', 'dbpass'),
+    ('short password name in quotes', 'export DB_PASS="{} two words"', 'dbpassquoted'),
+    ('short password name in yaml', 'db_pass: {}', 'dbpassyaml'),
+    ('short password name in camel case', 'dbPass={}', 'dbpasscamel'),
+    ('short password name in json text', '{{"DB_PASS": "{}"}}', 'dbpassjson'),
+    ('short password name in escaped json', '{{\\"DB_PASS\\": \\"{}\\"}}', 'dbpassescaped'),
+    ('pwd variable', 'MYSQL_PWD={}', 'mysqlpwd'),
+    ('form field called pass', "-d 'user=ann&pass={}&next=1'", 'formpass'),
+    ('curl user', 'curl -u admin:{} https://api.test/x', 'curlu'),
+    ('curl user in a group of options', 'curl -sSu "admin:{} x" https://api.test/x', 'curlgroup'),
+    ('curl long user option', "curl https://api.test/x --user='admin:{}'", 'curluser'),
+    ('curl proxy user on a continued line', 'curl https://api.test/x \\\n  -U admin:{}', 'curlproxy'),
+    ('curl user in a printed list', '["curl", "-u", "admin:{}"]', 'curllist'),
+    ('possessive password', "the password's {}", 'possessive'),
+    ('possessive with a curly apostrophe', 'the password\u2019s "{}"', 'possessivecurly'),
+    ('basic in another header', 'X-Auth: Basic {}', 'xauth'),
+    ('basic in another header as json text', '{{"X-Auth": "Basic {}"}}', 'xauthjson'),
+    ('basic in a header tuple', "('x-auth', 'Basic {}')", 'xauthtuple'),
+)]
+BYPASSES += BYPASSES_2 + BYPASSES_3 + BYPASSES_4
 SECRETS += BYPASSES
 PERSONAL = [
     ('email', 'contact jane.planted@example.com today', 'jane.planted'),
@@ -216,6 +246,25 @@ KEEP = [
     'ws://localhost:8080?next=/a@b',
     'token_type=bearer&expires_in=3600',
     'max_tokens=500 temperature=0.7',
+    # Ordinary text next to the shapes of BYPASSES_4.
+    'PATH=/usr/bin:/bin',
+    'PWD=/home/ci/app and OLDPWD=/home/ci',
+    'docker run --user node:node app',
+    'use curl -u to sign in, or curl -u USER https://app.test/a:b',
+    'curl -u user:<password> https://app.test/',
+    'curl https://app.test/ && docker run -u node:node app',
+    'python3 -u tests/run.py:12',
+    'tests pass=12 fail=0',
+    'first_pass=true and smoke_pass: ok in 3 s',
+    'PASS: test_login1',
+    'two-pass: render3d',
+    'BYPASS=on COMPASS=north',
+    "the password's length and the token's expiresAt are checked",
+    "the password's 8-character minimum",
+    "the token's SHA-256 digest",
+    'WWW-Authenticate: Basic realm=app',
+    'auth: basic authentication is on',
+    'X-Auth: Basic <credentials>',
 ]
 # Prose the patterns redact on purpose: the word Bearer is followed by its token, an Authorization
 # header's value is a credential whatever it looks like, and an `sk-` name of 16 or more characters is a
@@ -270,6 +319,44 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(out['plain'], 3)
         # Two keys that redact to the same text both stay.
         self.assertEqual(len(redact({'Bearer aaaa1111bbbb': 1, 'Bearer cccc2222dddd': 2})), 2)
+
+    def test_short_password_names_and_curl_users_inside_parsed_json(self):
+        value = planted('parsed')
+        for data, kept in (({'env': {'DB_PASS': value, 'pass': 5, 'PWD': '/home/ci'}},
+                            {'env': {'DB_PASS': '<redacted>', 'pass': 5, 'PWD': '/home/ci'}}),
+                           ({'pass': 'open ' + value, 'first_pass': 'ok'}, {'pass': '<redacted>', 'first_pass': 'ok'}),
+                           ({'name': 'DB_PASS', 'value': value}, {'name': 'DB_PASS', 'value': '<redacted>'}),
+                           ({'X-Auth': 'Basic ' + value}, {'X-Auth': '<redacted>'}),
+                           ({'name': 'X-Auth', 'value': 'Basic ' + value}, {'name': 'X-Auth', 'value': '<redacted>'}),
+                           (['X-Auth', 'Basic ' + value], ['X-Auth', '<redacted>']),
+                           (['/usr/bin/curl', '-sSu', 'admin:' + value, 'https://app.test/a:b'],
+                            ['/usr/bin/curl', '-sSu', 'admin:<redacted>', 'https://app.test/a:b']),
+                           (['curl', '--user=admin:' + value], ['curl', '--user=admin:<redacted>']),
+                           (['docker', 'run', '-u', 'node:node'], ['docker', 'run', '-u', 'node:node'])):
+            with self.subTest(data):
+                self.assertEqual(redact(data), kept)
+                self.assertEqual(redact_document(data), kept)
+        argv = ['curl', '-u', 'jane.planted@example.com:' + value]
+        self.assertEqual(redact(argv, personal=True)[2], '<redacted email>:<redacted>')
+        self.assertEqual(redact_document(argv, personal=True)[2], '<redacted>:<redacted>')
+
+    def test_a_curl_command_cut_into_records_loses_its_password_only(self):
+        value = planted('cut')
+        for pieces in (['$ curl -sS ', '-u admin:' + value + ' https://app.test/'],
+                       ['$ curl -u admin:' + value[:5], value[5:] + ' https://app.test/'],
+                       list('$ curl -u admin:' + value + ' https://app.test/')):
+            made = ''.join(record['text'] for record in redact_document([{'text': piece} for piece in pieces]))
+            self.assertEqual(re.sub('(<redacted>)+', '<redacted>', made), '$ curl -u admin:<redacted> https://app.test/'
+                             if '-sS' not in pieces[0] else '$ curl -sS -u admin:<redacted> https://app.test/')
+        # Two records read as one text: what is after the colon goes, the rest of both stays.
+        self.assertEqual(redact_document([{'text': 'curl https://app.test/ ok'}, {'text': 'docker run -u node:node app'}]),
+                         [{'text': 'curl https://app.test/ ok'}, {'text': 'docker run -u node:<redacted> app'}])
+
+    def test_the_curl_user_option_reads_a_long_text_in_linear_time(self):
+        for text in ('curl ' * 40000, 'curl -u ' * 25000, 'curl x \\\n' * 20000):
+            started = time.monotonic()
+            self.assertEqual(redact(text), text)
+            self.assertLess(time.monotonic() - started, 10)
 
     def test_text_without_a_match_is_returned_unchanged(self):
         for text in ('zero\u200bwidth and \x1b[31mcolour\x1b[0m', 'no\u00a0break'):
