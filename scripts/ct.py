@@ -554,7 +554,7 @@ def main():
             if suffix == '.json':
                 output = json.dumps(view.document(json.loads(original)), indent=2)
             elif suffix == '.jsonl':
-                output = '\n'.join(json.dumps(view.document(json.loads(line))) for line in original.splitlines() if line.strip())
+                output = '\n'.join(json.dumps(view.document(json.loads(line))) for line in original.split('\n') if line.strip())
             else:  # a text file is raw text as a whole: what is known about it, not what it says
                 output = '\n'.join([f'# Shared copy of {view(str(source.relative_to(root)), "file")}', '',
                                     f'- sha256 of the original: {digest(source)}',
@@ -563,7 +563,7 @@ def main():
             data = redact_document(json.loads(original), keys, args.redact_pattern, personal)
             output = json.dumps(data, indent=2)
         elif suffix == '.jsonl':
-            data = redact_document([json.loads(line) for line in original.splitlines() if line.strip()],
+            data = redact_document([json.loads(line) for line in original.split('\n') if line.strip()],
                                    keys, args.redact_pattern, personal)
             output = '\n'.join(json.dumps(record) for record in data)
         else:
@@ -1163,6 +1163,8 @@ def export_browser_run(root, args):
     from ct_quick import DEFAULT_ACTOR, describe_step
     keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+    flows = [{k: v for k, v in f.items() if k.lower() not in keys or not isinstance(v, (dict, list)) or k == 'warnings'}
+             for f in flows]
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
 
@@ -1234,6 +1236,13 @@ def export_browser_run(root, args):
         return 'not checked' if status == 'not_checked' else str(status)
 
     view = shareable_view(args.include_raw, clean, root, keys, args.redact_pattern)
+    facts = shareable_view(False, clean, root, keys, args.redact_pattern)
+    name_actors = args.include_raw and not {'actor', 'actors'} & set(keys)
+
+    def names_field(step):
+        """Whether a step holds a field the caller named: its sentence would show the value, so its facts go in."""
+        return any(k.lower() in keys for k in step) or any(names_field(s) for s in step.get('steps') or [] if isinstance(s, dict))
+
     named = {}
 
     def journey(flow):
@@ -1243,7 +1252,7 @@ def export_browser_run(root, args):
 
     def actors(flow, names):
         """The actors of a step: as named with --include-raw, else by their place in the journey (actor-1)."""
-        if args.include_raw or names == DEFAULT_ACTOR:
+        if name_actors or names == DEFAULT_ACTOR:
             return clean(names)
         known = named.setdefault(id(flow), [str(a) for a in flow.get('actors') or []])
         known += [name for name in str(names).split(', ') if name not in known]
@@ -1281,7 +1290,7 @@ def export_browser_run(root, args):
             who = f'[{actors(flow, entry["actor"])}] ' if entry.get('actor') and 'actor' not in keys else ''
             tail = (f' ({view.field(entry, "status", "status")})' if entry.get('status') else '') \
                 + (f' **{view.field(entry, "flag", "status")}**' if entry.get('flag') else '')
-            name = clean(describe_step(step), paths=False) if args.include_raw else view.step(step)
+            name = clean(describe_step(step), paths=False) if args.include_raw and not names_field(step) else facts.step(step)
             lines.append(f'{number}. {who}{name}{tail}')
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
@@ -1295,17 +1304,22 @@ def export_browser_run(root, args):
             if videos:
                 lines += ['', 'Blurred video (sensitive elements blurred while it was recorded; the step results above '
                               'come from the run, not from the video):']
-                shared = {}
-                for actor, name in videos:
-                    target = f'{journey(flow)}/{"video" if len(videos) == 1 else "video-" + actors(flow, actor)}' \
-                             + Path(name).suffix.lower()
+                shared, used = {}, {target.parent.name for _, target in copies}
+                place = next(name for name in (journey(flow), *(f'{journey(flow)}-{n}' for n in range(2, len(flows) + 2)))
+                             if name not in used)     # two ids may read the same once masked, and so may two actors
+                for number, (actor, name) in enumerate(videos, 1):
+                    target = f'{place}/{"video" if len(videos) == 1 else "video-" + actors(flow, actor)}'
+                    suffix = Path(name).suffix.lower()
+                    if video_dir / (target + suffix) in [t for _, t in copies]:
+                        target += f'-{number}'
+                    target += suffix
                     copies.append((folder / name, video_dir / target))
                     shared[actor] = Path(target).name
                     lines.append(f'- {actors(flow, actor)}: [{target}]({video_dir.name}/{target})')
-                target = f'{journey(flow)}/timeline.json'
+                target = f'{place}/timeline.json'
                 timeline = json.loads((folder / timeline_name).read_text(encoding='utf-8'))
-                timeline = redact_document(timeline, keys, args.redact_pattern, personal) if args.include_raw else \
-                    shared_timeline(timeline, view, lambda actor: actors(flow, actor), journey(flow), shared)
+                timeline = redact_document(timeline, keys, args.redact_pattern, personal) if name_actors and 'id' not in keys else \
+                    shared_timeline(timeline, facts, lambda actor: actors(flow, actor), journey(flow), shared)
                 copies.append((timeline, video_dir / target))
                 lines.append(f'- Step timeline: [{target}]({video_dir.name}/{target})')
                 names = [n for n in names if n not in {name for _, name in videos} | {timeline_name}]
@@ -1333,8 +1347,9 @@ def export_browser_run(root, args):
                  '`--include-raw` puts it in, masked by pattern only.')]
     output = '\n'.join(lines)
     # Each line is checked alone: every value was cleaned onto one line, and read together a word ending one
-    # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token.
-    if args.include_raw and any(unredacted(line, personal) for line in output.splitlines()):
+    # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token. A line holds
+    # several values too ('Rotate DB_PASS: not checked'), hence `joined`.
+    if args.include_raw and any(unredacted(line, personal, joined=True) for line in output.splitlines()):
         raise ValueError('secret signature remains after redaction')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:

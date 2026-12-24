@@ -500,13 +500,16 @@ def redact_text(text, personal=False, strict=False, extra=(), text_rules=True):
     """`text` with every SECRET_PATTERNS match replaced (_redact_once), again until nothing changes (at most
     four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret.
     `extra`: the caller's own rules (_caller_rules), replaced after the others in the first round only (an
-    unquoted value runs to the end of the line, so read again it would take what follows a quoted value)."""
+    unquoted value runs to the end of the line, so read again it would take what follows a quoted value).
+    TEXT_RULES run after all of that, on what it left, so they only ever hide more: run before, a value of theirs could
+    take the word that a phone number or the caller's own rule is found by, and the rest would stay."""
     out = text
-    for n in range(4):
-        new = _redact_once(out, personal, strict, () if n else extra, text_rules)
-        if new == out:
-            break
-        out = new
+    for later in (False, True) if text_rules else (False,):
+        for n in range(4):
+            new = _redact_once(out) if later else _redact_once(out, personal, strict, () if n else extra, False)
+            if new == out:
+                break
+            out = new
     return out
 
 
@@ -841,19 +844,7 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     its strings (_redact_joined). TEXT_RULES and the short names come after that and read one string at a time: run
     earlier, a value of theirs could take the name of a secret that the joined readings look for, and the rest of
     that secret would stay. So they only ever hide more."""
-    options = {'extra_keys': extra_keys, 'patterns': patterns, 'personal': personal, 'strict': strict}
-
-    def added(original, seen):
-        if isinstance(original, str) and isinstance(seen, str):
-            # A string that the joined readings left alone is read as it was; another one, as they left it.
-            return redact(original, **options) if seen == redact(original, **options, text_rules=False) else redact_text(seen)
-        if isinstance(original, dict) and isinstance(seen, dict) and len(original) == len(seen):
-            return {k: added(o, v) for o, (k, v) in zip(original.values(), seen.items())}
-        if isinstance(original, list) and isinstance(seen, list) and len(original) == len(seen):
-            return [added(o, v) for o, v in zip(original, seen)]
-        return seen
-
-    return _keyed_hidden(value, redact(added(value, _redact_joined(value, **options, joiner=joiner))))
+    return _keyed_hidden(value, redact(_redact_joined(value, extra_keys, patterns, personal, strict, joiner)))
 
 
 _NAMED_PASS = re.compile(_PASS_NAME)
@@ -888,25 +879,25 @@ def _names_secret(name, value, short_names=True):
 
 
 def _neighbour_hidden(items, text_rules=True):
-    """{index: part kept} for the items of a list that are secret because of an item before them: the value after a
-    header name (Node's rawHeaders, [["Authorization", "..."]]), of which nothing is kept, and, in an argument list
-    that runs curl, the user:password of its user option, of which the user is. Without `text_rules`, only the first."""
+    """{index: what to keep} for the items of a list that are secret because of an item before them: the value after a
+    header name (Node's rawHeaders, [["Authorization", "..."]]), of which nothing is kept (None), and, in an argument
+    list that runs curl, the user:password of its user option, of which the user is (a pattern: its group 1). Without `text_rules`, only the first."""
     out = {}
     for i in range(len(items) - 1):
         name, value = items[i], items[i + 1]
         if isinstance(name, str) and isinstance(value, str) and (
                 _HEADER_NAME.fullmatch(name.strip())
                 or (text_rules and _NAMED_AUTH.fullmatch(name.strip()) and _BASIC.match(value.strip()))):
-            out[i + 1] = ''
+            out[i + 1] = None
     if not text_rules:
         return out
     curl = next((i for i, v in enumerate(items) if isinstance(v, str) and _CURL.fullmatch(v.strip())), None)
     for i in range(curl + 1, len(items)) if curl is not None else ():
-        if isinstance(items[i], str):
+        if isinstance(items[i], str) and i not in out:
             after = isinstance(items[i - 1], str) and _CURL_USER_OPTION.fullmatch(items[i - 1])
-            match = (_CURL_USER_VALUE if after else _CURL_USER_GLUED).fullmatch(items[i])
-            if match:
-                out[i] = match.group(1)
+            pattern = _CURL_USER_VALUE if after else _CURL_USER_GLUED
+            if pattern.fullmatch(items[i]):
+                out[i] = pattern
     return out
 
 
@@ -2172,8 +2163,11 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False, text
         return out
     if isinstance(value, list):
         hidden = _neighbour_hidden(value, text_rules)
-        return [redact(hidden[i], extra_keys, patterns, personal, strict, text_rules) + '<redacted>' if i in hidden
-                else redact(v, extra_keys, patterns, personal, strict, text_rules) for i, v in enumerate(value)]
+        out = [redact(v, extra_keys, patterns, personal, strict, text_rules) for v in value]
+        for i, keep in hidden.items():      # what is kept is read from the redacted item, so it shows nothing more
+            kept = keep and keep.fullmatch(out[i])
+            out[i] = (kept.group(1) if kept else '') + '<redacted>'
+        return out
     if isinstance(value, str):
         # The caller's own keys and patterns run with the others (redact_text), on the raw text as well as on
         # the plain text, so a value that runs on past U+2028 or a no-break space is hidden as v1 hid it.
@@ -2466,7 +2460,7 @@ class ShareableView:
         parts += [shown(key, 'route') or '(a path)' for key in ('path', 'redirect_to') if isinstance(step.get(key), str)]
         if step.get('selector'):
             parts.append(shown('selector', 'selector') or '(an element)')
-        if isinstance(step.get('steps'), list):
+        if isinstance(step.get('steps'), list) and 'steps' not in self.keys:
             parts.append('(' + ', '.join(self.step(s) for s in step['steps']) + ')')
         return ' '.join(part for part in parts if part)
 

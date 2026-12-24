@@ -466,6 +466,19 @@ class CoreTest(unittest.TestCase):
                 self.assertEqual(redact(text), text)
                 self.assertIn(words, where)
 
+    def test_the_text_rules_leave_no_rest_of_a_phone_number_or_a_callers_match(self):
+        for text, patterns, rest in (
+                ('user=bob;db_pass=x9y8z7;phone: 415 555 ' + '2671', (), '2671'),
+                ('DB_PASS=x9y8z7,tel: 415555' + '2671 next', (), '2671'),
+                ('curl -u bob:+44 20 7946 ' + '0958 https://app.test/', (), '0958'),
+                ('db_pass: +1(415) 555-' + '2671', (), '2671'),
+                ('customer\u00a0db_pass=x9y8z7;order\u00a0' + '4411 end', (r'order \d+',), '4411'),
+                ('DB_PASS=abc123\u00a0' + 'second', (r'abc123 \w+',), 'second')):
+            for made in (redact(text, (), patterns, True), redact_document([text], (), patterns, True)[0]):
+                self.assertNotIn(rest, made)
+        self.assertEqual(redact(['curl', '-b', 'Cookie', '--user=session=abc:x'])[3], '<redacted>')
+        self.assertEqual(redact(['curl', '-u', 'alice:q1w2e3'], (), (r'alice:\w+',))[2], '<redacted>')
+
     def test_a_token_before_a_password_with_a_quote_is_a_documented_limit(self):
         tail = '!Hunt' + 'er9kQ'
         records = redact_document([{'text': 'X-Auth: Basic ' + planted('first')}, {'text': 'password: "Zq7x\\"' + tail + '"'}])

@@ -153,6 +153,12 @@ class FileExportTest(unittest.TestCase, Leaks):
         self.assertEqual(records, [{'line': RAW_LEFT_OUT, 'status': 'pass'}] * len(raw_lines()))
         self.assertTrue(printed['raw_text'].startswith(f'left out ({len(raw_lines())} values)'), printed)
 
+    def test_a_line_separator_inside_a_json_lines_string_is_no_line_end(self):
+        (self.root / 'sep.jsonl').write_text('{"status": "pass", "note": "a\u2028b\u0085c"}\n', encoding='utf-8')
+        for number, extra in enumerate(((), ('--include-raw',))):
+            result = run(self.root, 'sep.jsonl', '--out', f'sep{number}.jsonl', *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_field_named_like_a_secret_does_not_stop_the_export(self):
         # The search after redaction reads `"credentials": [` as a secret; there is no raw text to search here.
         (self.root / 'names.json').write_text(json.dumps({'credentials': [{'k': V['js']}], 'password': None,
@@ -429,6 +435,28 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
                 self.assertEqual(printed['blurred_videos'], [])
                 self.assertFalse((self.root / f'video{number}-videos').exists())
                 self.assertNotIn(V['js'].lower(), (text + json.dumps(printed)).lower())
+
+    def test_a_named_actor_id_or_step_field_is_hidden_with_raw_text_too(self):
+        self.with_video()
+        text, printed = self.export('--include-raw', '--include-blurred-video', '--redact-key', 'actor', '--redact-key', 'id')
+        timeline = (self.root / 'shared-videos/journey-1/timeline.json').read_text()
+        self.assertNotRegex(json.dumps(printed) + timeline + text.split('Steps:')[1].split('Accessibility')[0], 'jane|bob|F001')
+        text, _ = self.export('--include-raw', '--redact-key', 'path', '--redact-key', 'selector', out='steps.md')
+        self.assertIn('2. [jane] fill (an element) (done)', text)
+        self.assertNotIn('#password', text)
+        text, _ = self.export('--include-raw', '--redact-key', 'steps', out='none.md')
+        self.assertNotIn('Steps:', text)
+
+    def test_two_actors_that_read_the_same_once_masked_keep_two_videos(self):
+        self.with_video()
+        _, printed = self.export('--include-raw', '--include-blurred-video', '--redact-pattern', 'jane|bob')
+        self.assertEqual(len(set(printed['blurred_videos'])), 3)
+        for name in printed['blurred_videos']:
+            self.assertTrue((self.root / name).is_file(), name)
+
+    def test_a_title_that_ends_in_a_password_name_is_exported(self):
+        self.edit(lambda summary: summary['flows'][1].update(title='Rotate DB_PASS', status='not_checked'))
+        self.assertIn('Rotate DB_PASS: not checked', self.export('--include-raw')[0])
 
     def test_a_missing_video_is_not_named(self):
         self.with_video()
