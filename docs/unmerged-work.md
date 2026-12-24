@@ -87,10 +87,11 @@ closely each was reproduced:
 
 ### A gap found while reproducing CI
 
-`ct.py export --from-browser-run` hides local paths, but a path inside the
+`ct.py export --from-browser-run --include-raw` hides local paths, but a path inside the
 running user's own home folder whose file name has a space is shown as
 `<home>/out/Final Report.pdf`, keeping the folder and file name. The test
 `test_long_spaced_names_spaced_file_names_and_paths_after_an_option_are_not_shared`
 uses `/home/ci/...` as its example, so it fails only where the home folder is
 `/home/ci`. It fails the same way on the commit before the baseline, so the
-baseline did not cause it; it is left for a separate fix.
+baseline did not cause it; it is left for a separate fix. Without `--include-raw`
+the text that holds such a path is left out ([shareable output](shareable-output.md)).

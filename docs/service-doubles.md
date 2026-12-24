@@ -43,7 +43,8 @@ Recorded requests redact common credential fields recursively, query tokens,
 known credential patterns and configured private fields/patterns. The in-memory
 inbox retains original test message links so tests can follow them. Use synthetic
 data, bind to loopback, and keep recordings private. Export only reviewed,
-sanitized derivatives with `ct.py export`.
+sanitized derivatives with `ct.py export`, which leaves raw text out unless you
+pass `--include-raw`.
 
 ## Who can reach the control endpoints
 

@@ -161,7 +161,8 @@ packets, `STRICT_PATTERNS`):
 
 | Where | Secret shapes | Email and phone |
 |---|---|---|
-| `ct.py export` (files and `--from-browser-run`) | masked; the export is refused if one is still found afterwards | masked (`--keep-personal-data` keeps them) |
+| `ct.py export` (files and `--from-browser-run`) | left out with all other raw text ([shareable-output.md](shareable-output.md)) | left out |
+| `ct.py export --include-raw` | masked; the export is refused if one is still found afterwards | masked (`--keep-personal-data` keeps them) |
 | `ct-summary.py`: step summary, `::error`/`::warning` annotations, JUnit | masked | masked |
 | `ct-dashboard.py`: receipt, review and registry text, checker errors and warnings | masked | masked |
 | `ct-review.py` packets | masked, plus the stricter pass ([fresh-review.md](fresh-review.md)) | masked |
@@ -182,8 +183,8 @@ space is masked whole. `ct-summary.py` redacts the text as it came, then also jo
 line and redacts it again before it shortens it, so nothing it removes afterwards can rejoin a secret, and the
 dashboard redacts a label before it shortens it.
 
-A secret can also be split across several strings. `ct.py export` (`.json`,
-`.jsonl`) and review packets (`.json`, `.har`, `.jsonl`, `.cast`) also read the
+A secret can also be split across several strings. `ct.py export --include-raw`
+(`.json`, `.jsonl`) and review packets (`.json`, `.har`, `.jsonl`, `.cast`) also read the
 strings of a file together, one per line, so a private key printed one line per
 JSON value or a `Bearer` and its token in two values are masked. The strings
 under one key (the `text` of every JSON Lines record, the items of one list)
@@ -207,12 +208,15 @@ and again after each string's own secrets are replaced. Whatever any of these
 readings of the strings as they came finds goes. Where a match crosses
 strings, the part in each is replaced, and a string a match runs into also
 loses every secret of its own text, so a match that takes the word `Bearer`
-from the start of one string cannot leave its token. `ct.py export` refuses a JSON
+from the start of one string cannot leave its token. For a curl command
+(below), whose text may be long, only the password goes from a match that crosses
+strings. `ct.py export --include-raw` refuses a JSON
 file in which a secret shape is still found in a string, across its strings,
 or as a private key whose lines are dict keys. A key whose `BEGIN` line has no `END` line after it takes the rest of
 the file. In a JSON list, the item after a header name (`["Cookie",
 "..."]`, as Node's `rawHeaders` and `[[name, value]]` lists print them) is
-replaced. These rules, which read a string as a name (the `name` of a `{name,
+replaced, and so is the password after the user option in an argument list that
+runs curl (`["curl", "-u", "admin:..."]`). These rules, which read a string as a name (the `name` of a `{name,
 value}` pair, a header name in a list), read the document as it came, after
 all the joined readings, so a joined match that takes the name itself (the
 string before it ends in `Bearer` or in `password:`, and the match runs over
@@ -225,11 +229,12 @@ itself come out as `<redacted>`.
 Known limits of reading a document's structure (the first version did not hide
 these either): a header value in a list is found only when it is the item
 right after an `Authorization`, `Proxy-Authorization`, `Cookie` or
-`Set-Cookie` item of the same list (`["X-Api-Key", "..."]`, `[["Cookie"],
+`Set-Cookie` item of the same list, or `Basic` and a value after a name that holds
+`auth` (`["X-Api-Key", "..."]`, `[["Cookie"],
 ["..."]]` or a name and value in two different lists pass, unless the value
 has a secret shape of its own); a pair is read only as `name` and `value`
 (`{"key": "Cookie", "value": "..."}` or `{"name": "Cookie", "values":
-[...]}` pass the same way); and `ct.py export` does not refuse a file in which
+[...]}` pass the same way); and `ct.py export --include-raw` does not refuse a file in which
 such a value is left, because its check looks for secret shapes, not names.
 
 The secret shapes:
@@ -246,7 +251,9 @@ The secret shapes:
   news" loses a word; `Basic` credentials (whole
   base64 groups, so "basic flow_2024" stays) and `Digest` credentials (with a
   `username`, `response`, `nonce`, `cnonce`, `realm` or `opaque` parameter, so
-  "digest sha256=..." stays) wherever they appear;
+  "digest sha256=..." stays) wherever they appear; and `Basic` with any value
+  after a name that holds `auth` (`X-Auth: Basic ...`), unless prose or a
+  challenge follows (`Basic realm=...`, `basic authentication`);
 - a header whose name is quoted, as a dict (`"Authorization": "..."`,
   `'Cookie': '...'`) or as a tuple (`('cookie', '...')`, as httpx and requests
   print headers), and HAR-style pairs (`{"name": "Cookie", "value": "..."}`,
@@ -299,7 +306,20 @@ The secret shapes:
   end it (`password=Summer#2024...`, `password: hunter2}...`). The same holds
   for a URL or form parameter with such a name (`?access_token=...`,
   `-d "user=a&password=..."`), and for escaped JSON inside a string
-  (`\"password\": \"...\"`).
+  (`\"password\": \"...\"`);
+- the same for a short password name: `pass`, `pwd`, `pw`, `passphrase` or
+  `passcode` whole or as the last part of a name, as `DB_PASS=...`,
+  `MYSQL_PWD=...`, `dbPass=...`, `"db_pass": "..."` and `db_pass: ...`. A result
+  (`pass=12`, `first_pass: ok`), a folder (`PWD=/home/ci`) and `PASS: test_login`
+  stay, and so does a bare `pass: ...`;
+- the password in curl's user option, the user kept (`curl -u
+  admin:<redacted>`), also in a group (`-sSu`), as `-U`, `--user` or
+  `--proxy-user`, quoted, and in a printed argument list. The same option of
+  another command (`docker run -u node:node`) stays;
+- a value after "the password's", "the token's" and the like in a sentence when
+  it has a digit, a sign or a capital inside it. A plain word there cannot be told
+  from prose and stays ("the password's length", but also "the password's
+  opensesame").
 
 Every shape is matched on the text as it was, not only after the shapes
 before it replaced their part, so an earlier replacement cannot stop a later
@@ -315,11 +335,14 @@ only starts like one (`password: <redactedabc>`) is a value.
 
 Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
 keys) are replaced whatever their value, and so is the value of a `{name,
-value}` pair whose name is one. Dict keys are redacted like any other text
-(`{"https://app/cb?code=...": 1}`). `ct-trace.py` `secrets: true` fails on all
-of this: a secret shape in an argument value or key, or text under a
+value}` pair whose name is one. A key or pair with a short password name
+(`DB_PASS`) loses its text, and one that holds `auth` its `Basic` credentials.
+Dict keys are redacted like any other text
+(`{"https://app/cb?code=...": 1}`). `ct-trace.py` `secrets: true` fails on
+a secret shape in an argument value or key, or text under a
 secret-named key or pair (a number, empty text or digits alone, such as
-`max_tokens: 500`, are not counted).
+`max_tokens: 500`, are not counted). It reads each string on its own: a `DB_PASS`
+key and a curl argument list are not counted.
 
 Email addresses (also `user%40example.com`) become `<redacted email>`. Phone
 numbers become `<redacted phone>` when their shape says so (a leading `+`
@@ -344,4 +367,6 @@ versions such as `react@18.2.0`, image names such as `logo@2x.png`, local URLs
 with a port and an `@` in the path (`http://localhost:5173/@fs/...`) and lists
 of numbers stay as they are. The other side of that choice: they are shapes, not a guarantee. A
 secret of a shape not listed here, a password in plain prose or a name in a
-screenshot passes through. Read an export before you share it.
+screenshot passes through. That is why `ct.py export` leaves raw text out unless
+you pass `--include-raw` ([shareable-output.md](shareable-output.md)). Read an
+export before you share it.

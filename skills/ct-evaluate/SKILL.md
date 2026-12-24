@@ -183,7 +183,9 @@ Use the runner's receipt path as `last_run.result`; filenames alone are not proo
 Compare the last summary with `ct.py status --compare <previous-summary.json>` to
 show new failures, recoveries, removed flows, what each rerun flow observed
 differently (`assertion_changes`) and remaining work. Raw evidence is
-private; use `ct.py export` for reviewed sanitized derivatives. Do not commit raw
+private; share a copy made with `ct.py export`, which leaves raw text out. Add
+`--include-raw` only when the reader needs the text, and read that copy first:
+redaction by pattern can miss a secret. Do not commit raw
 recordings. Save summaries under the current run with `ct.py status --save`.
 `ct-history.py flows` shows each flow's stability over time (`flaky`,
 `stable_pass`, ...) from the receipts, and `ct-dashboard.py` writes the
