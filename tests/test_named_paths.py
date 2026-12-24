@@ -5,6 +5,7 @@ the kernel, and they must agree."""
 import importlib.util
 import os
 import posixpath
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -84,11 +85,18 @@ class ResolverAgreementTests(unittest.TestCase):
             self.table = dict(TABLE)
         except OSError:   # a file system that takes only UTF-8 names
             self.table = {k: v for k, v in TABLE.items() if k != NON_UTF8}
-        for name in (".CLAUDE/t.spec.js", ".Claude/a/../t.spec.js"):
-            # Case variants: on a case-sensitive file system nothing is there (and the '..' after it cannot be
-            # taken); on one that ignores case the kernel finds the file under the name as spelled, which Git
-            # does not record, so ct-github counts it as changed. Either way the three must agree.
-            self.table[name] = None
+        self.text_differs = set(TEXT_DIFFERS)
+        # Case variants: on a case-sensitive file system nothing is there, and the '..' after it cannot be taken. On
+        # one that ignores case the kernel finds the file under the name as spelled, which Git does not record, so
+        # ct-github counts it as changed; and .Claude/a is the link, so the '..' after it is refused like any other,
+        # though the kernel opens the file there. Either way the three must agree.
+        if os.path.exists(os.path.join(self.project, ".CLAUDE")):
+            self.table[".CLAUDE/t.spec.js"] = ".CLAUDE/t.spec.js"
+            self.table[".Claude/a/../t.spec.js"] = ("error", "a '..' after a link (.Claude/a)")
+            self.text_differs.add(".Claude/a/../t.spec.js")
+        else:
+            self.table[".CLAUDE/t.spec.js"] = None
+            self.table[".Claude/a/../t.spec.js"] = ("error", "'..' after a missing folder")
 
     def write(self, rel, text):
         path = os.path.join(self.project, rel)
@@ -129,7 +137,7 @@ class ResolverAgreementTests(unittest.TestCase):
                 if found is not None and found.exists:
                     self.assertEqual(kernel, os.path.realpath(found.path))
                 elif not (isinstance(expected, tuple) and (expected[1] in ("outside the project", "link outside the project")
-                                                           or name in TEXT_DIFFERS)):
+                                                           or name in self.text_differs)):
                     self.assertIsNone(kernel)
                 # ct.py run and ct-check read the same file (local_file, read_card), or refuse.
                 for read in (CT.local_file, CHECK.local_file):
@@ -156,7 +164,7 @@ class ResolverAgreementTests(unittest.TestCase):
                     self.assertEqual(len(problems), 1, problems)
                     self.assertTrue(problems[0].startswith(name + " ("), problems)
                     self.assertNotIn(None, files)
-                    if name in TEXT_DIFFERS:
+                    if name in self.text_differs:
                         self.assertTrue(problems[0].startswith(name + " (a '..' after a link"), problems)
                         # As a case card too (N6 last round: every name, not only a test_file).
                         self.write(".clickthrough/flows.yaml", yaml.safe_dump({"surfaces": [{"id": "S1", "cases": name}]}))
@@ -174,10 +182,10 @@ class ResolverAgreementTests(unittest.TestCase):
                 # reading opens another file than the kernel does (N6 repair round 2, last round).
                 text = os.path.normpath(os.path.join(os.path.realpath(self.project), name))
                 differs = kernel is not None and os.path.realpath(text) != kernel
-                self.assertEqual(differs, name in TEXT_DIFFERS)
-                self.assertEqual(ct_core.runner_problem(self.project, name) is not None, name in TEXT_DIFFERS)
-                self.assertEqual(CHECK.runner_problem(self.project, name) is not None, name in TEXT_DIFFERS)
-                self.assertEqual(CT.runner_problem(self.project, name) is not None, name in TEXT_DIFFERS)
+                self.assertEqual(differs, name in self.text_differs)
+                self.assertEqual(ct_core.runner_problem(self.project, name) is not None, name in self.text_differs)
+                self.assertEqual(CHECK.runner_problem(self.project, name) is not None, name in self.text_differs)
+                self.assertEqual(CT.runner_problem(self.project, name) is not None, name in self.text_differs)
 
     def test_what_a_test_imports_is_read_from_the_file_the_resolver_names(self):
         # N6 final repair 2, blocking 2: ct.py run and ct-check record a test's helpers with test_imports, which
@@ -224,6 +232,125 @@ class ResolverAgreementTests(unittest.TestCase):
         self.assertEqual(CHECK.named_problem(self.project, "clickthrough-tests/new/f9.spec.js"), "missing")
 
 
+class HelperUnderAnotherNameTests(unittest.TestCase):
+    """What a test imports is looked up under the name the import gives, not only in the list of project files: a
+    helper reached under another spelling (a letter case the disk ignores, a link) was in no list, so it was neither
+    recorded nor listed as not followed, and a weakened one went unnoticed."""
+
+    def project(self, files, links=(), git=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        for name, target in links:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(target, root / name)
+        if git:
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+        return root
+
+    def imports(self, root, test):
+        found = ct_core.test_imports(root, test)
+        self.assertEqual(found["unresolved"], [])
+        return sorted(found["files"])
+
+    def test_the_helper_of_a_test_named_in_another_letter_case(self):
+        files = {".claude/t.spec.js": "require('./lib/h.js');\nrequire('./pages');\n", ".claude/lib/h.js": "require('./i');\n",
+                 ".claude/lib/i.js": "", ".claude/pages/index.js": "", "e2e/t.spec.js": "import './h.js'\n", "e2e/h.js": "",
+                 "e2e/g.spec.js": "const all = import.meta.glob('./parts/*.js')\n", "e2e/parts/p.js": ""}
+        for git in (False, True):
+            root = self.project(files, git=git)
+            folds = (root / ".CLAUDE").exists()   # a disk that ignores letter case
+            for test, helpers in ((".CLAUDE/t.spec.js", [".CLAUDE/lib/h.js", ".CLAUDE/lib/i.js", ".CLAUDE/pages/index.js"]),
+                                  ("E2E/t.spec.js", ["E2E/h.js"]), ("E2E/g.spec.js", ["E2E/parts/p.js"])):
+                with self.subTest(git=git, test=test):
+                    self.assertEqual(self.imports(root, test), helpers if folds else [])
+                    exact = test.replace("CLAUDE", "claude").replace("E2E", "e2e")
+                    self.assertEqual(self.imports(root, exact),
+                                     [h.replace("CLAUDE", "claude").replace("E2E", "e2e") for h in helpers])
+
+    def test_a_helper_beside_the_test_in_a_folder_a_link_also_leads_to(self):
+        # One of the two links is walked before the folder and the other after it, whatever the order of the walk.
+        for top in (".claude", "clickthrough-tests"):
+            for git in (False, True):
+                root = self.project({f"{top}/m/c/t.spec.js": "require('./h.js');\n", f"{top}/m/c/h.js": "",
+                                     f"{top}/m/c/t.py": "from . import p\n", f"{top}/m/c/p.py": ""},
+                                    [(f"{top}/a", "m/c"), (f"{top}/z", "m/c")], git=git)
+                for test, helper in (("t.spec.js", "h.js"), ("t.py", "p.py")):
+                    with self.subTest(top=top, git=git, test=test):
+                        found = self.imports(root, f"{top}/m/c/{test}")
+                        # The helper hash covers a file in the tests folder.
+                        self.assertEqual(found, [f"{top}/m/c/{helper}"] if top == ".claude" else [])
+                        names = ct_core._files_below(root, top)
+                        self.assertLessEqual({f"{top}/{at}/{helper}" for at in ("a", "m/c", "z")}, names)
+
+    def test_a_helper_named_through_a_link(self):
+        links = [(".claude/a", "m/c"), (".claude/z", "m/c"), (".claude/lib/pkg", "../m/c")]
+        files = {".claude/m/c/h.js": "require('./i.js');\n", ".claude/m/c/i.js": "", ".claude/m/c/index.js": "",
+                 ".claude/m/c/p.py": "", ".claude/m/c/__init__.py": ""}
+        for at in ("a", "z", "m/c"):
+            files[f".claude/{at.replace('/', '')}.spec.js"] = f"require('./{at}/h.js');\nrequire('./{at}');\n"
+        files[".claude/t.py"] = "import sys\nsys.path.insert(0, '.claude/lib')\nfrom pkg.p import good\n"
+        for git in (False, True):
+            root = self.project(files, links, git=git)
+            for at in ("a", "z", "m/c"):
+                with self.subTest(git=git, at=at):
+                    self.assertEqual(self.imports(root, f".claude/{at.replace('/', '')}.spec.js"),
+                                     [f".claude/{at}/{name}" for name in ("h.js", "i.js", "index.js")])
+            with self.subTest(git=git, at="lib/pkg"):
+                self.assertIn(".claude/lib/pkg/p.py", self.imports(root, ".claude/t.py"))
+
+    def test_links_that_go_round_end_and_the_helper_behind_them_is_recorded(self):
+        links = [(".claude/self", "."), (".claude/up", ".."), (".claude/b/back", "../c"), (".claude/c/back", "../b"),
+                 (".claude/loop", "loop")]
+        files = {".claude/t.spec.js": "require('./self/self/h.js');\nrequire('./b/back/back/i.js');\n"
+                                      "require('./loop/h.js');\n",
+                 ".claude/h.js": "", ".claude/b/i.js": "", ".claude/c/j.js": ""}
+        for git in (False, True):
+            with self.subTest(git=git):
+                root = self.project(files, links, git=git)
+                self.assertEqual(self.imports(root, ".claude/t.spec.js"),
+                                 [".claude/b/back/back/i.js", ".claude/self/self/h.js"])
+                names = ct_core._files_below(root, ".claude")
+                self.assertLessEqual({".claude/b/back/j.js", ".claude/c/back/i.js"}, names)
+                self.assertFalse({n for n in names if "self/" in n or "back/back" in n})
+
+    def test_helpers_that_import_each_other_through_links_that_go_round_are_read_once(self):
+        # Every file imports every other one through three links to its own folder: names without end.
+        each = [f"h{i}.js" for i in range(6)]
+        text = "".join(f"require('./{link}/{name}');\n" for link in ("one", "two", "three") for name in each)
+        root = self.project({f".claude/{name}": text for name in ("t.spec.js", *each)},
+                            [(f".claude/{link}", ".") for link in ("one", "two", "three")])
+        found = self.imports(root, ".claude/t.spec.js")
+        self.assertEqual({os.path.basename(name) for name in found}, set(each))
+        self.assertLessEqual(len(found), 2 * len(each))
+
+    def test_folders_that_all_link_to_each_other_are_listed_without_trying_every_name(self):
+        many = [f"d{i:02}" for i in range(12)]
+        root = self.project({**{f".claude/{d}/{d}.js": "" for d in many}, ".claude/t.spec.js": "require('./d00/d11/d05/d05.js')\n"},
+                            [(f".claude/{d}/{e}", f"../{e}") for d in many for e in many if d != e])
+        limit = ct_core.MAX_LINKED_FOLDERS
+        self.addCleanup(setattr, ct_core, "MAX_LINKED_FOLDERS", limit)
+        ct_core.MAX_LINKED_FOLDERS = 200
+        cut = set()
+        names = ct_core._files_below(root, ".claude", cut)
+        self.assertEqual(cut, {".claude"})
+        self.assertLessEqual({f".claude/{d}/{d}.js" for d in many} | {".claude/d00/d11/d11.js", ".claude/d11/d00/d00.js"}, names)
+        self.assertLess(len(names), 300)
+        found = ct_core.test_imports(root, ".claude/t.spec.js")
+        self.assertEqual(list(found["files"]), [".claude/d00/d11/d05/d05.js"])
+        self.assertEqual([u["path"] for u in found["unresolved"]], [".claude"])   # said, not dropped
+        self.assertIn("another name", found["unresolved"][0]["reason"])
+
+    def test_a_script_helper_git_ignores_is_recorded_and_installed_or_built_folders_are_not_read(self):
+        root = self.project({"e2e/t.spec.js": "require('./made.js');\nrequire('../dist/app.js');\nrequire('./gone.js');\n",
+                             "e2e/made.js": "", "dist/app.js": "", ".gitignore": "made.js\ndist/\n"}, git=True)
+        self.assertEqual(self.imports(root, "e2e/t.spec.js"), ["e2e/made.js"])
+
+
 class DotdotAfterLinkEndToEndTest(unittest.TestCase):
     """N6 repair round 2: `test_file: .claude/a/../F1.js` with a committed link `.claude/a -> b/c`. The resolver
     follows the link first (.claude/b/F1.js, committed, would fail on the broken product), but Node runs
@@ -232,7 +359,6 @@ class DotdotAfterLinkEndToEndTest(unittest.TestCase):
 
     def test_ct_run_ct_check_and_ct_github_refuse(self):
         import shutil
-        import subprocess
         import json
         if not shutil.which("node"):
             self.skipTest("node is not installed")

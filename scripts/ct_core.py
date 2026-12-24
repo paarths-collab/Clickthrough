@@ -1295,21 +1295,61 @@ def support_bytecode(parts):
             and parts[-1].lower().endswith('.pyc') and not support_skipped(parts[:-2]))
 
 
-def _files_below(root, folder):
-    """Project-relative paths of the files below `folder`, through linked folders (each real folder once)."""
-    out, seen = set(), set()
-    for directory, dirs, files in os.walk(root / folder, followlinks=True):
-        real = os.path.realpath(directory)
-        if real in seen:
-            dirs[:] = []
-            continue
-        seen.add(real)
-        dirs[:] = [d for d in dirs if d not in GENERATED and d != '.git']
-        out.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+MAX_LINKED_FOLDERS = 10_000   # folders _files_below lists again under another name before it stops adding names
+
+
+def _files_below(root, folder, cut=None):
+    """Project-relative paths of the files below `folder`, through linked folders: under every name that does not
+    pass through one real folder twice (which ends a loop of links), so the names do not depend on the order of the
+    walk. Names through fewer links come first; past MAX_LINKED_FOLDERS folders listed again under another name, a
+    folder is listed only when it was not listed yet, and `folder` is added to the set `cut`."""
+    out, seen, again = set(), set(), 0
+    level = [(root / folder, frozenset())]   # each folder with the real folders its name passes through before it
+    while level:
+        links = []   # walked next: names through one more link
+        for start, above in level:
+            passed = {}
+            for directory, dirs, files in os.walk(start):
+                real = os.path.realpath(directory)
+                if real in above or (real in seen and again >= MAX_LINKED_FOLDERS):
+                    if real not in above and cut is not None:
+                        cut.add(folder)
+                    dirs[:] = []
+                    continue
+                again += real in seen
+                seen.add(real)
+                passed[directory] = passed.get(os.path.dirname(directory), above) | {real}
+                dirs[:] = sorted(d for d in dirs if d not in GENERATED and d != '.git')
+                links += [(Path(directory) / d, passed[directory]) for d in dirs
+                          if os.path.islink(os.path.join(directory, d))]
+                out.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+        level = links
     return out
 
 
-def _own_files(root):
+def _unlisted_files(root, missing, read, cut=None):
+    """Project-relative files on disk for `missing`, the names a relative import may mean that the list of project
+    files does not hold: the import opens them all the same, when the test is named in another letter case on a disk
+    that ignores case, when a link on the way is in no list, or when Git ignores the file. Each is given as the import
+    names it, so what it imports in turn is looked up beside it. Folders the list leaves out stay out. A file in
+    `read` (real paths of the files read so far) is not given again under another name, and one not read yet under
+    one name at a time, so imports through links that go round come to an end."""
+    out = set()
+    for name in sorted(missing):
+        parts = name.split('/')
+        if parts[0] in ('', '.', '..') or '.git' in parts or GENERATED & set(parts):
+            continue
+        if os.path.isfile(root / name):
+            out.add(name)
+        elif os.path.isdir(root / name):
+            out |= _files_below(root, name, cut)
+    first = {}
+    for name in sorted(out):
+        first.setdefault(os.path.realpath(root / name), name)
+    return {name for real, name in first.items() if real not in read}
+
+
+def _own_files(root, cut=None):
     """Files in the audit's own folders at the project root that Git tracks or does not ignore (a plain walk
     outside Git), without .git, the run records or the tests folders. A test can import a helper kept there."""
     def skip(name):
@@ -1317,12 +1357,15 @@ def _own_files(root):
         return not own_path(name) or '.git' in parts or parts[0] in SUPPORT_DIRS or parts[:2] == ('.clickthrough', 'runs')
     listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
                              '--', *sorted(OWN - set(SUPPORT_DIRS) - {'.git'})], capture_output=True)
-    if listed.returncode == 0:
-        return {n for n in os.fsdecode(listed.stdout).split('\0') if n and not skip(n)}
     out = set()
-    for folder in sorted(OWN - set(SUPPORT_DIRS) - {'.git'}):
+    if listed.returncode == 0:
+        out = {n for n in os.fsdecode(listed.stdout).split('\0') if n and not skip(n)}
+        folders = [n for n in sorted(out) if (root / n).is_symlink()]   # Git lists a linked folder as the link
+    else:
+        folders = sorted(OWN - set(SUPPORT_DIRS) - {'.git'})
+    for folder in folders:
         if (root / folder).is_dir():
-            out.update(n for n in _files_below(root, folder) if not skip(n))
+            out.update(n for n in _files_below(root, folder, cut) if not skip(n))
     return out
 
 
@@ -1385,27 +1428,31 @@ def _test_imports(root, test_file, names=None):
     except ValueError as exc:
         return {'files': {}, 'sha256': hashlib.sha256(json.dumps({}).encode()).hexdigest(),
                 'unresolved': [{'path': str(test_file), 'reason': f'the test file cannot be read: {exc}'}]}
+    cut = set()
     if names is None:
         # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
         # test may reach a file outside them. A linked folder is read through the link, as Python would.
         names = set(product_files(root))
         for name in sorted(names):
             if (root / name).is_symlink() and (root / name).is_dir():
-                names.update(_files_below(root, name))
+                names.update(_files_below(root, name, cut))
         for folder in SUPPORT_DIRS:
-            names.update(_files_below(root, folder))
-        names.update(_own_files(root))
+            names.update(_files_below(root, folder, cut))
+        names.update(_own_files(root, cut))
     names = set(names)
     # A test file Python may run is read as Python whatever its name: `python3 clickthrough-tests/F002`, or one
     # run as its own program with a Python first line, has no .py to go by.
     python = runs_as_python(root / test_file, affected.JS_HOSTS + affected.STYLES)
     while True:
-        modules = set()
-        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules, python=python)
+        modules, missing = set(), set()
+        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules, python=python,
+                                                missing=missing)
         # A source file Git ignores is in no product hash, yet Python finds it like any other: a package folder
         # of a plain __init__.py is found before a module of the same name. Each one Python may load for a module
-        # the test imports is read too, and what it imports followed.
-        more = _ignored_sources(root, modules) - names
+        # the test imports is read too, and what it imports followed. So is each file on disk that a relative
+        # JavaScript or style import names and the list does not.
+        read = {os.path.realpath(root / name) for name in (test_file, *files)}
+        more = (_ignored_sources(root, modules) | _unlisted_files(root, missing, read, cut)) - names
         if not more:
             break
         names |= more
@@ -1434,6 +1481,9 @@ def _test_imports(root, test_file, names=None):
             continue
         found[name] = content_digest(path)  # through a link, the content it points at
     opaque = dict(opaque)
+    for folder in cut:
+        opaque.setdefault(folder, f'holds links that give more than {MAX_LINKED_FOLDERS} folders another name, so a '
+                                  f'Python import through one of them may not be followed')
     for name in [test_file, *files]:
         if name not in opaque and (name.endswith('.py') or (name == test_file and python)):
             runs = _runs_code_text(root / name)

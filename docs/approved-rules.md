@@ -170,7 +170,11 @@ files Python may load for them instead of the source (docs/runner.md), each
 with its hash (`test_imports`), their combined hash
 (`test_imports_sha256`, kept in the ledger too) and the files whose imports
 cannot be followed (`test_imports_unresolved`). It reads them statically, with
-the same import reading `ct-affected.py` uses; nothing is executed. Only for a
+the same import reading `ct-affected.py` uses; nothing is executed. A relative
+JavaScript or style import is also looked up on disk under the name it gives, so
+a helper reached through a link, in another letter case on a disk that ignores
+case, or one Git ignores is recorded too, except in an installed or built folder
+Git ignores (`node_modules/`, `dist/`). Only for a
 flow with a failure on record: when those files now differ from what any run of
 it on record imported, the change is held like a changed shared helper:
 `CANNOT TELL (test changed since its flow failed, not approved by a person:

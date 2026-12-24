@@ -906,6 +906,9 @@ class ImportGraph:
         # Folders a standard-library module name may be found in ahead of the standard library (imported_files):
         # None reads a name like `json` as any project file of that name, which is safe for selection.
         self.stdlib_roots = None
+        # A set imported_files collects in: the names a relative JavaScript or style import may mean when no listed
+        # file has any of them.
+        self.missing = None
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
         if not read_all:
@@ -1011,6 +1014,8 @@ class ImportGraph:
             self.style_specs(path, *style_block_loads(text))
         for folder in folders:
             self.add(self.by_dir, folder, path)
+            if self.missing is not None and folder not in self.dirs:
+                self.missing.add(folder)
         for spec in specs:
             spec = spec.split("?", 1)[0]
             if spec.startswith(("./", "../", "/")) or spec in (".", ".."):
@@ -1063,6 +1068,8 @@ class ImportGraph:
         if base in self.dirs and (base + "/package.json" in self.files or not hits):
             self.add(self.by_dir, base, importer)
             return True
+        if not hits and self.missing is not None:
+            self.missing.update(candidates)
         if not hits and record_missing:
             # Unresolved: anything with the same path apart from its extension may be it.
             self.add(self.by_stem, stem_of(base), importer)
@@ -1150,19 +1157,21 @@ class ImportGraph:
         return None
 
 
-def imported_files(project, test_file, names=None, modules=None, python=False):
+def imported_files(project, test_file, names=None, modules=None, python=False, missing=None):
     """(sorted project files `test_file` imports, directly or through other files, {file: why what it loads
     cannot be followed}) by the same static reading ImportGraph does for `ct-affected.py`. Nothing is executed.
     With python=True the test file is read as Python whatever its name (one without an extension).
 
     A name that may mean several files (a Python module name, a path without its extension) counts as all of
     them. What a file loads by a computed name, and imports in other languages, are not followed: the files
-    that do so are returned with the reason."""
+    that do so are returned with the reason. The names a relative JavaScript or style import may mean are added to
+    the set `missing` when no listed file has any of them, so the caller can look on disk."""
     project = Path(project)
     graph = ImportGraph(project, set(), lambda path: False, (test_file,), names=names, read_all=False)
     # A project file named like a standard-library module is loaded instead of it only from a folder ahead of
     # the standard library: the test's own folder (a script's) or the project root (`-m`, pytest).
     graph.stdlib_roots = {"", posixpath.dirname(test_file)}
+    graph.missing = missing
     if test_file not in graph.files:
         graph.files.add(test_file)
     graph.read_file(test_file, python=python)
