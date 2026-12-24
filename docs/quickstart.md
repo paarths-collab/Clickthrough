@@ -838,8 +838,9 @@ puts them in, with text typed into the page as `<entered text>`, the project and
 home folders as `<project>` and `<home>`, and credential patterns masked. It
 never overwrites a file. Videos are left out unless you pass
 `--include-blurred-video`, and then only those whose timeline confirms the blur
-at every step are copied ([video](video.md)). Review it before sharing, above
-all with `--include-raw`: no pattern-based scanner removes everything sensitive.
+at every step are copied ([video](video.md)). Review it before sharing. A person
+must read the whole copy made with `--include-raw`: masking by pattern is not
+complete.
 See "Compare reports and share evidence" in [the runner guide](runner.md).
 
 ### Exit codes

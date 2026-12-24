@@ -1030,7 +1030,7 @@ runners, so read each tool's row.
 | `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
 | `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
 | `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
-| `ct.py export` | done | bad input or refused | PyYAML missing | |
+| `ct.py export` | done | bad input or refused | PyYAML missing, or a `--redact-pattern` that is not a valid regular expression | |
 | `ct.py doctor` | every required check passed | a required check failed | Python is older than 3.11 | |
 | `ct.py check` (quick check) | every journey passed | a journey failed (observed) | a step could not run (not checked), or a setup error | |
 | `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
@@ -1056,18 +1056,20 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
 Comparisons include changed statuses, removed flows and the next action.
 
 Export leaves raw text out by default ([shareable output](shareable-output.md)).
-The copy of a JSON or JSON Lines file keeps its structure, statuses, counts,
-timings, timestamps, hashes, ids, methods and path templates; every other value
-becomes `[raw text left out; rerun with --include-raw]`. The copy of a text file
+The copy of a JSON or JSON Lines file keeps its structure, the field names of
+known formats, statuses, counts, timings, timestamps, hashes, ids, methods and
+path templates; every other value becomes `[raw text left out; rerun with
+--include-raw]` and every other field name `[name N left out]`. The copy of a text file
 gives its name, sha256 and number of lines only. It copies only `.json`,
 `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces and
 report pages stay private. It never overwrites an existing file. The values of
 fields named with `--redact-key`, and values that match a `--redact-pattern`,
 are left out too.
 
-`--include-raw` puts the raw text in, redacted: credential keys recursively and
-known credential patterns; add `--redact-key` or `--redact-pattern` for
-project-specific fields. In text (`.txt`, `.log`, `.md` and strings inside
+`--include-raw` puts the raw text in and masks credential keys, recursively, and
+known credential patterns. Masking by pattern is not complete, so a person must
+read the whole copy before it is shared (the command prints that too); add
+`--redact-key` or `--redact-pattern` for project-specific fields. In text (`.txt`, `.log`, `.md` and strings inside
 JSON), `--redact-key email` replaces the value in `email: value` and
 `email=value`, with or without quotes: a quoted value alone, otherwise the rest
 of the line (after `=`, up to `&` or the next `name=`). The line ends at a line
@@ -1130,9 +1132,9 @@ Videos are withheld like every capture. `--include-blurred-video` copies each
 journey's video and step timeline into a new `FILE-videos/` folder next to the
 Markdown and links them, but only a video whose hashed timeline confirms that
 sensitive fields were blurred at every step; any other is withheld with the
-reason ([video](video.md)). Review every copy before sharing it, and one made
-with `--include-raw` for personal data and unknown secrets: no pattern-based
-scanner can guarantee all sensitive content is removed. Never commit raw traces
+reason ([video](video.md)). Review every copy before sharing it. A person must
+read all of one made with `--include-raw`, for personal data and unknown secrets:
+masking by pattern does not find them all. Never commit raw traces
 or session logs.
 
 ## Upgrading older audits

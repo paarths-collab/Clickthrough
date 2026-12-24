@@ -136,12 +136,15 @@ class FileExportTest(unittest.TestCase, Leaks):
         for key in ('status', 'duration_ms', 'exit_code', 'flow_id', 'recorded_at', 'sha256', 'artifact'):
             self.assertEqual(data[key], self.document[key], key)
         self.assertEqual(data['request'], {'method': 'POST', 'url': '/api/login?{query}'})
-        for key in ('observed', 'pin', 'id', 'birthday', 'name', 'role', 'member', 'token'):
+        for key in ('observed', 'id', 'name', 'role', 'token'):
             self.assertEqual(data[key], RAW_LEFT_OUT, key)
-        self.assertEqual(data['env'], {'DB_PASS': RAW_LEFT_OUT, 'SESSION_KEY': RAW_LEFT_OUT})
+        for key in ('pin', 'birthday', 'member'):     # not a field of a known format: its name is left out too
+            self.assertEqual(data[f'[name {list(self.document).index(key) + 1} left out]'], RAW_LEFT_OUT, key)
+            self.assertNotIn(key, text)
+        self.assertEqual(data['env'], {'[name 1 left out]': RAW_LEFT_OUT, '[name 2 left out]': RAW_LEFT_OUT})
         self.assertEqual(data['lines'], [RAW_LEFT_OUT] * len(raw_lines()))
         self.assertEqual(data['argv'], [RAW_LEFT_OUT] * 4)
-        self.assertEqual(sum(key.startswith('[name ') for key in data), 2)
+        self.assertEqual(sum(key.startswith('[name ') for key in data), 6)
 
     def test_jsonl_keeps_only_safe_facts(self):
         text, printed = self.export('records.jsonl', 'shared.jsonl')
@@ -155,7 +158,52 @@ class FileExportTest(unittest.TestCase, Leaks):
         (self.root / 'names.json').write_text(json.dumps({'credentials': [{'k': V['js']}], 'password': None,
                                                           'token': {'status': 'open'}}))
         self.assertEqual(json.loads(self.export('names.json', 'names-shared.json')[0]),
-                         {'credentials': [{'k': RAW_LEFT_OUT}], 'password': RAW_LEFT_OUT, 'token': RAW_LEFT_OUT})
+                         {'credentials': [{'[name 1 left out]': RAW_LEFT_OUT}], 'password': RAW_LEFT_OUT,
+                          'token': RAW_LEFT_OUT})
+
+    def shown(self, document, *extra):
+        (self.root / 'case.json').write_text(json.dumps(document))
+        (self.root / 'case-shared.json').unlink(missing_ok=True)
+        text, _ = self.export('case.json', 'case-shared.json', *extra)
+        return json.loads(text)
+
+    def test_a_numeric_password_is_left_out(self):
+        number = int('4829' + '1337')
+        for document in ({'username': 'admin', 'pass': number}, {'pass': [number]}, {'pass': 4821}, {'pass': 4821, 'user': 5},
+                         {'pwd': number}, {'DB_PASS': number}, {'pass': {'value': number}}, {'pass': number, 'fail': 1},
+                         {'count': number}, {'status': number}, {'exit_code': number}, {'version': number},
+                         {'step': [4821]}, {'attempts': [number]}, {'failed': 3.25}, {'duration_seconds': number}):
+            with self.subTest(document):
+                shown = json.dumps(self.shown(document))
+                self.assertNotIn(str(number), shown)
+                self.assertNotIn('4821', shown)
+        for document in ({'executed': 3, 'pass': 2, 'fail': 1}, {'status': 404, 'duration_ms': 1234.5, 'exit_code': -9},
+                         {'step': 4, 'accept': None, 'status': [200, 403]}):
+            self.assertEqual(self.shown(document), document)
+
+    def test_an_id_shows_only_in_a_form_of_clickthroughs_own(self):
+        session, run_id = '0123456789' + 'abcdef' * 1 + '0123456789abcdef', '20260102T030405000000Z-0123456789ab'
+        for value in (session, 'AB' + '123456', 'MRN' + '123456', 'A' + '1234', 'AB12', 'F001-7', 'F001.2'):
+            for key in ('id', 'flow', 'journey', 'case_id', 'bug_id'):
+                self.assertEqual(self.shown({'session': {key: value, 'type': 'session'}}),
+                                 {'session': {key: RAW_LEFT_OUT, 'type': RAW_LEFT_OUT}})
+        own = {'id': 'F001', 'flow': 'Q08', 'journey': 'F001@mobile', 'bug_id': 'B2', 'case_ids': ['F001-C1', 'RQ001'],
+               'run_id': run_id}
+        self.assertEqual(self.shown(own), own)
+        # A run of the quick check and an attempt are 32 hex digits: only where such an id belongs.
+        run = {'run_id': session, 'attempts': [session], 'attempt_flows': {session: 'F001'}}
+        self.assertEqual(self.shown(run), run)
+        self.assertEqual(self.shown({'attempt_flows': {PLAIN_WORDS: 'F001'}}), {'attempt_flows': {'[name 1 left out]': 'F001'}})
+        self.assertEqual(self.shown({'sha256': 'ab' * 20, 'commit': 'ab' * 20}), {'sha256': RAW_LEFT_OUT, 'commit': 'ab' * 20})
+
+    def test_a_field_name_that_may_be_data_is_numbered(self):
+        names = [PLAIN_WORDS, 'hunter' + '2', 'Summer' + '24', 'jane.doe', 'Jane-Doe', 'Correct-Horse-' + 'Battery-Staple',
+                 'jane', 'DB_PASS', 'OPENSESAME']
+        shown = self.shown({name: {'status': 'open'} for name in names})
+        self.assertEqual(shown, {f'[name {n} left out]': RAW_LEFT_OUT if name == 'DB_PASS' else {'status': 'open'}
+                                 for n, name in enumerate(names, 1)})
+        headers = {'Content-Type': 'text/html', 'x-request-id': 'r1', 'Set-Cookie': 'a=b', 'httpVersion': 'h2', 'F001': 'x'}
+        self.assertEqual(list(self.shown(headers)), list(headers))
 
     def test_include_raw_puts_the_text_back_redacted(self):
         for name in ('run.log', 'result.json', 'records.jsonl'):
@@ -169,10 +217,31 @@ class FileExportTest(unittest.TestCase, Leaks):
                         self.assertNotIn(V[shape], text, shape)
                 self.assertNotIn(BASIC, text)
 
+    def test_include_raw_says_that_masking_is_not_complete(self):
+        _, printed = self.export('run.log', 'raw.log', '--include-raw')
+        self.assertIn('A person must read the whole file before it is shared', printed['review_required'])
+        self.assertIn('masking by pattern is not complete', printed['review_required'])
+        self.assertNotIn('masking', self.export('run.log', 'facts.log')[1]['review_required'])
+        self.assertIn('Masking by pattern is not complete', ' '.join((ROOT / 'docs/shareable-output.md').read_text().split()))
+
+    def test_an_invalid_pattern_ends_with_one_plain_error(self):
+        for source in (['run.log'], ['--from-browser-run', '.']):
+            result = run(self.root, *source, '--out', 'bad.md', '--redact-pattern', 'ok', '--redact-pattern', '(')
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, '')
+            self.assertRegex(result.stderr, r'\AClickthrough: --redact-pattern is not a valid regular expression: .+\n\Z')
+            self.assertFalse((self.root / 'bad.md').exists())
+
     def test_the_callers_own_keys_and_patterns_leave_facts_out(self):
         text, _ = self.export('result.json', 'own.json', '--redact-key', 'Exit_Code', '--redact-pattern', 'F0+1')
         data = json.loads(text)
         self.assertEqual((data['exit_code'], data['flow_id'], data['status']), (RAW_LEFT_OUT, RAW_LEFT_OUT, 'fail'))
+
+    def test_a_route_that_matches_the_callers_pattern_is_left_out(self):
+        url = 'https://app.test/orders/team/report?x=1&customer=4711'
+        self.assertEqual(self.shown({'url': url}), {'url': '/orders/team/report?{query}'})
+        for pattern in ('orders', r'customer=\d+', 'app[.]test', '^/orders'):     # on the URL as it was and on the template
+            self.assertEqual(self.shown({'url': url}, '--redact-pattern', pattern), {'url': RAW_LEFT_OUT}, pattern)
 
 
 def browser_run(root):
@@ -263,6 +332,11 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
         self.assert_no_raw_value(text, 'edited fields')
         self.assertIn('2. [actor-1] step (an element) (done)', text)
 
+    def test_the_callers_own_keys_and_patterns_reach_the_steps(self):
+        text, _ = self.export('--redact-pattern', 'login', '--redact-key', 'Selector')
+        self.assertIn('1. [actor-1] goto (a path) (done)\n', text)
+        self.assertIn('2. [actor-1] fill (an element) (done)\n', text)
+
     def test_include_raw_puts_the_text_back_redacted(self):
         text, printed = self.export('--include-raw')
         self.assertIn(BENIGN, text)
@@ -270,6 +344,9 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
         self.assertIn('Enter “<entered text>” into #password', text)
         self.assertNotIn(RAW_LEFT_OUT, text)
         self.assertNotIn('raw_text', printed)
+        self.assertIn('A person must read the whole file before it is shared', printed['review_required'])
+        self.assertIn('masking by pattern is not complete', printed['review_required'])
+        self.assertIn('masking is not complete, so a person must read all of it before it is shared', text)
         for name in KNOWN_SHAPES:
             self.assertNotIn(V[name], text, name)
         self.assertNotIn(BASIC, text)
@@ -333,8 +410,9 @@ class ShareableViewTest(unittest.TestCase, Leaks):
 
     def test_only_known_safe_shapes_pass(self):
         view = shareable_view()
-        for value, kind in (('fail', 'status'), ('NOT READY', 'status'), ('GET', 'method'), (404, 'number'), ('F001', 'id'),
+        for value, kind in (('fail', 'status'), ('NOT READY', 'status'), ('GET', 'method'), (404, 'code'), (4821, 'number'), ('F001', 'id'),
                             ('F001@mobile', 'id'), ('20260102T030405000000Z-0123456789ab', 'id'), ('ab' * 32, 'hash'),
+                            ('0f' * 16, 'run'), ('ab' * 20, 'commit'), (86400000, 'ms'), (0, 'code'),
                             ('#password', 'selector'), ('button.primary', 'selector'), ('4.10.2', 'version'),
                             ('X-Api-Key', 'name'), ('product_sha256', 'name'), (True, 'yes_no')):
             self.assertEqual(view(value, kind), value, (value, kind))
@@ -343,6 +421,8 @@ class ShareableViewTest(unittest.TestCase, Leaks):
                    ('get', 'method'), ('password is x', 'status'), ('ab' * 32 + 'zz', 'hash'), ('a b', 'name'),
                    (V['js'], 'name'), (V['dbpass'], 'text'), ('fail', 'text'), (12, 'text'), (True, 'number'),
                    (4155550142, 'number'), (float('nan'), 'number'), (4821, 'id'), ('#card-4711', 'selector'), ('text=Jane', 'selector'),
+                   ('#jane-doe', 'selector'), ('.' + PLAIN_WORDS, 'selector'), ('0f' * 16, 'id'), ('ab' * 20, 'hash'),
+                   (100000, 'number'), (1000, 'code'), (1.5, 'number'), (256, 'exit'), (-1, 'number'), (PLAIN_WORDS, 'name'),
                    (PLAIN_WORDS, 'selector'), (PLAIN_WORDS, 'action'), ('yes', 'yes_no'), ('2026-01-02', 'timestamp')]
         for value, kind in refused:
             self.assertEqual(view(value, kind), RAW_LEFT_OUT, (value, kind))

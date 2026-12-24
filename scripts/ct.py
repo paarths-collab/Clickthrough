@@ -525,6 +525,12 @@ def main():
         preflight(root, registry, args)
         return record(root, args)
     if args.action == 'export':
+        for pattern in args.redact_pattern:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                print(f'Clickthrough: --redact-pattern is not a valid regular expression: {exc}', file=sys.stderr)
+                return 2
         if bool(args.source) == bool(args.from_browser_run):
             raise ValueError('export takes one source: a text file, or --from-browser-run DIR for a quick-check result folder')
         if args.from_browser_run:
@@ -571,7 +577,7 @@ def main():
         with destination.open('x', encoding='utf-8') as stream:
             stream.write(output + '\n')
         print(json.dumps({'export': args.out, 'sha256': digest(destination), **(
-            {'review_required': 'Inspect for personal data and unrecognized secrets before sharing. Binary originals remain private.'}
+            {'review_required': RAW_REVIEW + ' Binary originals remain private.'}
             if args.include_raw else {'raw_text': raw_text_note(view), 'review_required': FACTS_REVIEW})}))
         return 0
     registry = read_registry(root)
@@ -1102,13 +1108,16 @@ def blurred_videos(folder, flow):
     return chosen, timeline_name, None
 
 
-FACTS_REVIEW = ('Only structured facts are in it (docs/shareable-output.md). Read the names it shows (fields, files, element '
-                'ids and classes) before sharing. Captures and binary originals remain private.')
+FACTS_REVIEW = ('Only structured facts are in it (docs/shareable-output.md). Read it before sharing, the file names it shows '
+                'too. Captures and binary originals remain private.')
+RAW_REVIEW = ('A person must read the whole file before it is shared: it holds raw text, and masking by pattern is not '
+              'complete. A secret, a name or an address of a shape no pattern knows is still in it (docs/retention.md).')
 
 
 def raw_text_note(view):
     """What a default export says about the raw text it left out."""
-    return f'left out ({view.left_out} value{"" if view.left_out == 1 else "s"}); --include-raw puts it in, redacted'
+    return (f'left out ({view.left_out} value{"" if view.left_out == 1 else "s"}); --include-raw puts it in, masked by '
+            'pattern only')
 
 
 def shared_timeline(timeline, view, who, journey, videos):
@@ -1312,9 +1321,10 @@ def export_browser_run(root, args):
         if report.get('comparison_note'):
             lines += ['', view(report['comparison_note'])]
     lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
-              + ('text typed into the page is shown as <entered text>.' if args.include_raw else
+              + ('text typed into the page is shown as <entered text>. This copy holds raw text, masked by pattern '
+                 'only: masking is not complete, so a person must read all of it before it is shared.' if args.include_raw else
                  'only structured facts are shown. Text from the page or from a person is left out: '
-                 '`--include-raw` puts it in, redacted.')]
+                 '`--include-raw` puts it in, masked by pattern only.')]
     output = '\n'.join(lines)
     # Each line is checked alone: every value was cleaned onto one line, and read together a word ending one
     # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token.
@@ -1333,8 +1343,8 @@ def export_browser_run(root, args):
                 stream.write(json.dumps(source, indent=2) + '\n')
     print(json.dumps({'export': args.out, 'sha256': digest(destination), 'withheld_captures': withheld,
                       **({'blurred_videos': [str(t.relative_to(root)) for _, t in copies]} if video_dir is not None else {}),
-                      **({'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
-                                             'text and error messages are copied as recorded. Captures remain private.'}
+                      **({'review_required': RAW_REVIEW + ' Selectors, page text and error messages are copied as '
+                                             'recorded. Captures remain private.'}
                          if args.include_raw else {'raw_text': raw_text_note(view), 'review_required': FACTS_REVIEW})}))
     return 0
 

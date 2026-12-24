@@ -2091,10 +2091,11 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
 
 
 # Shareable output (docs/shareable-output.md) is default-deny for raw text. It holds facts of a known kind only:
-# a status from a closed list, a number under a count or timing key, a timestamp, a hash, an id as Clickthrough
-# writes one, an HTTP method, a path as a template, a step built from its parts, a file of the project. Everything
-# else came from the product or from a person and becomes RAW_LEFT_OUT, so a secret of a shape no pattern knows
-# cannot leak. Only --include-raw puts the raw text in, and then it goes through redact().
+# a status from a closed list, a plausible number under a count, timing or status code key, a timestamp, a hash, an id
+# as Clickthrough writes one, an HTTP method, a path as a template, a step built from its parts, a file of the project,
+# and the field names of a closed list. Everything else came from the product or from a person and becomes
+# RAW_LEFT_OUT, so a secret of a shape no pattern knows cannot leak. Only --include-raw puts the raw text in, and then
+# it goes through redact().
 RAW_LEFT_OUT = '[raw text left out; rerun with --include-raw]'
 _STATUS_WORDS = frozenset(('pass', 'passed', 'fail', 'failed', 'error', 'done', 'not run', 'not_run', 'not checked',
                            'not_checked', 'not_catalogued', 'removed', 'untested', 'unverified', 'blocked',
@@ -2110,16 +2111,31 @@ _STEP_ACTIONS = frozenset("""goto reload back forward click fill select upload p
     usable accessibility denied focused fits clock_install clock_advance clear_cookies save_cookies restore_cookies
     offline online clear_faults fail_request drop_response delay_request error_response""".split())
 _TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})')
-_HASH = re.compile(r'(?:sha256:)?[0-9a-f]{64}|[0-9a-f]{40}')
-_RUN_ID = re.compile(r'\d{8}T\d{6,12}Z-[0-9a-f]{6,32}|[0-9a-f]{32}')
-# F001, P1, F001-C2 and a journey's viewport run (F001@mobile). An id of another shape may be a name.
-_ITEM_ID = re.compile(r'[A-Z]{1,4}\d{1,6}(?:[-_.][A-Z]{0,4}\d{1,6}){0,3}(?:@(?:mobile|phone|tablet|desktop))?')
-_VERSION = re.compile(r'\d{1,4}(?:\.\d{1,4}){1,3}')
-# A plain element: a tag, ids and classes made of letters. Text, attributes and generated names are left out.
+_HASH = re.compile(r'(?:sha256:)?[0-9a-f]{64}')
+_COMMIT = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+# A run folder's name (ct-new-run.py). An attempt and a quick-check run are 32 hex digits, as a session id may be, so
+# those count only where such an id belongs (the `run` kind and _project_file).
+_RUN_ID = re.compile(r'\d{8}T\d{6}(?:\d{6})?Z-[0-9a-f]{6,12}')
+_ATTEMPT_ID = re.compile(r'[0-9a-f]{32}')
+# F001, B2, Q08, RQ001, F001-C2 and a journey's viewport run (F001@mobile). Longer ones may be a person's or an order's.
+_ITEM_ID = re.compile(r'(?:[A-Z]|RQ)\d{1,3}(?:-C\d{1,3})?(?:@(?:mobile|phone|tablet|desktop))?')
+_VERSION = re.compile(r'\d{1,3}(?:\.\d{1,3}){1,2}')
+# A plain element: a tag, and ids and classes made of the words below. Text, attributes and other names are left out.
 _SELECTOR = re.compile(r'(?:a|article|aside|body|button|dialog|div|fieldset|footer|form|h[1-6]|header|img|input|label|li|'
                        r'main|nav|ol|option|p|section|select|span|summary|svg|table|tbody|td|textarea|th|tr|ul|video)?'
-                       r'(?:[#.][A-Za-z][A-Za-z_-]{0,30}){0,3}')
-_FIELD_NAME = re.compile(r'(?=.{1,48}$)_{0,2}[A-Za-z]{1,24}\d{0,3}(?:[-_.]{1,2}[A-Za-z]{1,24}\d{0,3})*')
+                       r'((?:[#.][A-Za-z][A-Za-z_-]{0,40}){0,3})')
+_SELECTOR_WORDS = frozenset("""account action actions active add address alert amount app area avatar back badge banner bar
+    body box btn button cancel card cards cell check checkbox city close code col column confirm confirmation container
+    content continue count country create current date delete description detail dialog disabled done down draft
+    dropdown edit email empty enabled error errors field fields filter first footer form full grid group header heading
+    hidden hint icon id image info input inputs item items label last left link links list loading login logo logout main
+    menu message messages modal more nav navbar new next no note notes notice number ok open option options order page
+    pagination panel password phone picker popup preview previous primary price profile progress quantity radio read
+    register remove reset result results retry right root row rows save saved search secondary section select selected
+    send settings share sidebar sign in out up signin signout signup size sort spinner start state status step steps stop
+    submit subtitle success summary switch tab table tabs tag tags task tasks text textarea theme time title toast toggle
+    toolbar tooltip top total type undo update upload url user username value view visible warning wrapper yes zip"""
+    .split())
 # Letters and digits mixed in a run this long may be a token.
 _TOKEN_RUN = re.compile(r'(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{12,}|[A-Za-z0-9]{25,}')
 # The words a path template shows. Any other segment (an id, a token, a name) is {param}.
@@ -2136,20 +2152,27 @@ _TOKEN_STEPS = frozenset('reset verify confirm invite token magic share unsubscr
 # What a JSON file's fields hold, by exact name: the formats Clickthrough writes, and the method, URL and status of
 # a captured request. A field that is not here is left out.
 _FIELD_KINDS = {name: kinds for kinds, names in (
-    (('status', 'number'), 'status'),
+    (('status', 'code'), 'status'),
+    (('code',), 'status_code statusCode'),
+    (('exit',), 'exit_code'),
     (('status',), 'verdict outcome mode target severity priority impact impact_threshold evidence_source scope before '
                   'after flag application_coverage'),
     (('status', 'file'), 'result'),
-    (('number',), 'status_code statusCode exit_code duration duration_ms duration_seconds elapsed_ms t_ms start_ms end_ms '
-                  'ms step count failed skipped errors warnings violations failing attempts retries lapses '
-                  'sensitive_elements configured_flows selected_flows version executed agent_reported pass fail blocked '
-                  'untested unverified likely_broken'),
+    (('ms',), 'duration duration_ms elapsed_ms t_ms start_ms end_ms at_ms spread_ms ms'),
+    (('seconds',), 'duration_seconds'),
+    (('number',), 'step count failed skipped errors warnings violations failing retries lapses sensitive_elements '
+                  'configured_flows selected_flows version total executed agent_reported fail blocked untested '
+                  'unverified likely_broken'),
     (('yes_no', 'number'), 'passed'),
     (('yes_no',), 'blurred final_check screenshot_mask complete reproduced required'),
     (('timestamp',), 'recorded_at started_at finished_at ended_at at timestamp'),
-    (('hash',), 'sha256 commit product_sha256 config_sha256 flow_sha256 test_sha256 test_support_sha256 '
+    (('hash',), 'sha256 product_sha256 config_sha256 flow_sha256 test_sha256 test_support_sha256 '
                 'test_imports_sha256 runner_sha256'),
-    (('id',), 'id flow flow_id run_id case_id case_ids check_id check_ids bug_id journey failing_flows'),
+    (('commit',), 'commit'),
+    (('id',), 'id flow flow_id case_id case_ids check_id check_ids bug_id journey failing_flows'),
+    (('run',), 'run_id'),
+    (('run', 'number'), 'attempt attempts'),
+    (('flows by attempt',), 'attempt_flows'),
     (('method',), 'method'),
     (('action',), 'action'),
     (('selector',), 'selector'),
@@ -2158,6 +2181,75 @@ _FIELD_KINDS = {name: kinds for kinds, names in (
     (('file', 'route'), 'path'),
     (('file',), 'file test_file config_file artifact artifacts evidence receipt'),
 ) for name in names.split()}
+_NUMBER_KINDS = {'number': (0, 99999), 'ms': (0, 86_400_000), 'seconds': (0, 86_400), 'exit': (-255, 255),
+                 'code': (100, 599)}
+# The field names a shareable JSON file shows: those above, the other names of the formats Clickthrough writes
+# (receipts, run.json, quick-check summaries and timelines, probes, traces, service-double records, check, status and
+# review output), and the names an ordinary request, response or HAR record uses. Any other name may be data (a user
+# name or an answer used as a key) and is shown by its number.
+_FIELD_NAMES = frozenset(_FIELD_KINDS) | frozenset("""pass
+    accept_self_reported accepted accepted_by accepted_on accessibility actor actors added advanced_at_step
+    advanced_ms after_receipt agent_reported_over_executed_failure agent_reported_passes agent_reported_seen
+    agent_reported_unseen annotations answer approvals approved approved_by approved_on areas arguments
+    assertion_changes assertions assertions_not_compared at_ms axe baseline baselines before_receipt began
+    binding_problem blocks_ready blur blurred_videos body_excerpt browser_clock_only bug bugs build build_id
+    builder capped captures case_cards cases change changed changes checked checked_by checks claimed
+    claimed_by_test_only claims clock command command_not_running_test_file comparison_note condition config
+    content content_width context conversation cost_usd counts coverage covers ct_interpreter
+    current_evidence_review current_evidence_reviews cwd deployed_revision deployed_revisions_stated_by_caller
+    description detail details diff dirty end env environment environment_unbound error evaluator_independent
+    event events evidence_problems evidence_sources evidence_targets examined excluded excused_by excused_on
+    expect_errors expected explanation export facts failed_in fault faults file_name files files_seen finding
+    findings fix fixed_against_agent_reported_failure fixed_bugs_back fixed_without_failing_run flaky flows
+    found_by found_by_running found_in frames_not_checked fresh_session from_step function goals harness hash
+    height held help helpUrl html ids image impacts imports independence inherited_code_loading_env input
+    installed_at_step instructions integrity intent_sources_not_copied invalid isolation journeys kind kinds
+    label last_run latest_build_source_current launch launched ledger_not_checked level limit limits line lines
+    log log_sha256 logs max_cost_usd measured messages missing model name needs_review next next_action
+    next_flows node node_count nodes not_applicable not_checked not_current not_ready_reasons note notes notice
+    observed ok open open_blocking open_other order outcome_checks output packet packet_sha256 page page_url
+    pages passed_in pattern per_flow persona personas plan plan_gaps presets probe_id probes probes_not_verified
+    probes_sha256 problem problems product product_current proof provider questions quick_check raw_text reason
+    reasons received_at record record_sha256 recorded records records_visible refusal regions registry_current
+    registry_sha256 regression_tests_changed removed removed_flows report request_after_advance
+    required_review_ids requirements resolved reused_receipts review review_id review_required review_sha256
+    reviewer reviews role rule rules rules_checked rules_sha256 run runs saw schema screenshot screenshots
+    secrets selectors self_reported sent_at_step server_time_declared server_time_note serving_now
+    severity_lowered shell source source_changed source_files source_sha256 source_unpinned spread_ms stale_flows
+    start state statement stderr stderr_excerpt stdout stdout_excerpt step_log steps stop_reason stopped_by stubs
+    style subject suite_command suite_command_passes summary surface surfaces test test_file_in_command
+    test_imports test_imports_unresolved test_support_unbound tests text timed_out timeline timeout
+    timeout_seconds times title tokens tool tool_call tool_calls tools trace trace_checks trace_cut
+    trace_rules_not_verified trace_sha256 tree truncated unapproved_cases unapproved_p0_cases
+    unconfirmed_serious_bugs unmatched_covers unproven unresolved until_step untrusted_passes urls used_by value
+    values vanished_from_registry variant video videos viewport viewport_width visual_flagged walk_binding
+    warning when where why width withheld_captures
+""".split()) | frozenset("""
+    accept access_token api_key apikey args argv auth authorization body bodySize browser cache choices client
+    client_id client_secret code comment completion_tokens connect connection cookie cookies created created_at
+    createdAt creator credentials csrf_token data date delta dns domain email encoding entries expires expires_in
+    finish_reason form format from grant_type headers headersSize host hostname http httpOnly httpVersion
+    id_token index input_tokens items json key keys language length list message meta metadata method mimeType
+    nonce number object offset options origin output_tokens pageref params password path_params payload per_page
+    phone port postData prompt_tokens protocol query queryString rawHeaders receive redirect_uri redirectURL
+    referer referrer refresh_token request request_id requestHeaders requestId requests response response_type
+    responseHeaders responses results sameSite scheme secret secure send server serverIPAddress session
+    session_id signature size sort ssl startedDateTime statusText success tag tags time timings to token
+    token_type total total_tokens trace_id type updated updated_at updatedAt usage user user_agent user_id
+    userAgent username wait
+""".split())
+_HEADER_NAMES = frozenset("""accept accept-encoding accept-language accept-ranges access-control-allow-credentials
+    access-control-allow-headers access-control-allow-methods access-control-allow-origin access-control-expose-headers
+    access-control-max-age access-control-request-headers access-control-request-method age allow alt-svc authorization
+    cache-control connection content-disposition content-encoding content-language content-length content-location
+    content-range content-security-policy content-type cookie date dnt etag expect expires forwarded from host if-match
+    if-modified-since if-none-match if-unmodified-since keep-alive last-modified link location origin permissions-policy
+    pragma proxy-authenticate proxy-authorization range referer referrer-policy retry-after sec-ch-ua sec-ch-ua-mobile
+    sec-ch-ua-platform sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user server server-timing set-cookie
+    strict-transport-security te trailer transfer-encoding upgrade upgrade-insecure-requests user-agent vary via
+    www-authenticate x-api-key x-auth x-auth-token x-content-type-options x-correlation-id x-csrf-token x-forwarded-for
+    x-forwarded-host x-forwarded-proto x-frame-options x-powered-by x-real-ip x-request-id x-requested-with
+    x-xsrf-token x-xss-protection""".split())
 
 
 def path_template(url):
@@ -2200,12 +2292,19 @@ class ShareableView:
         return RAW_LEFT_OUT
 
     def fact(self, value, kind):
-        """`value` as a safe fact of `kind`, or None. Kinds: status, number, yes_no, timestamp, hash, id, method,
-        action, selector, version, route, file, name. Text of any other kind is never one."""
+        """`value` as a safe fact of `kind`, or None. Kinds: status, code (an HTTP status), exit (an exit code), number
+        (a count), ms and seconds (timings), yes_no, timestamp, hash, commit, id, run (a run or attempt id), method,
+        action, selector, version, route, file, name. Text of any other kind is never one, and neither is a number that
+        no count or timing reaches."""
         if isinstance(value, bool):
             return value if kind == 'yes_no' else None
         if isinstance(value, (int, float)):
-            return value if kind == 'number' and abs(value) < 10 ** 9 and not self._refused(str(value)) else None
+            low, high = _NUMBER_KINDS.get(kind, (1, 0))
+            if not (low <= value <= high or kind == 'code' and value == 0) or self._refused(str(value)):
+                return None
+            if isinstance(value, int):
+                return value
+            return round(value, 3) if kind in ('ms', 'seconds') else None
         if not isinstance(value, str) or len(value) > 2000:
             return None
         if (kind, value) not in self._seen:
@@ -2213,29 +2312,40 @@ class ShareableView:
         return self._seen[kind, value]
 
     def _text_fact(self, value, kind):
-        if kind == 'route':
-            return path_template(value)
+        if kind == 'route':     # the caller's own patterns count on the URL as it was, too
+            template = path_template(value)
+            return None if any(p.search(text) for p in self.patterns for text in (value, template)) else template
         safe = {'status': lambda: value.lower() in _STATUS_WORDS,
                 'timestamp': lambda: _TIMESTAMP.fullmatch(value),
                 'hash': lambda: _HASH.fullmatch(value),
+                'commit': lambda: _COMMIT.fullmatch(value),
                 'id': lambda: _RUN_ID.fullmatch(value) or _ITEM_ID.fullmatch(value),
+                'run': lambda: _RUN_ID.fullmatch(value) or _ATTEMPT_ID.fullmatch(value),
                 'method': lambda: value in _HTTP_METHODS,
                 'action': lambda: value in _STEP_ACTIONS,
-                'selector': lambda: value and _SELECTOR.fullmatch(value),
+                'selector': lambda: value and self._plain_selector(value),
                 'version': lambda: _VERSION.fullmatch(value),
-                'name': lambda: _FIELD_NAME.fullmatch(value),
+                'name': lambda: value in _FIELD_NAMES or value.lower() in _HEADER_NAMES or _ITEM_ID.fullmatch(value),
                 'file': lambda: self._project_file(value)}.get(kind)
         return value if safe and safe() and not self._refused(value) else None
+
+    @staticmethod
+    def _plain_selector(value):
+        found = _SELECTOR.fullmatch(value)
+        return found and all(word in _SELECTOR_WORDS or word in _ROUTE_WORDS
+                             for word in re.split(r'[#._-]+', found[1].lower()) if word)
 
     def _refused(self, text):
         return unredacted(text, personal=True) or any(p.search(text) for p in self.patterns)
 
     def _project_file(self, value):
-        """Whether `value` names a file that exists inside the project, with no part that looks like a token (the
-        folder of a run or an attempt is named by its id)."""
+        """Whether `value` names a file that exists inside the project, with no part that looks like a token. The folder
+        of a run is named by its id, and the one of an attempt, inside a run's `evidence` folder, by 32 hex digits."""
         parts = value.split('/')
         if self.root is None or not all(re.fullmatch(r'[\w.+-]{1,200}', part, re.A) and part not in ('.', '..') and (
-                _RUN_ID.fullmatch(part.split('.')[0]) or not _TOKEN_RUN.search(part)) for part in parts):
+                _RUN_ID.fullmatch(part) or not _TOKEN_RUN.search(part) or _ATTEMPT_ID.fullmatch(part) and (
+                    before == 'evidence' or _RUN_ID.fullmatch(before)))
+                for before, part in zip(['', *parts], parts)):
             return False
         try:
             path = (self.root / value).resolve()
@@ -2250,33 +2360,48 @@ class ShareableView:
             return self.raw(step, **options)
         if not isinstance(step, dict):
             return self._out()
-        parts = [self.fact(step.get('action'), 'action') or 'step', self.fact(step.get('method'), 'method')]
-        parts += [self.fact(step.get(key), 'route') for key in ('path', 'redirect_to')]
+
+        def shown(key, kind):
+            return None if key in self.keys else self.fact(step.get(key), kind)
+
+        parts = [shown('action', 'action') or 'step', shown('method', 'method')]
+        parts += [shown(key, 'route') or '(a path)' for key in ('path', 'redirect_to') if isinstance(step.get(key), str)]
         if step.get('selector'):
-            parts.append(self.fact(step['selector'], 'selector') or '(an element)')
+            parts.append(shown('selector', 'selector') or '(an element)')
         if isinstance(step.get('steps'), list):
             parts.append('(' + ', '.join(self.step(s) for s in step['steps']) + ')')
         return ' '.join(part for part in parts if part)
 
     def document(self, value):
-        """Parsed JSON with its structure, its plain field names (another one is shown by its number) and, under the
-        fields of _FIELD_KINDS, their safe facts. A file name used as a field holds that file's hash."""
+        """Parsed JSON with its structure, the field names of _FIELD_NAMES (another one is shown by its number) and,
+        under the fields of _FIELD_KINDS, their safe facts. A file name used as a field holds that file's hash."""
         return self.raw(value) if self.include_raw else self._document(value, ())
 
     def _document(self, value, kinds):
         if value is None:
             return None
-        if isinstance(value, list):
+        if isinstance(value, list):     # a list of numbers is data, not counts, but for the statuses a step accepts
+            kinds = [kind for kind in kinds if kind == 'code' or kind not in _NUMBER_KINDS]
             return [self._document(item, kinds) for item in value]
         if not isinstance(value, dict):
             found = [fact for fact in (self.fact(value, kind) for kind in kinds) if fact is not None]
             return found[0] if found else self._out()
         out = {}
+        # `pass` is a count only among other counts ({"executed": 3, "pass": 2, "fail": 1}); elsewhere it is a password.
+        counts = ('fail' in value or 'executed' in value) and all(type(v) is int for v in value.values())
         for number, (key, item) in enumerate(value.items(), 1):
-            is_file = ('.' in key or '/' in key) and self.fact(key, 'file') is not None
-            inside = _FIELD_KINDS.get(key, ('hash',) if is_file else ())
-            secret = _names_secret(key, item) or key.lower() in self.keys
-            if not is_file and self.fact(key, 'name') is None:
+            if 'flows by attempt' in kinds:     # run.json: {attempt id: flow id}
+                named, inside = self.fact(key, 'run') is not None, ('id',)
+            else:
+                is_file = ('.' in key or '/' in key) and self.fact(key, 'file') is not None
+                named = is_file or self.fact(key, 'name') is not None
+                inside = _FIELD_KINDS.get(key, ('hash',) if is_file else ())
+            if key == 'pass' and counts:
+                secret, inside = False, ('number',)
+            else:
+                secret = SECRET_KEY.search(key) or _NAMED_PASS.fullmatch(key)
+            secret = secret or key.lower() in self.keys
+            if not named:
                 self.left_out += 1
                 key = f'[name {number} left out]'
             out[key] = self._out() if secret else self._document(item, inside)
@@ -2292,8 +2417,9 @@ def shareable_view(include_raw=False, raw=redact, root=None, keys=(), patterns=(
 def add_include_raw(parser):
     """The --include-raw option of a command that writes a shareable output."""
     parser.add_argument('--include-raw', action='store_true', help='also put raw text (logs, page text, error messages, '
-                        'titles, values, URLs with their queries) in the shared copy, redacted by pattern. By default it '
-                        'is left out and only structured facts go in (docs/shareable-output.md)')
+                        'titles, values, URLs with their queries) in the shared copy, masked by pattern. Masking by '
+                        'pattern is not complete: a person must read the whole copy before sharing it. By default raw '
+                        'text is left out and only structured facts go in (docs/shareable-output.md)')
 
 
 def flow_digest(flow):
