@@ -426,6 +426,21 @@ class CoreTest(unittest.TestCase):
                              if '-sS' not in pieces[0] else '$ curl -sS -u admin:<redacted> https://app.test/')
         self.assertNotIn(value[5:], json.dumps(redact_document([{'text': 'DB_PASS=' + value[:5]}, {'text': value[5:] + ' ok'}])))
 
+    def test_what_the_text_rules_miss_is_in_the_docs(self):
+        docs = ' '.join((ROOT / 'docs/retention.md').read_text(encoding='utf-8').split())
+        limits = docs[docs.index('### Known limits of masking by pattern'):]
+        for text, words, where in (("the password's open" + "Sesame", 'camel-case word made of letters only', docs),
+                                   ("the password's open" + "sesame", "a plain or camel-case word after \"the password's\"", limits),
+                                   ('DB_PASS=4821', 'only a number of up to five digits', limits),
+                                   ('pass: ' + planted('bare'), 'after a bare `pass: ...`', limits),
+                                   ('DB_PASS_PROD=' + planted('prod'), '`DB_PASS_PROD=...`', limits),
+                                   ('--db-pass ' + planted('option'), '`--db-pass ...`', limits),
+                                   ("curl -u 'admin':'" + planted('apart') + "'", 'when user and password are quoted apart', limits),
+                                   ('X-Auth: Basic hunter', '`Basic` and a short plain word', limits)):
+            with self.subTest(text):
+                self.assertEqual(redact(text), text)
+                self.assertIn(words, where)
+
     def test_a_long_argument_does_not_hide_the_curl_user_option(self):
         value = planted('longbody')
         for body in ('x' * 1100, '{"q": "a | b; c && d"}' * 200):

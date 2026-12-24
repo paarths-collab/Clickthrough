@@ -298,7 +298,7 @@ and `FILE-videos/F001/timeline.json`) and linked from it. The copied timeline
 keeps the step numbers, actions, results, offsets and blur confirmation; the names
 of actors become `actor-1`, `actor-2` (also in the file names) and other text is
 left out, as in [every shareable output](shareable-output.md). With `--include-raw`
-its text stays, redacted. A video is copied only
+its text stays, masked by pattern only. A video is copied only
 when all of these hold, otherwise the Markdown says why it was withheld:
 
 - its `timeline.json` is listed in `summary.json` and still matches its hash;
