@@ -52,11 +52,6 @@ their branches:
 
 ## Other branches
 
-- `codex/review-progress-20261210`: a branch review handoff and a capability
-  backlog for reassessment. These are planning documents, not product code.
-- `codex/review-website-v1-20261210` to `codex/review-website-v6-20261210`:
-  six prototype versions of the project website. The website has its own
-  repository.
 - `feature/gate-final`, `feature/sweepfix-*`, `feature/closeout-*`,
   `feature/trial-merge`, `feature/integration-final` and the other branches
   merged into the baseline are kept as they are.

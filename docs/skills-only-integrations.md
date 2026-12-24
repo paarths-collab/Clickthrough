@@ -1,12 +1,21 @@
 # Install Clickthrough V1 in your project
 
-Choose the row for your client. From a Clickthrough checkout, replace
-TARGET and the project path in either command. Keep `--skills-only`.
+Choose the row for your client, then replace TARGET and the project path.
+Keep `--skills-only`. From the root of a Clickthrough checkout:
 
 ```bash
 bash install.sh TARGET /path/to/project --skills-only
+```
+
+With [the clickthrough package](package.md) installed, which gives the
+`clickthrough` command, this does the same from any folder:
+
+```bash
 clickthrough init TARGET /path/to/project --skills-only
 ```
+
+Without a checkout, use the
+[command that downloads one](../README.md#install-the-skills).
 
 | Client and skill documentation | TARGET | Project directory |
 |---|---|---|
@@ -19,7 +28,7 @@ clickthrough init TARGET /path/to/project --skills-only
 | [Zed](https://zed.dev/docs/ai/skills) | `zed` | `.agents/skills/` |
 | [Visual Studio with GitHub Copilot](https://learn.microsoft.com/en-us/visualstudio/ide/copilot-agent-skills?view=visualstudio) | `visual-studio` | `.github/skills/` |
 | [Claude Code](https://code.claude.com/docs/en/skills) | `claude` | `.claude/skills/` |
-| [Codex](https://developers.openai.com/codex/skills/) | `codex` | `.agents/skills/` |
+| [Codex](https://learn.chatgpt.com/docs/build-skills) | `codex` | `.agents/skills/` |
 | [Hermes Agent](https://hermesagent.com/docs/user-guide/features/skills) | `hermes` | `.hermes/skills/` |
 | [OpenCode](https://opencode.ai/docs/skills/) | `opencode` | `.opencode/skills/` |
 
