@@ -9,12 +9,15 @@
 - Journey list: [snapshot](flows.yaml) · confirmed by the user in this conversation on <date> | confirmed by the user on <date>, run <folder> (list unchanged) | not reviewed by a person
 - Part checked: <part> · picked by <the user on <date> | the agent, and why> · [map](../../map.md) of <N> entry points and <M> journeys in <P> parts, or no map and why
 - Parts not checked: <each other part with its journey count and any open issue, or none>
+- Asked for: <what the user asked to test, or nothing named>
 - Questions and answers: <what was asked, the answer and date, or in auto mode what you would have asked and assumed, or none>
 - Skills used in order: <name and trigger for each>
 - Scope changes and assumptions: <added, changed, removed, or none>
 - Coverage gaps: <untested routes, roles, downstream effects or other promises outside the list>
 - Independent: <yes | no, same session built or changed the product>
 - Installed for this check: <tools or nothing>
+
+**Worst impact:** <what a user loses or sees, worst first, with the flow ID of every failed flow, or none observed>
 
 **Problems seen, not proven:** <flow ID, what the user saw and what is missing to prove it, or none>
 
@@ -28,7 +31,6 @@
 |---|---|---|---|---|
 | <ID, goal, role> | <P0–P2> | couldn't verify (not run) | <observation> | <relative link or why absent> |
 
-- Worst impact: <what a user loses or sees, with the flow ID, or none observed>
 - Files changed: <journey list, tests, project notes, .gitignore, or none>
 
 ## Coverage inventory

@@ -23,7 +23,9 @@ were, reopen these before you do anything else:
 1. This file, in full. Then the skill for the step you were in.
 2. `.clickthrough/runs/ACTIVE`, which names the current run, and that run's
    `report.md` and `flows.yaml`. If it names a different run than yours,
-   another session took over. Stop and say so.
+   another session took over. Stop and say so. If it is missing, your run
+   finished or another session took over. Read your run's report, and take the
+   lock again in a new run before you test anything.
 
 Trust those files over your recollection. These rules always hold:
 
@@ -77,10 +79,10 @@ Trust those files over your recollection. These rules always hold:
 - `recheck` reruns every listed flow with the saved tests, or only the part the
   user names. Verify current source unless the user explicitly selects a
   release. `resume` reads the unfinished run first and reruns that run's list.
-  Both follow all seven steps in a **new** run. Past passes never count. Both
-  default to auto unless the user asks for guided or review. If the last run
-  stopped at an unanswered question, `resume` asks it again and goes on in
-  guided mode, unless the user said `auto`.
+  With no unfinished run it works like `recheck`. Both follow all seven steps in
+  a **new** run. Past passes never count. Both default to auto unless the user
+  asks for guided or review. If the last run stopped at an unanswered question,
+  `resume` asks it again and goes on in guided mode, unless the user said `auto`.
 - A request to fix what failed goes to `ct-fix`, which opens its own run in
   mode `repair`, then a separate one to verify the result.
 
@@ -189,11 +191,13 @@ audit) and `ct-score` (hidden benchmark) separate from the run.
      take the lock again and note this in the report. Leftover services alone
      are not an active run.
    - Read the previous handoff as described below. Start `report.md` as
-     `in progress` with outstanding issues and a link to the previous run.
+     `in progress` with the request, open issues and a link to the previous run.
 2. **Ask, map, then list the journeys.** Do these in order. Skip a follow-up
    question the prompt or the saved map already answers. In auto mode skip the
-   questions. With a saved list, a recheck, repair or resume starts at the last
-   bullet. Without one, say so and start at the first bullet not done yet.
+   questions. With a saved `.clickthrough/flows.yaml`, a recheck or repair
+   starts at the last bullet. A resume does so only if the unfinished run saved
+   its own `flows.yaml`. Otherwise say so, take what the user asked for from the
+   unfinished run's report and start at the first bullet not done yet.
    - **Ask follow-up questions.** Start from what the user said they want to
      test. If the prompt did not say what to test, ask "What do you want to
      test?" first. Read the README, docs and the code for that feature, then
@@ -293,8 +297,8 @@ audit) and `ct-score` (hidden benchmark) separate from the run.
      Never save the raw diff or env values.
    - b. **Check data safety before startup or setup commands.** Inspect the
      effective config and overrides for database, auth, storage, email and
-     payment services, redacted and by host or name only, never secret values
-     or whole environment files. Require disposable local data or a test
+     payment services, redacted and by host or name only. Never print secret
+     values or environment files. Require disposable local data or a test
      instance the user named in this conversation. A local proxy or shared
      local database can still reach real data. No real sends, charges or resets
      of existing data. If in doubt stop and ask. In auto mode skip startup and
@@ -391,9 +395,9 @@ audit) and `ct-score` (hidden benchmark) separate from the run.
 7. **Finish the report** with `ct-evaluate` and stop only what you started,
    including on errors or an early stop. Recheck listeners, workers and
    disposable resources against the recorded IDs. Report leftovers and cleanup
-   errors. Update `.clickthrough/project.md`. Tell the user any problem seen,
-   then the totals, worst user impact, parts of the map not checked, gaps and
-   next steps, report path and files changed. Do not commit unless asked.
+   errors. Update `.clickthrough/project.md`. Tell the user the worst impact
+   and any problem seen, then the totals, parts of the map not checked, gaps
+   and next steps, report path and files changed. Do not commit unless asked.
    Remove `ACTIVE` last, and only if it still names this run.
    - For each changed test that awaits review, give the flow, its diff path and
      one sentence on what changed and why. Say that the user can reply with the

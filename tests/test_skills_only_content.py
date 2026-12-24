@@ -158,6 +158,8 @@ class CompactionTest(unittest.TestCase):
         self.assertLess(kept.index('reopen these before you do anything else'), kept.index('These rules always hold'))
         for words in ('This file, in full', 'the skill for the step you were in', '`.clickthrough/runs/ACTIVE`',
                       '`report.md` and `flows.yaml`', 'If it names a different run than yours',
+                      'If it is missing, your run finished or another session took over',
+                      'take the lock again in a new run before you test anything',
                       'Trust those files over your recollection'):
             self.assertIn(words, kept)
         for rule in ('`checked`: the flow\'s test passed with evidence for every expectation',
@@ -191,6 +193,15 @@ class StandaloneTest(unittest.TestCase):
                       'During `ct-run` save them in `.clickthrough/map.md` under their part',
                       'For a standalone inventory give the counts in chat', 'With no map, trace that area in the source'):
             self.assertIn(words, catalog)
+
+    def test_planning_alone_needs_no_map_and_no_picked_part(self):
+        self.assertIn('When planning alone, work out the area the user names. A map helps but is not required',
+                      flat(section(read('ct-flows'), '1. Establish scope')))
+
+    def test_a_ready_check_updates_the_map_only_once_the_run_is_open(self):
+        ready = flat(read('ct-ready-check'))
+        self.assertIn('Once the run is open, update an existing `.clickthrough/map.md` for the changed code only', ready)
+        self.assertIn('Without a map, trace only the change and say so in the report', ready)
 
     def test_every_write_into_the_run_folder_is_limited_to_a_run(self):
         # The sentence that saves a file names the run, so a standalone request does not follow it.
@@ -252,11 +263,43 @@ class RunReportTest(unittest.TestCase):
         for words in ('`resume` reads the unfinished run first and reruns that run\'s list', 'asks it again',
                       'goes on in guided mode, unless the user said `auto`'):
             self.assertIn(words, modes)
+        self.assertIn('With no unfinished run it works like `recheck`', modes)
+        # A run cut off before it listed its part has no list. The project's list can be about something else.
         plan = flat(step(read('ct-run'), 'Ask, map, then list the journeys')[1])
-        self.assertIn('With a saved list, a recheck, repair or resume starts at the last bullet', plan)
-        self.assertIn('start at the first bullet not done yet', plan)
-        self.assertIn('Unless this rechecks the whole list', plan)
+        for words in ('With a saved `.clickthrough/flows.yaml`, a recheck or repair starts at the last bullet',
+                      'A resume does so only if the unfinished run saved its own `flows.yaml`',
+                      'take what the user asked for from the unfinished run\'s report and start at the first bullet not done yet'):
+            self.assertIn(words, plan)
+        self.assertIn('`in progress` with the request', flat(step(read('ct-run'), 'Start a run folder')[1]))
+        self.assertIn('- Asked for: <what the user asked to test', TEMPLATE.read_text(encoding='utf-8'))
+
+    def test_a_recheck_and_a_ready_check_run_the_whole_list(self):
+        self.assertIn('`recheck` reruns every listed flow', flat(mode('recheck')))
+        self.assertIn('Unless this rechecks the whole list',
+                      flat(step(read('ct-run'), 'Ask, map, then list the journeys')[1]))
         self.assertIn('This run lists every saved journey, not only the change', flat(read('ct-ready-check')))
+        flows = flat(read('ct-flows'))
+        for words in ('On later auto runs keep every listed flow in the file and run those of the picked part, '
+                      'or all of them when `ct-run` rechecks the whole list',
+                      'A resume runs the list of the run it resumes'):
+            self.assertIn(words, flows)
+
+    def test_flows_outside_the_requested_subset_stay_out_of_the_totals(self):
+        test = flat(read('ct-test'))
+        self.assertIn('Listed flows outside a requested subset stay out of the run and its totals. '
+                      'Name them in the report as not checked', test)
+        self.assertNotIn('outside a requested subset as unverified', test)
+        self.assertIn('listed flows from other parts stay in the file and out of this run',
+                      flat(step(read('ct-run'), 'Ask, map, then list the journeys')[1]))
+
+    def test_a_list_changed_during_the_run_is_settled_in_every_mode(self):
+        again = flat(step(read('ct-run'), 'Check the version again')[1])
+        self.assertIn('A changed list needs fresh confirmation in review mode. In other modes restart with a new '
+                      'snapshot or report the change as a blocker', again)
+
+    def test_first_use_is_told_by_the_missing_report(self):
+        self.assertIn('First use (no earlier report) or changed pack → `ct-setup`',
+                      flat(section(read('ct-run'), 'Choose the relevant skills')))
 
     def test_setup_lets_an_explicit_resume_take_over_a_recent_run(self):
         setup = flat(read('ct-setup'))
@@ -441,6 +484,8 @@ class VersionIdentityTest(unittest.TestCase):
         self.assertIn('git diff', snippet(parts['a'], 'bash'))
         self.assertIn('repository root', flat(parts['a']))
         self.assertIn('fingerprint', parts['e'])
+        # The lock example refuses to replace ACTIVE, so a run that restarts itself has to release it first.
+        self.assertIn('stop owned services. Then delete `ACTIVE`, start a new run from step 1', flat(parts['e']))
         _, again = step(read('ct-run'), 'Check the version again')
         self.assertIn('fingerprint', again)
 
@@ -603,6 +648,12 @@ class FalseCheckedTest(unittest.TestCase):
         lines = TEMPLATE.read_text(encoding='utf-8').splitlines()
         totals = next(i for i, line in enumerate(lines) if "couldn't verify.**" in line)
         self.assertTrue(lines[totals - 2].startswith('**Problems seen, not proven:**'), lines[totals - 2])
+        # A proven bug is said before the totals too, and only once.
+        self.assertTrue(lines[totals - 4].startswith('**Worst impact:**'), lines[totals - 4])
+        self.assertIn('every failed flow', lines[totals - 4])
+        self.assertEqual(sum('Worst impact' in line for line in lines), 1)
+        self.assertIn('Tell the user the worst impact and any problem seen, then the totals',
+                      flat(step(read('ct-run'), 'Finish the report')[1]))
 
     def test_a_failed_practice_run_is_kept_and_named_in_the_report(self):
         # A real run fixed a test after a failed dry run, then reported `checked` without mentioning either.
@@ -743,7 +794,7 @@ class SafetyTest(unittest.TestCase):
         _, start = step(read('ct-run'), START_STEP)
         start = flat(start)
         for words in ('database, auth, storage, email and payment services',
-                      'by host or name only, never secret values',
+                      'redacted and by host or name only. Never print secret values or environment files',
                       'a test instance the user named in this conversation', 'stop and ask',
                       "couldn't verify (the app's data services are not local or a test instance the user named)"):
             self.assertIn(words, start)
