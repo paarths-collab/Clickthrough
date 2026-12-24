@@ -8,7 +8,8 @@ description: Write or run one end-to-end test per listed web journey in .clickth
 For a standalone request to write tests, stay within that scope. Before
 editing an existing test read the handoff in `ct-run`. Before executing,
 use `ct-run` steps 1–4 unless already in that run. Finish with steps 6–7.
-Report any listed flows outside a requested subset as unverified.
+Listed flows outside a requested subset stay out of the run and its totals.
+Name them in the report as not checked.
 
 For access rules use `ct-security` to identify the allowed and denied
 observations. For product assistants use `ct-ai` to compare claims with
@@ -125,7 +126,8 @@ Do not force clicks, use arbitrary first matches or skip the specified
 route. Exploration earns no result. Preserve the frozen expectations and
 all prior failing inputs. If a shared locator fails, inspect the rendered
 failure snapshot before running dependent cases. Follow the review rule
-below even when a corrected selector works.
+below even when a corrected selector works. The only exception is a pure
+test mistake in a practice run, as defined next.
 
 ### Practice runs
 

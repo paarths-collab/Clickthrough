@@ -23,7 +23,8 @@ describes under "Ask when you are stuck". In auto mode list it in the report.
 
 Work out full journeys only for the part chosen in `ct-run` step 2. Start
 from its lines in `.clickthrough/map.md`. The other parts stay on the map
-as not checked.
+as not checked. When planning alone, work out the area the user names. A map
+helps but is not required.
 
 ### Find missing checks
 
@@ -37,11 +38,12 @@ Record what you inspected and where inventory is incomplete.
 When the user picks a part, include every P0 journey the map lists for it
 and its P1 journeys as far as this run can reach. Name the ones left out.
 In auto mode with no part named, a first run chooses the highest-impact
-core journey with a durable
-outcome, its negative case and a second distinct high-value outcome if
-present. Include required access and handoff checks. Prefer a real task
-over a page load. On later auto runs retain all listed flows and promote
-the highest-priority newly discovered in-scope gap with a clear expectation.
+core journey with a durable outcome from the part `ct-run` picked, its
+negative case and a second distinct high-value outcome if present. Include
+required access and handoff checks. Prefer a real task over a page load. On
+later auto runs keep every listed flow in the file, run those of the picked
+part and promote the highest-priority newly discovered in-scope gap with a
+clear expectation.
 Never silently expand a user-limited scope or rewrite an existing expectation.
 List deferred, ambiguous and out-of-scope gaps with priority and reason.
 If the list is malformed preserve it and report the blocker.

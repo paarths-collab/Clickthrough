@@ -13,15 +13,17 @@ Require current source. Release-only evidence cannot verify this change.
    criteria. With `ct-flows` compare affected roles, entry points, writes
    and side effects to the existing list. Propose missing journeys before
    running any tests, including relevant denials. This change is the part to
-   check, so skip the questions in `ct-run` step 2. Update an existing
-   `.clickthrough/map.md` for the changed code only. If scope changes, explain
-   the changes and obtain confirmation in review mode. Otherwise mark
-   the list "not reviewed by a person".
+   check first, so skip the questions in `ct-run` step 2. Once the run is
+   open, update an existing `.clickthrough/map.md` for the changed code only.
+   Without a map, trace only the change and say so in the report. If scope
+   changes, explain the changes and obtain confirmation in review mode.
+   Otherwise mark the list "not reviewed by a person".
    Check that the actual request method and path reach the changed
    handler. A passing UI test through a newer API leaves an older handler
    unverified. Report that gap or exercise its documented interface.
 2. **Start fresh.** Follow `ct-run` steps 1–3 to open the run and finalize
-   the list, then `ct-run` step 4 to start the app from the current source.
+   the list. This run lists every saved journey, not only the change. Then
+   follow `ct-run` step 4 to start the app from the current source.
    A server left running while building the feature cannot count.
 3. **Rerun the listed journeys** with `ct-test`. Start with the ones this
    change can affect, then the remaining P0 journeys, then all others. If the

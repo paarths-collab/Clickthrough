@@ -202,6 +202,14 @@ class StandaloneTest(unittest.TestCase):
                     sentence = text[:text.index(item)].rsplit('. ', 1)[-1]
                     self.assertRegex(sentence, r'^(In a run|During `ct-run`)')
 
+    def test_a_reproduction_checks_the_complaint_and_not_the_whole_product(self):
+        repro = flat(read('ct-repro'))
+        for words in ('skip the questions in `ct-run` step 2', 'trace only the complaint\'s path and say so in the report',
+                      'Once step 3 opens the run', 'Other listed journeys stay out of this run'):
+            self.assertIn(words, repro)
+        self.assertLess(repro.index('Open the run with `ct-run` steps 1–3'), repro.index('Use `ct-run` steps 4–7'))
+
+
 class RunReportTest(unittest.TestCase):
     def test_default_routing_covers_pack_with_explicit_opt_ins(self):
         run = read('ct-run')
@@ -248,6 +256,7 @@ class RunReportTest(unittest.TestCase):
         self.assertIn('With a saved list, a recheck, repair or resume starts at the last bullet', plan)
         self.assertIn('start at the first bullet not done yet', plan)
         self.assertIn('Unless this rechecks the whole list', plan)
+        self.assertIn('This run lists every saved journey, not only the change', flat(read('ct-ready-check')))
 
     def test_setup_lets_an_explicit_resume_take_over_a_recent_run(self):
         setup = flat(read('ct-setup'))
@@ -604,6 +613,10 @@ class FalseCheckedTest(unittest.TestCase):
                       'Treat that run as a failed attempt', 'review hold', 'loosens an expectation, an error filter or a wait',
                       'every run of that flow is an attempt'):
             self.assertIn(words, practice)
+        # The review rule and its one exception read the same in every skill that states them.
+        for text in (controls, read('ct-evaluate'), section(read('ct-run'), CompactionTest.HEADING)):
+            self.assertRegex(flat(text), r'(?i)exception is a pure test mistake in a practice run|'
+                                         r'a pure test mistake in a practice run is the one exception')
         self.assertIn('Keep every practice run', flat(step(read('ct-run'), TEST_STEP)[1]))
         self.assertIn('A failed practice run missing from the report', flat(section(read('ct-run'), 'Results')))
         self.assertIn('Add any failed one that is missing', flat(section(read('ct-evaluate'), 'Reconcile the evidence')))

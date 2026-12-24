@@ -42,7 +42,8 @@ execution. Identify added, changed, removed and skipped cases separately.
    Distinguish a failed setup from an app that failed the user's task.
    Separate the runner's exit status from the final result. When a failed
    test or helper was edited, show the new observation but withhold
-   `checked` until the review and fresh rerun required by `ct-run`.
+   `checked` until the review and fresh rerun required by `ct-run`. A pure
+   test mistake in a practice run is the one exception, as `ct-test` defines.
 2. For important journeys, walk the recorded screens in order. Look for
    obscured controls, dead links, unreadable messages and a misleading
    success state. In an active run, use fresh disposable data for any
