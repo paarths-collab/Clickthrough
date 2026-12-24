@@ -253,6 +253,10 @@ CODEX_TABLE = ('[mcp_servers.clickthrough]\n'
                'args = ["mcp"]\n'
                'startup_timeout_sec = 20\n'
                'tool_timeout_sec = 120\n')
+# Client settings a project shares with other tools: one can hold keys, so one the project had is not offered to Git.
+SHARED_FILES = (SETTINGS, *AGENT_FILES.values())
+PLUGIN_SETTINGS = {'extraKnownMarketplaces': {'clickthrough': {'source': {'source': 'github', 'repo': 'paarths-collab/Clickthrough'}}},
+                   'enabledPlugins': {'clickthrough@clickthrough': True}}   # what install.sh writes in plugin mode
 AGENT_APPROVAL = {
     'claude': 'Claude Code asks each person once to approve a project server: start claude here and approve '
               '"clickthrough" (claude mcp list shows it as pending until then)',
@@ -504,6 +508,27 @@ def plan_codex(root):
     return new_text, None
 
 
+def only_installed(root, pack, name):
+    """Whether the shared client file `name` in the folder `root` holds nothing but what an install writes there, such
+    as one an earlier install created and nobody has committed yet."""
+    def once(pairs):   # a key given twice would hide its first value
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('duplicate key')
+        return dict(pairs)
+    try:
+        text = (root / name).read_text(encoding='utf-8')
+        if name == AGENT_FILES['codex']:
+            return text == CODEX_TABLE   # as text: a comment can hold a key too
+        data = json.loads(text, object_pairs_hook=once)
+        if name == SETTINGS:
+            hooks = [json.loads((pack / example).read_text(encoding='utf-8')) for example in (HOOK_EXAMPLE, V1_HOOK_EXAMPLE)]
+            return data in [PLUGIN_SETTINGS, *hooks, *({**hook, **PLUGIN_SETTINGS} for hook in hooks)]
+        entries = [AGENT_ENTRIES[agent] for agent in AGENTS if AGENT_FILES[agent] == name]
+        return data in [{'mcpServers': {'clickthrough': entry}} for entry in [*entries, *([MCP_ENTRY] if name == MCP_FILE else [])]]
+    except (OSError, ValueError):
+        return False
+
+
 def migrate_registry_paths(root, registry, renamed):
     """Rewrite old folder paths in flows.yaml under the registry lock runners use.
 
@@ -595,17 +620,17 @@ def protect_backup(root, backup):
         raise ValueError('cannot verify custom backup ignore rules outside Git')
 
 
-def run_transaction(pack, target, root, v1=False, skills_only=False, owned=()):
+def run_transaction(pack, target, root, v1=False, skills_only=False, owned=(), shared=()):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
     with tempfile.NamedTemporaryFile(prefix='ct-install-') as log:
         record_owned(log.name, owned)
-        return run_script(pack, target, root, v1, skills_only, log.name)
+        return run_script(pack, target, root, v1, skills_only, log.name, shared)
 
 
-def run_script(pack, target, root, v1, skills_only, log):
+def run_script(pack, target, root, v1, skills_only, log, shared=()):
     # install.sh copies through this script (put), with the interpreter running it now; put adds what it wrote to log.
     env = {k: v for k, v in os.environ.items() if k not in ('CT_INSTALL_V1', 'CT_INSTALL_SKILLS_ONLY')}
-    env.update(CT_INSTALL_PYTHON=sys.executable, CT_INSTALL_OWNED=log)
+    env.update(CT_INSTALL_PYTHON=sys.executable, CT_INSTALL_OWNED=log, CT_INSTALL_SHARED='\n'.join(shared))
     if v1:
         env['CT_INSTALL_V1'] = '1'
     if skills_only:
@@ -635,46 +660,77 @@ def record_owned(log, names):
         stream.writelines(name + '\n' for name in names)
 
 
-def commit_list(root, owned, folders=()):
-    """What to give `git add` for this install: the files it owns that Git holds in no version yet, or in another
-    than the one on disk. Never a file it does not own, one Git ignores or a private one. A folder in `folders` (or
-    one below it) is given as one name when every changed file in it is the install's. Outside Git, where nothing is
-    committed yet, every file there is counts."""
-    owned, kept = set(owned), set(KEPT_PATHS)
+def ignores_case(root):
+    """Whether the project's disk opens a file under a name in another letter case (every install writes .gitignore)."""
+    try:
+        return os.path.samefile(root / '.gitignore', root / '.GITIGNORE')
+    except OSError:
+        return False
+
+
+def commit_list(root, owned, folders=(), shared=()):
+    """(what to give `git add` for this install, the files left out of it for a person to check first). The first are
+    the files it owns that Git holds in no version yet, or in another than the one on disk. Never a file it does not
+    own, one Git ignores or a private one. A folder in `folders` (or one below it) is given as one name when every
+    changed file in it is the install's. The second are the files in `shared` (client settings that were there before
+    the install) that Git does not track. Each is named as Git, or the disk, spells it: on a disk that ignores letter
+    case the install wrote into the project's own .Claude/ or claude.md. Outside Git, where nothing is committed yet,
+    every file there is counts."""
+    fold = str.casefold if ignores_case(root) else str
     folders = [*folders, *(old for old, _ in RENAMES)]
-    tops = sorted({*owned, *kept, *folders, *(new for _, new in RENAMES)})
+    tops = sorted({*owned, *KEPT_PATHS, *folders, *(new for _, new in RENAMES)})
+    owned, kept, shared = ({fold(name) for name in names} for names in (owned, KEPT_PATHS, shared))
 
     def listed(*options):
+        magic = ':(literal,icase)' if fold is str.casefold else ':(literal)'
         try:
-            out = subprocess.run(['git', '--literal-pathspecs', '-C', str(root), 'ls-files', '-z', *options, '--', *tops],
-                                 capture_output=True)
+            out = subprocess.run(['git', '--no-literal-pathspecs', '-C', str(root), 'ls-files', '-z', *options, '--',
+                                  *(magic + top for top in tops)], capture_output=True)
         except OSError:   # no git here
             return None
         return None if out.returncode else {n for n in os.fsdecode(out.stdout).split('\0') if n}
     new, changed = listed('--others', '--exclude-standard'), listed('--modified')   # a deleted file is modified too
     if new is None or changed is None:
-        files = {path for top in tops for path in (root / top, *(root / top).rglob('*')) if path.is_file()}
+        first = {fold(top.split('/')[0]) for top in tops}
+        files = {path for top in os.listdir(root) if fold(top) in first
+                 for path in (root / top, *(root / top).rglob('*')) if path.is_file()}
         # Without what the rules the install adds to .gitignore keep out once this is a repository.
         new, changed = {name for name in (path.relative_to(root).as_posix() for path in files)
-                        if not name.startswith(OUTPUT_PATHS)}, set()
+                        if not fold(name).startswith(OUTPUT_PATHS)}, set()
     changed |= new
     for old, renamed in RENAMES:   # a folder this install, or an earlier one not committed yet, moved to its new name
-        gone = {name for name in changed if name.startswith(old + '/') and not (root / old).exists()}
+        gone = {fold(name) for name in changed if fold(name).startswith(old + '/') and not (root / old).exists()}
         owned |= gone | {renamed + name[len(old):] for name in gone}
+    left = {name for name in new if fold(name) in shared}
     # A private file is never the install's, so it also keeps its folder from being given as one name.
-    ours = {name for name in changed if not name.startswith(PRIVATE_PATHS)
-            and (name in owned or (name in kept and name in new))}
+    ours = {name for name in changed - left if not fold(name).startswith(PRIVATE_PATHS)
+            and (fold(name) in owned or (fold(name) in kept and name in new))}
+
+    def start(name, depth):
+        return '/'.join(name.split('/')[:depth])
 
     def cover(folder):
-        inside = {name for name in changed if name.startswith(folder + '/')}
+        depth = folder.count('/') + 1
+        inside = {name for name in changed if fold(name).startswith(fold(folder) + '/')}
         if inside <= ours:
-            return {folder} if inside else set()
+            return {start(name, depth) for name in inside}
         out = set()
-        for child in {folder + '/' + name[len(folder) + 1:].split('/')[0] for name in inside & ours}:
+        for child in {start(name, depth + 1) for name in inside & ours}:
             out |= {child} if child in ours else cover(child)
         return out
-    names = {name for name in ours if not name.startswith(tuple(folder + '/' for folder in folders))}
-    return sorted(names.union(*(cover(folder) for folder in folders)))
+    names = {name for name in ours if not fold(name).startswith(tuple(folder + '/' for folder in folders))}
+    return sorted(names.union(*(cover(folder) for folder in folders))), sorted(left)
+
+
+def commit_step(names, left):
+    """The step an install prints about Git, from what commit_list returns."""
+    names, left = (' '.join(shlex.quote(name) for name in part) for part in (names, left))
+    text = ('Review the installed files. If you choose to publish them:\n       git add -- ' + names if names else
+            'Nothing to add: Git already has, or ignores, every %sfile this install wrote.' % ('other ' if left else ''))
+    if left:
+        text += ('\n     Left out: %s (there before this install, and not tracked by Git).\n'
+                 '     Look for keys and passwords in what is left out before you commit it yourself.' % left)
+    return text
 
 
 def rollback(root, backup, paths, existed, migrations):
@@ -912,6 +968,10 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
                 agent_printed[agent] = why
         else:
             agent_texts[agent] = plan_json_agent(root, agent)
+    # The client settings the project had before its first install: as they are now, or as an earlier install found them.
+    versions = [root, *(root / '.clickthrough-backups').glob('*')]
+    shared = [name for name in SHARED_FILES if name in paths
+              and any((folder / name).exists() and not only_installed(folder, pack, name) for folder in versions)]
     migrations = []
     for old, new in ([] if skills_only else RENAMES):
         old_present = (root / old).exists() or (root / old).is_symlink()
@@ -974,7 +1034,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
                 if extras:
                     print('skills   -> NOTE: extra skills in %s may be from another install. Left alone '
                           '(the install never deletes): %s' % (directory, ' '.join(extras)), file=sys.stderr)
-        if run_transaction(pack, target, root, v1, skills_only, owned):
+        if run_transaction(pack, target, root, v1, skills_only, owned, [name for name in shared if name in owned]):
             raise ValueError('installer step failed')
     except BaseException as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
@@ -1034,10 +1094,11 @@ if __name__ == '__main__':
         except (ValueError, OSError, IndexError) as exc:
             sys.exit('Install error: ' + str(exc))
         sys.exit(0)
-    if sys.argv[1:2] == ['--commit-list']:  # install.sh's last step: --commit-list PROJECT [FOLDER...]
+    if sys.argv[1:2] == ['--commit-step']:  # install.sh's last step: --commit-step PROJECT [FOLDER...]
         with open(os.environ.get('CT_INSTALL_OWNED') or os.devnull, encoding='utf-8', errors='surrogateescape') as stream:
-            names = commit_list(Path(sys.argv[2]), stream.read().splitlines(), sys.argv[3:])
-        sys.stdout.buffer.write(os.fsencode(' '.join(shlex.quote(name) for name in names)))
+            step = commit_step(*commit_list(Path(sys.argv[2]), stream.read().splitlines(), sys.argv[3:],
+                                            os.environ.get('CT_INSTALL_SHARED', '').splitlines()))
+        sys.stdout.buffer.write(os.fsencode(step))
         sys.exit(0)
     signal.signal(signal.SIGTERM, stop)
     try:

@@ -63,17 +63,9 @@ project="$(cd "$2" && pwd)"
 # relative to the project; ending in / it is a folder that gets each source by name (folders merged, as
 # cp -R), otherwise the one file to write. Each file is written to a temporary file and renamed into place.
 put() { "${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --put "$project" "$@"; }
-# commit_step [FOLDER...]: the step that says what to commit, from what Git has now (commit_list in ct-install.py): also
+# commit_step [FOLDER...]: the step that says what to commit, from what Git has now (commit_step in ct-install.py): also
 # after a second install, before the first was committed. A FOLDER is named whole when only this install changed it.
-commit_step() {
-  local names
-  names=$("${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --commit-list "$project" "$@") || return 1
-  if [ -z "$names" ]; then
-    printf 'Nothing to add: Git already has, or ignores, every file this install wrote.'
-  else
-    printf 'Review the installed files. If you choose to publish them:\n       git add -- %s' "$names"
-  fi
-}
+commit_step() { "${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --commit-step "$project" "$@"; }
 
 # Many repos ignore all of .claude/ or .agents/. Then the files we add
 # never reach git, and cloud sessions never see them. Re-include only what
