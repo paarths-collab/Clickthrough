@@ -65,7 +65,7 @@ try:
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
                          not_evidence_problem, video_links, adopted_wrapper,
                          runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION,
-                         trace_read_line, shareable_view, add_include_raw)
+                         trace_read_line, shareable_view, add_include_raw, RAW_LEFT_OUT)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -1132,9 +1132,11 @@ def shared_timeline(timeline, view, who, journey, videos):
               **({'video': {who(a): view.document(window) for a, window in step['video'].items()}}
                  if isinstance(step.get('video'), dict) else {})}
              for step in timeline['steps'] if isinstance(step, dict)]
-    return {'version': view(timeline.get('version'), 'number'), 'flow': journey, 'note': TIMELINE_NOTE,
-            'videos': {who(actor): name for actor, name in videos.items()},
-            'blur': view.document(timeline['blur']), 'steps': steps}
+    shown = {'version': view(timeline.get('version'), 'number'), 'flow': journey, 'note': TIMELINE_NOTE,
+             'videos': {who(actor): name for actor, name in videos.items()},
+             'blur': view.document(timeline['blur']),
+             'steps': [{k: v if k == 'actor' or k not in view.keys else RAW_LEFT_OUT for k, v in s.items()} for s in steps]}
+    return {k: RAW_LEFT_OUT if k in view.keys else v for k, v in shown.items()}
 
 
 def export_browser_run(root, args):
@@ -1318,6 +1320,7 @@ def export_browser_run(root, args):
                     lines.append(f'- {actors(flow, actor)}: [{target}]({video_dir.name}/{target})')
                 target = f'{place}/timeline.json'
                 timeline = json.loads((folder / timeline_name).read_text(encoding='utf-8'))
+                timeline['videos'] = {actor: shared.get(str(actor), name) for actor, name in timeline['videos'].items()}
                 timeline = redact_document(timeline, keys, args.redact_pattern, personal) if name_actors and 'id' not in keys else \
                     shared_timeline(timeline, facts, lambda actor: actors(flow, actor), journey(flow), shared)
                 copies.append((timeline, video_dir / target))
@@ -1332,7 +1335,7 @@ def export_browser_run(root, args):
                 kind = next((k for k, endings in CAPTURE_KINDS if name.lower().endswith(endings)), 'other file')
                 kinds[kind] = kinds.get(kind, 0) + 1
             lines += ['', f'Private captures withheld: {len(names)} (' + ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(kinds.items())) + ')']
-    changes = [c for c in report.get('changes') or [] if isinstance(c, dict)]
+    changes = [c for c in report.get('changes') or [] if isinstance(c, dict) and 'changes' not in keys]
     if changes:
         lines += ['', '## Changes since the compared run', '']
         by_id = {str(flow.get('id')): journey(flow) for flow in flows}

@@ -441,6 +441,11 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
         text, printed = self.export('--include-raw', '--include-blurred-video', '--redact-key', 'actor', '--redact-key', 'id')
         timeline = (self.root / 'shared-videos/journey-1/timeline.json').read_text()
         self.assertNotRegex(json.dumps(printed) + timeline + text.split('Steps:')[1].split('Accessibility')[0], 'jane|bob|F001')
+        self.export('--include-raw', '--include-blurred-video', '--redact-key', 'actor', '--redact-key', 'blur', '--redact-key',
+                    'video', '--redact-key', 'changes', out='two.md')
+        timeline = json.loads((self.root / 'two-videos/F001/timeline.json').read_text())
+        self.assertEqual((timeline['blur'], timeline['steps'][0]['video']), (RAW_LEFT_OUT, RAW_LEFT_OUT))
+        self.assertNotIn('Changes since', (self.root / 'two.md').read_text())
         text, _ = self.export('--include-raw', '--redact-key', 'path', '--redact-key', 'selector', out='steps.md')
         self.assertIn('2. [jane] fill (an element) (done)', text)
         self.assertNotIn('#password', text)
@@ -453,6 +458,9 @@ class BrowserRunExportTest(unittest.TestCase, Leaks):
         self.assertEqual(len(set(printed['blurred_videos'])), 3)
         for name in printed['blurred_videos']:
             self.assertTrue((self.root / name).is_file(), name)
+        timeline = json.loads((self.root / 'shared-videos/F001/timeline.json').read_text())
+        self.assertEqual({f'shared-videos/F001/{name}' for name in timeline['videos'].values()},
+                         {name for name in printed['blurred_videos'] if name.endswith('.webm')})
 
     def test_a_title_that_ends_in_a_password_name_is_exported(self):
         self.edit(lambda summary: summary['flows'][1].update(title='Rotate DB_PASS', status='not_checked'))

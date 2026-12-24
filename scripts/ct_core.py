@@ -502,15 +502,46 @@ def redact_text(text, personal=False, strict=False, extra=(), text_rules=True):
     `extra`: the caller's own rules (_caller_rules), replaced after the others in the first round only (an
     unquoted value runs to the end of the line, so read again it would take what follows a quoted value).
     TEXT_RULES run after all of that, on what it left, so they only ever hide more: run before, a value of theirs could
-    take the word that a phone number or the caller's own rule is found by, and the rest would stay."""
+    take the word that a phone number or the caller's own rule is found by, and the rest would stay. What is
+    left of a value that starts with an earlier replacement goes too (_rest_hidden)."""
     out = text
-    for later in (False, True) if text_rules else (False,):
-        for n in range(4):
-            new = _redact_once(out) if later else _redact_once(out, personal, strict, () if n else extra, False)
-            if new == out:
-                break
-            out = new
+    for n in range(4):
+        new = _redact_once(out, personal, strict, () if n else extra, False)
+        if new == out:
+            break
+        out = new
+    if not text_rules:
+        return out
+    out = _rest_hidden(out)
+    for _ in range(4):
+        new = _redact_once(out)
+        if new == out:
+            break
+        out = new
     return out
+
+
+def _rest_hidden(text):
+    """`text` with each value of TEXT_RULES that holds an earlier replacement and more (DB_PASS=<redacted email>#rest)
+    hidden whole. Each replacement is read as one letter for that; a value that is only one stays as it is."""
+    done = sorted(set(_REPLACEMENT.findall(text)))
+    if not done:
+        return text
+    letters = dict(zip(done, (chr(n) for n in range(0xE000, 0xF900) if chr(n) not in text)))
+    either = '[' + ''.join(letters.values()) + ']'
+    text = _REPLACEMENT.sub(lambda m: letters[m.group()], text)
+
+    def hidden(m, replacement):
+        made = m.expand(replacement)
+        value = m.group()[len(made) - len('<redacted>'):]
+        return made if re.search(either, value) and re.sub(either, '', value).strip('"\'\\ ,;)]}') else m.group()
+
+    for _, pattern, replacement in SECRET_PATTERNS:
+        if pattern in TEXT_RULES:
+            text = pattern.sub(lambda m, r=replacement: hidden(m, r), text)
+    for replacement, letter in letters.items():
+        text = text.replace(letter, replacement)
+    return text
 
 
 def _redact_once(text, personal=False, strict=False, extra=(), text_rules=True):

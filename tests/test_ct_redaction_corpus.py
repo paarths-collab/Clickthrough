@@ -479,6 +479,17 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(redact(['curl', '-b', 'Cookie', '--user=session=abc:x'])[3], '<redacted>')
         self.assertEqual(redact(['curl', '-u', 'alice:q1w2e3'], (), (r'alice:\w+',))[2], '<redacted>')
 
+    def test_a_value_whose_start_another_rule_masked_goes_whole(self):
+        for text, patterns in (('DB_PASS=Zq7@host.com#' + 'tail9 end', ()), ('DB_PASS=corp-' + 'tail9', ('corp',)),
+                               ('curl -u bob:corp-' + 'tail9 https://app.test/', ('corp',)), ('X-Auth: Basic corp-' + 'tail9', ('corp',)),
+                               ("the password's Zq7@host.com!" + 'tail9', ())):
+            for made in (redact(text, (), patterns, True), redact_document([text], (), patterns, True)[0]):
+                self.assertNotIn('tail9', made)
+
+    def test_nothing_is_found_in_what_was_redacted(self):
+        for text in ("the password's Authorization=" + planted('left1'), "the password's 'pw'=\"--password:" + planted('left2')):
+            self.assertFalse(unredacted(redact(text)), redact(text))
+
     def test_a_token_before_a_password_with_a_quote_is_a_documented_limit(self):
         tail = '!Hunt' + 'er9kQ'
         records = redact_document([{'text': 'X-Auth: Basic ' + planted('first')}, {'text': 'password: "Zq7x\\"' + tail + '"'}])
