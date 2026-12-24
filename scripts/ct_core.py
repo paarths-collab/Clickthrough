@@ -86,10 +86,15 @@ SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[
 # (zero-width, bidi) and stray control characters are dropped and unusual spaces become plain ones first,
 # so a secret split by an invisible character is still one secret. Still pattern-based: a secret of
 # unknown shape passes.
+def _mixed(chars, marks):
+    """Lookahead: a run of `chars` holds one of `marks`, or a small letter and later a capital (linear time)."""
+    return rf'(?=(?:(?!{marks}){chars})*+{marks}|(?:(?![a-z]){chars})*+[a-z](?:(?![A-Z]){chars})*+[A-Z])'
+
+
 _TC = r'[\w.~+/=-]'
-_TOKENISH = rf'(?={_TC}*(?:[0-9+/=]|[a-z]{_TC}*[A-Z])){_TC}{{8,}}'  # a credential, not a word
+_TOKENISH = _mixed(_TC, '[0-9+/=]') + _TC + '{8,}'  # a credential, not a word
 # Basic credentials are base64 ("user:password"): whole 4-character groups, a digit, symbol or mixed case.
-_BASE64 = (r'(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Za-z0-9+/]*[A-Z]))(?:[A-Za-z0-9+/]{4}){2,}'
+_BASE64 = (_mixed('[A-Za-z0-9+/]', '[0-9+/]') + r'(?:[A-Za-z0-9+/]{4}){2,}'
            r'(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\w+/=-]|\.\w)')
 _DIGEST_PARAM = r'[\w-]+=(?:"[^"\r\n]*"|[^\s,"]+)'
 _PAIR_WORDS = r'(?:password|passwd|secret|token|authorization|cookie|api[-_]?key)'
@@ -118,25 +123,44 @@ _REPLACED = r'<redacted(?: private key| email| phone)?>'
 _ONLY_REDACTED = r'(?:\\*"' + _REPLACED + r'\\*"|\'' + _REPLACED + r"'|" + _REPLACED + ')'
 # What is glued to a quoted value's closing quote ("abc"REST) belongs to the value.
 _GLUED = r'[\w%#.~+/=-]*'
-_PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
-# Short password names (DB_PASS, db_pass, dbPass, MYSQL_PWD, pass): the word whole or as the last part of a name.
+_PCRED = r'(?=[\w.~+/=%-]{6})(?:' + _mixed(r'[\w.~+/=%-]', r'\d') + r'|(?=[\w.~+/=%-]{10}))'
+# Short password names (DB_PASS, db_pass, dbPass, MYSQL_PWD, pass): the word whole or as the last part of a name, but
+# not a count of tests or a stage (tests_pass, first_pass).
+_NOT_COUNT = (r'(?!(?i:(?:[\w.-]{0,64}[_.-])?(?:first|second|third|last|final|smoke|tests|checks|one|two|multi|single|dry|by)'
+              r'[_.-]?pass)(?![a-z]))')
 _PASS_WORD = r'(?:pass|pwd|pw|passphrase|passcode)(?:[_-]?\d{1,3})?(?![\w.-])'
-_PASS_CAMEL = r'[\w.]{0,64}[a-z](?:Pass|Pwd)(?![\w.-])'
-_PASS_NAME = r'(?<![\w.-])(?:(?i:(?:[\w.-]{0,64}[_.-])?' + _PASS_WORD + r')|' + _PASS_CAMEL + ')'
-# What such a name holds when it is not a password: a short number, a result (pass=12, first_pass: ok) or, for
-# PWD, a folder (PWD=/home/ci).
-_PASS_ORDINARY = (r'(?i:[-+]?\d{1,5}(?:\.\d+)?%?|true|false|yes|no|ok|on|off|none|null|all|pass(?:ed)?|fail(?:ed)?|'
-                  r'skip(?:ped)?|done)')
-_NOT_ORDINARY = r'(?!["\']?' + _PASS_ORDINARY + r'["\']?(?![\w.~+/=%#!@$^*-]))'
-_NOT_FOLDER = r'(?!["\']?(?i:[\w.-]{0,64}pwd)["\']?\s*[=:]\s*["\']?~?/)'
-_AUTH_NAME = r'[\w-]{0,64}(?i:auth)[\w-]{0,64}'
-# "Basic" followed by one of these is prose or a challenge (WWW-Authenticate: Basic realm="app"), not a credential.
-_NOT_BASIC = (r'(?!(?i:(?:realm|charset)=|(?:auth\w*|and|or|is|only|with|for|over|via|access|login|scheme|'
-              r'credentials?|headers?)(?![\w.~+/=:-])))')
-# "the password's hunter2": a value with a digit or an inner capital, so "the password's length", "the token's
-# expiresAt", "the password's 8-character minimum" and "the token's SHA-256 digest" stay.
-_POSSESSED = (r'(?!(?:\d{1,3}(?:-[a-z]+)*|[a-z]+(?:[A-Z][a-z]*)+|(?i:sha-?\d+|md5|base64|utf-?8|2fa|oauth2?))(?!\w))'
-              r'(?=[^\s"<>]*(?:\d|[a-z][^\s"<>]*[A-Z]|[!@#$%^&*][^\s"<>]*\w))[^\s"<>]{4,}')
+_PASS_CAMEL = r'[\w.]{0,64}[a-z](?:Pass(?:phrase|code)?|Pwd)\d{0,3}(?![\w.-])'
+_PASS_NAME = r'(?<![\w.-])' + _NOT_COUNT + r'(?:(?i:(?:[\w.-]{0,64}[_.-])?' + _PASS_WORD + ')|' + _PASS_CAMEL + ')'
+_PASS_PART_NAME = r'(?<![\w.-])' + _NOT_COUNT + r'(?:(?i:[\w.]{1,64}[_.]' + _PASS_WORD + ')|' + _PASS_CAMEL + ')'
+# PWD and OLDPWD hold a folder (PWD=/home/ci, PWD=$(pwd)); MYSQL_PWD does not.
+_FOLDER = r'(?:~?/|\.{1,2}/|[A-Za-z]:[\\/]|\$(?:[({]|PWD\b|HOME\b))'
+_NOT_FOLDER = r'(?!["\']?(?i:(?:old)?pwd)["\']?\s{0,8}[=:]\s{0,8}["\']?' + _FOLDER + ')'
+_PLACEHOLDER = r'<(?!redacted)(?:[a-z][a-z _-]{0,40}|[A-Z][A-Z _-]{0,40})>(?!\w)'
+# What such a name holds when it is not a password: a result (pass=12, "pass": "3 of 4"), nothing, or a placeholder. The
+# whole value has to be one, up to what may follow it in a sentence, a query, a list or JSON: 42?x... is a password.
+_PASS_RESULT = (r'(?:(?i:[-+]?\d{1,5}(?:\.\d{1,3})?(?: ?(?:%|ms|s))?(?:(?:/| of )\d{1,5})?|true|false|yes|no|ok|on|off|none|null|'
+                r'undefined|unset|empty|missing|required|string|all|pass(?:ed)?|fail(?:ed)?|skip(?:ped)?|done)|' + _PLACEHOLDER + ')')
+_PASS_ORDINARY = (r'(?:(?:"' + _PASS_RESULT + r'"|\'' + _PASS_RESULT + r'?\'|\\"' + _PASS_RESULT + r'\\")(?=,\\{0,3}["\'])|'
+                  r'(?:"' + _PASS_RESULT + r'"|\'' + _PASS_RESULT + r'?\'|\\"' + _PASS_RESULT + r'\\"|[(`]?' + _PASS_RESULT + ')'
+                  r'(?:[\\"\'`*.,;:!?)\]}|]{0,6}(?:\s|\Z)|\\[nrt]|</|\[[\d;]{0,8}m|'
+                  r'(?:[,;|&]|&amp;)[a-z_]{2,40}=\d{1,5}(?!\w)|\\{0,3}["\'][,:}\]>]))')
+# A quote that ends the string it is in, by what follows it (a comma, a bracket, the end); a password may start with a
+# sign after its opening quote.
+_CLOSING = r'\\{0,3}["\'](?:\s|\Z|:(?:[\[{]|true|false|null)|[)\]},;:]{1,6}(?:\\{0,3}["\']|\s|\Z))'
+# A value without quotes around it, up to the next space, a closing tag, or a quote that ends a string; a quote before a
+# letter or digit is part of it.
+_LESS = r'<(?!redacted|/[A-Za-z][\w-]{0,15}>)'
+_WORD = r'(?:[^\s"<\\]|"(?=\w)|\\(?!\\{0,3}"(?!\w))|' + _LESS + ')++'
+# A header or field named for authentication (X-Auth, proxyAuthorization), not author, authority or authenticated.
+_AUTH_NAME = r'[\w-]{0,64}(?i:auth(?!or(?!i[sz])|entic(?!ation)))[\w-]{0,64}'
+# Text that looks generated: a digit, a capital inside a word or after a sign, or a sign before a letter (not the * and
+# [ of Markdown at the start of a word).
+_GENERATED = r'(?=\S{0,200}?(?:\d|[a-z][^\w\s]{0,3}[A-Z]|[A-Z]{2}[a-z]{2}|[!@#$%^&=+|~?{}\\<>]\w|\w[*\[\]]\w))'
+# Basic and a value that looks generated, or one of eight or more characters that ends the line or the string. A challenge
+# (Basic realm="app") and prose (basic authentication, basic usage of ...) are not credentials.
+_BASIC_VALUE = (r'(?i:basic)[ \t]{1,8}(?!<redacted|' + _PLACEHOLDER + r'|(?i:realm|charset)=|(?i:auth\w*|access|login|scheme|'
+                r'base64|credentials?|headers?)(?![\w~+/=:]|\.\w))(?:' + _GENERATED
+                + r'|(?=[^\s"\'<]{8,200}(?:\\{0,3}["\']|[ \t]{0,8}(?:[\r\n]|\Z))))')
 
 
 def _header_lines():
@@ -187,17 +211,60 @@ def _quoted_pairs():
                + body + r'(?:(?=' + quote + r')(?!' + quote + r'\s*:)|(?=[\r\n]|\Z))', r'\1<redacted>')
 
 
-def _curl_users():
-    """curl's user option (-u, also last in a group such as -sSu, -U, --user, --proxy-user) with user:password,
-    in a command line or a printed argument list: the user is kept. Only after `curl` in the same command (on one
-    line, or continued with a backslash or a comma), so `docker run --user node:node` stays."""
-    # The text between stops at the next `curl`, so a long text costs linear time.
-    curl = r'(?<![\w-])(?i:curl)\b'
-    option = (r'(' + curl + r'(?:(?![ \t][;|&]|' + curl + r')(?:[^\r\n]|(?<=[\\,])\r?\n)){0,1000}?(?<![\w-])'
-              r'(?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)(?:\\*["\'])?[ \t,=\r\n]{0,40}')
+def _text_rules():
+    """Rules for plain text, best effort for `ct.py export --include-raw`: a short password name (DB_PASS=...), Basic in a
+    header of another name than Authorization, "the password's ..." in a sentence, and curl's user option. They are
+    small on purpose and hide too much rather than too little after a name that means a password; docs/retention.md
+    lists what they miss. Each reads one command, assignment or sentence, so they run on one string at a time
+    (TEXT_RULES)."""
+    # DB_PASS=..., and with a colon a name of several parts (db_pass: ...): a bare one there may be prose (PASS: test_a).
+    # `pass == total` compares, `renderPass = new Pass()` and `pw = start()` are code, and in `DB_PASS= next` the value is
+    # empty. In a query or a form (&pass=...) the value ends at the next `&`.
+    done = '(?!' + _ONLY_REDACTED + ')(?!' + _PASS_ORDINARY + ')'
+    code = r'(?![ \t]{0,8}(?:(?:new|await|function|this|self|process|os)\b|[A-Za-z_.]{1,60}\())'
+    equals = r'(?:=(?![ \t])|[ \t]{1,8}=' + code + r')(?!={1,2}[ \t]{0,8}(?:[a-z_.]{0,40}|\d{1,5})[);:]?(?:\s|\Z))'
+    quoted = '(?:' + '|'.join(quote + body + '(?:' + quote + ')?' for quote, body in _QUOTED) + ')'
+    yield 'secret assignment', (
+        '((?:(?<![?&])' + _NOT_FOLDER + _PASS_NAME + equals + '|' + _PASS_PART_NAME + r':(?![:/=]))[ \t]{0,8})(?!' + _CLOSING + ')'
+        + done + '(?:' + quoted + r'(?:(?![,;:)\]}])' + _WORD + ')?|' + _WORD + ')'), r'\1<redacted>'
+    yield 'secret assignment', (r'((?<=[?&])' + _PASS_NAME + '=)' + done + '(?!' + _PASS_RESULT + r'&)(?:[^\s&"<]|'
+                                 + _LESS + ')++'), r'\1<redacted>'
+    # "DB_PASS": "..." as data, also inside escaped JSON, and a number of six or more digits there.
+    names = '(?:"' + _PASS_NAME + '"|\'' + _PASS_NAME + "')"
+    values = '(?:' + '|'.join(quote + body + quote + '?' for quote, body in _QUOTED[:2]) + r'|\d{6,20}(?![\w.]))'
+    yield 'secret assignment', '(' + _NOT_FOLDER + names + r'\s{0,8}(?::|=>)\s{0,8})' + done + values, r'\1"<redacted>"'
+    quote, body = _QUOTED[2]
+    yield 'secret assignment', ('(' + quote + _PASS_NAME + quote + r'\s{0,8}:\s{0,8})(?!\\"<redacted)' + done + '(?:' + quote + body
+                                + '(?:' + quote + r')?|\d{6,20}(?![\w.]))'), r'\1\\"<redacted>\\"'
+
+    yield 'basic credentials', (r'((?<![\w-])' + _AUTH_NAME + r'(?:\\{0,3}["\'])?\s{0,8}[:=,]\s{0,8}(?:\[\s{0,8})?(?:\\{0,3}["\'])?)'
+                                + _BASIC_VALUE + _WORD), r'\1<redacted>'
+
+    # "the password's length", "the token's expiresAt", "the password's 8-character minimum", "the token's 3600s lifetime"
+    # and "the token's SHA-256 digest" stay: a value has to look generated.
+    prose = (r'(?:\d{1,5}[a-z]{0,3}(?:-[a-z]{1,20}){0,3}|\d{4}-\d\d-\d\d\S{0,40}|[a-z]{2,40}(?:[A-Z][a-z]{1,40}){1,4}|'
+             r'(?i:sha|md|base|utf|hs|rs|es|aes|rfc|oauth)-?\d{1,5}|https?://\S{0,200})(?=[.,;:!?)\]}"\'`*]{0,6}(?:\s|\Z))')
+    yield 'possessive secret', (r'((?i:\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\\{0,3}[\'\u2019]s)[ \t]{0,8}'
+                                r':?[ \t]{1,8}(?:\\{0,3}["\'])?+)(?!<redacted)(?!' + prose + r')(?=\S{4})' + _GENERATED + _WORD), r'\1<redacted>'
+
+    # curl's user option (-u, also last in a group such as -sSu, -U, --user, --proxy-user) with user:password; the user
+    # is kept. The arguments before it are read one by one, a quoted one as a whole, so the text ends where the command
+    # does (`curl ... && docker run -u node:node`, the end of a JSON string) and at the next `curl` (linear time).
+    whole = r'(?:"(?:[^"\\]|\\[\s\S])*+"|\'[^\']*+\'|\\"(?:[^"\\]|\\[^"])*+\\")'
+    gap = r'(?<!;)(?:[ \t]|[\\^`]\r?\n)++'
+    argument = r'(?![;|&]|(?i:curl)\b)(?:(?:-\w|[^\s"\'=]{1,64}=)?' + whole + r'|[^\s"\']++)'
+    option = r'(-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user(?![\w-]))'
+    prose = '(?!' + gap + r'[A-Za-z]{1,40}[,.]?' + gap + r'[^\s-])'      # curl docs, then run ...
+    command = r'(?<![\w-])(?i:curl(?:\.exe)?)' + prose + '(?:' + gap + argument + '){0,200}?' + gap + option + '(?:=|' + gap + ')?+'
+    # The same as a printed argument list: ["curl", "-u", "admin:..."].
+    comma = r'\s{0,64},\s{0,64}'
+    listed = (r'["\'](?:[^"\'\s]{0,200}/)?(?i:curl(?:\.exe)?)["\'](?:' + comma + r'(?!["\'](?i:curl)["\'])' + whole + '){0,200}?' + comma
+              + r'(?:["\'](?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)["\']' + comma + r'["\']|["\']--(?:proxy-)?user=)')
+    rest = r'(?!//|<redacted|' + _PLACEHOLDER + ')'
     for quote, body in _QUOTED:
-        yield ('curl user', option + quote + r'[^\s:"\'\\]{0,128}:)(?!<redacted)(?!//)' + body, r'\1<redacted>')
-    yield 'curl user', option + r'[^\s:"\'\\]{0,128}:)(?!<redacted)(?!//)[^\s"<>]+', r'\1<redacted>'
+        yield 'curl user', '(' + command + quote + r'[^:"\'\r\n]{0,128}:)' + rest + body, r'\1<redacted>'
+    yield 'curl user', '(' + command + r'[^\s:"\'<]{0,128}:)' + rest + _WORD, r'\1<redacted>'
+    yield 'curl user', ('(' + listed + r'[^:"\'\r\n]{0,128}:)' + rest + r'(?:[^"\\\r\n]|\\.)+?(?=["\']\s{0,64}[,\]])'), r'\1<redacted>'
 
 
 SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
@@ -217,12 +284,8 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     ('digest credentials', r'(?i:(?<![a-z])digest)[ \t]+(?=(?:' + _DIGEST_PARAM + r'\s*,\s*)*'
                            r'(?i:username|response|nonce|cnonce|realm|opaque)=)(?:' + _DIGEST_PARAM + r'(?:\s*,\s*)?)+',
      '<redacted>'),
-    # Basic and any value after it in a header whose name says it is one (X-Auth: Basic ...), base64 or not.
-    ('basic credentials', r'((?<![\w-])' + _AUTH_NAME + r'(?:\\*["\'])?\s*[:=,]\s*(?:\\*["\'])?)(?i:basic)[ \t]+'
-                          + _NOT_BASIC + r'(?!<)(?:[^\s"\\]|\\[^\s"])+', r'\1<redacted>'),
     *_quoted_pairs(),
     *_header_lines(),
-    *_curl_users(),
     # Credentials in a URL: scheme://user:password@host keeps the user (which may be empty) and the host.
     # The password runs to the last '@' and may hold a '/' before it; a port and a path
     # (http://localhost:5173/@fs/..., http://localhost:3000?email=a@b.com) are not one unless the '@' is
@@ -265,22 +328,9 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                           r'''["']?[ \t]*[=:][ \t]*))'''
                           r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:(?:"[^"\r\n]+"|'[^'\r\n]+')''' + _GLUED + r'''|[^&\s"<>]+)''',
      r'\1<redacted>'),
-    # The same for the short password names: NAME=value, "NAME": "value" as data, and NAME: value for a name of
-    # several parts (db_pass: ...); a bare name or one with a hyphen there may be prose (PASS: test_login1).
-    ('secret assignment', '(' + _NOT_FOLDER + _PASS_NAME + r'[ \t]*=[ \t]*)(?!' + _ONLY_REDACTED + ')' + _NOT_ORDINARY
-                          + r'(?:(?:"[^"\r\n]+"|\'[^\'\r\n]+\')' + _GLUED + r'|[^&\s"<>]+)', r'\1<redacted>'),
-    ('secret assignment', '(' + _NOT_FOLDER + '(?:"' + _PASS_NAME + '"|\'' + _PASS_NAME + r'\')\s*:\s*)(?!' + _ONLY_REDACTED
-                          + ')' + _NOT_ORDINARY + r'(?:"(?:[^"\\\r\n]|\\.)+"|\'(?:[^\'\\\r\n]|\\.)+\')', r'\1"<redacted>"'),
-    ('secret assignment', r'(\\"' + _PASS_NAME + r'\\"\s*:\s*)(?!\\"(?:<redacted|' + _PASS_ORDINARY + r'\\"))'
-                          r'\\"(?:[^"\\\r\n]|\\[^"\r\n])+\\"', r'\1\\"<redacted>\\"'),
-    ('secret assignment', r'((?<![\w.-])(?:(?i:[\w.]{1,64}[_.]' + _PASS_WORD + ')|' + _PASS_CAMEL + r'):[ \t]+)(?!'
-                          + _ONLY_REDACTED + ')' + _NOT_ORDINARY + r'(?:"[^"\r\n]+"|\'[^\'\r\n]+\'|[^\s"<>]+)',
-     r'\1<redacted>'),
-    # "the password's hunter2" in a sentence.
-    ('possessive secret', r'((?i:\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\\*[\'\u2019]s)[ \t]*:?'
-                          r'[ \t]+(?:\\*["\'])?)(?!<redacted)' + _POSSESSED, r'\1<redacted>'),
+    *_text_rules(),
 ))
-CURL_PATTERNS = frozenset(pattern for name, pattern, _ in SECRET_PATTERNS if name == 'curl user')
+TEXT_RULES = frozenset(re.compile(pattern) for _, pattern, _ in _text_rules())
 # The rules of the first version (v1), kept word for word: redact() and the export check used V1_PATTERNS,
 # the review packet ran V1_STRICT_PATTERNS first. They run as well as the patterns above (redact_text,
 # _own_spans), and where both match the larger part goes, so nothing v1 hid can come through.
@@ -300,8 +350,12 @@ V1_STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pa
     ('v1 secret name', r'''(?i:\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'''
                        r'''credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+))''', r'\1<redacted>'),
 ))
-# What counts as a secret left in text: SECRET_PATTERNS and v1's check (its first pattern).
+# What counts as a secret left in text: SECRET_PATTERNS and v1's check (its first pattern). JOINED_TEXT is the same
+# without TEXT_RULES, for several strings in one text (JSON as written, strings read together): there the end of one
+# string and the start of the next would read as one command or assignment.
 SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]))
+JOINED_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]
+                                  if pattern not in TEXT_RULES))
 # Personal data, masked in what leaves the machine (ct.py export, ct-summary, the dashboard, the review
 # packet) and checked by ct-trace `personal: true`. Receipts and other local records keep it. A phone
 # number needs a shape a run of numbers does not have (a leading + with separated groups or 11 to 15
@@ -489,10 +543,10 @@ def _redact_once(text, personal=False, strict=False, extra=()):
     return ''.join(out)
 
 
-def secret_found(text):
+def secret_found(text, joined=False):
     """Whether `text` holds a SECRET_PATTERNS shape (read as plain_text), or v1's shape read on the raw text
-    as v1's check read it."""
-    return bool(SECRET_TEXT.search(plain_text(text)) or V1_PATTERNS[0][1].search(text))
+    as v1's check read it. `joined`: the text holds several strings (JOINED_TEXT)."""
+    return bool((JOINED_TEXT if joined else SECRET_TEXT).search(plain_text(text)) or V1_PATTERNS[0][1].search(text))
 
 
 def personal_found(text):
@@ -500,9 +554,10 @@ def personal_found(text):
     return bool(PERSONAL_TEXT.search(plain_text(text)))
 
 
-def unredacted(text, personal=False):
-    """Whether `text` still holds a secret shape (or, with `personal`, an email address or phone number)."""
-    return secret_found(text) or (personal and personal_found(text))
+def unredacted(text, personal=False, joined=False):
+    """Whether `text` still holds a secret shape (or, with `personal`, an email address or phone number).
+    `joined`: the text holds several strings, such as JSON as written."""
+    return secret_found(text, joined) or (personal and personal_found(text))
 
 
 def text_leaves(value):
@@ -567,6 +622,25 @@ def _piece_starts(pattern, joined, heads):
             yield a, (end if m.end() == len(head) else a + m.end())
 
 
+def _cut_values(pattern, joined, starts):
+    """The values that `pattern`, one of TEXT_RULES, finds in `joined` and that run from one of its strings into the next,
+    as (start, end). Two records that follow each other may read as one command ('curl works', 'python3 -u run.py:12')
+    or one assignment ('pass=12', 'second run'), so a value counts only when the part of it before the cut is one by
+    itself, when the text was typed (a string for each character), or when a string starts with curl's user option."""
+    for m in pattern.finditer(joined):
+        start, end = m.end(1), m.end()
+        option = m.start(2) if pattern.groups > 1 else -1
+        if option > m.start() and option in starts:
+            yield start, end
+            continue
+        after = bisect.bisect_right(starts, start)      # the first string that begins after the value does
+        if after < len(starts) and starts[after] < end:
+            here = starts[after - 1]
+            typed = here == start and after > 1 and start - starts[after - 2] == 1
+            if typed or here < start and pattern.fullmatch(joined, m.start(), starts[after]):
+                yield start, end
+
+
 def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
     """(plain texts, {string index: [(start, end), ...]}): the parts of each string covered by a match that
     crosses from one string into another, the strings read joined by `joiner`."""
@@ -582,13 +656,12 @@ def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
     crossing = []
     for pattern, _ in _patterns(personal, strict, patterns):
-        # A curl command may be long, and read with nothing between them two records look like one: what stands
-        # before the password stays.
-        kept = pattern in CURL_PATTERNS
-        for start, end, hidden in ([(*m.span(), m.end(1) if kept else m.start()) for m in pattern.finditer(joined)]
-                                   + [(a, b, a) for a, b in _piece_starts(pattern, joined, heads)]):
+        if pattern in TEXT_RULES:
+            crossing += _cut_values(pattern, joined, starts)
+            continue
+        for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
             if bisect.bisect_right(starts, start) < bisect.bisect_right(starts, max(start, end - 1)):
-                crossing.append((hidden, end))
+                crossing.append((start, end))
     # Overlapping matches as one part first, so a long run matched from every piece's start is split once.
     merged = []
     for start, end in sorted(crossing):
@@ -611,14 +684,14 @@ def stream_secret_found(strings):
     in the joined text, or starting where a piece starts (_piece_starts)."""
     plains = [plain_text(s) for s in strings]
     joined = ''.join(plains)
-    if SECRET_TEXT.search(joined) or V1_PATTERNS[0][1].search(''.join(strings)):
+    if JOINED_TEXT.search(joined) or V1_PATTERNS[0][1].search(''.join(strings)):
         return True
     starts, pos = [], 0
     for text in plains:
         starts.append(pos)
         pos += len(text)
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
-    return any(True for _ in _piece_starts(SECRET_TEXT, joined, heads))
+    return any(True for _ in _piece_starts(JOINED_TEXT, joined, heads))
 
 
 def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False):
@@ -777,8 +850,8 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
 
 _NAMED_PASS = re.compile(_PASS_NAME)
 _NAMED_AUTH = re.compile(_AUTH_NAME)
-_ORDINARY_PASS = re.compile(_PASS_ORDINARY)
-_BASIC_VALUE = re.compile(r'(?i:basic)[ \t]+' + _NOT_BASIC + r'\S')
+_ORDINARY_PASS = re.compile(_PASS_RESULT + '[.,;:!]{0,2}')
+_BASIC = re.compile(_BASIC_VALUE)
 _CURL = re.compile(r'(?i:(?:\S*[/\\])?curl(?:\.exe)?)')
 _CURL_USER_OPTION = re.compile(r'-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user')
 _CURL_USER_VALUE = re.compile(r'([^:]*:)(?!//).+', re.S)
@@ -787,16 +860,23 @@ _CURL_USER_GLUED = re.compile(r'((?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user=)[^:]*:
 
 def _names_secret(name, value):
     """Whether a field called `name` (a dict key, or the name of a {name, value} pair) holds a secret: SECRET_KEY
-    names whatever the value; a short password name (DB_PASS) with text that is not a result or a folder; and a
-    header named like X-Auth with Basic credentials."""
+    names whatever the value; a short password name (DB_PASS) with text that is not a result or a folder, or with a
+    number of six or more digits; and a header named like X-Auth with Basic credentials. A list holds one when an item
+    of it does, but not under a bare `pass`, which lists what passed."""
     if SECRET_KEY.search(name):
         return True
+    name = name.strip()
+    if isinstance(value, list):
+        return name.lower() != 'pass' and any(_names_secret(name, item) for item in value if not isinstance(item, (dict, list)))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return abs(value) >= 100000 and bool(_NAMED_PASS.fullmatch(name))
     if not isinstance(value, str) or not value.strip():
         return False
     text = value.strip()
-    if _NAMED_PASS.fullmatch(name.strip()):
-        return not _ORDINARY_PASS.fullmatch(text) and not (name.lower().endswith('pwd') and text.startswith(('/', '~/')))
-    return bool(_NAMED_AUTH.fullmatch(name.strip()) and _BASIC_VALUE.match(text))
+    if _NAMED_PASS.fullmatch(name):
+        folder = name.lower() in ('pwd', 'oldpwd') and re.match(_FOLDER, text)
+        return not _ORDINARY_PASS.fullmatch(text) and not folder
+    return bool(_NAMED_AUTH.fullmatch(name) and _BASIC.match(text))
 
 
 def _neighbour_hidden(items):
@@ -808,7 +888,7 @@ def _neighbour_hidden(items):
         name, value = items[i], items[i + 1]
         if isinstance(name, str) and isinstance(value, str) and (
                 _HEADER_NAME.fullmatch(name.strip())
-                or (_NAMED_AUTH.fullmatch(name.strip()) and _BASIC_VALUE.match(value.strip()))):
+                or (_NAMED_AUTH.fullmatch(name.strip()) and _BASIC.match(value.strip()))):
             out[i + 1] = ''
     curl = next((i for i, v in enumerate(items) if isinstance(v, str) and _CURL.fullmatch(v.strip())), None)
     for i in range(curl + 1, len(items)) if curl is not None else ():
@@ -840,11 +920,11 @@ def document_unredacted(value, personal=False):
     the strings under one path (leaf_streams) read as lines or (secrets only) as streams, or a private key whose lines are dict keys (as base did, the key block read
     with the keys in place)."""
     leaves = list(text_leaves(value))
-    if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal):
+    if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal, joined=True):
         return True
     for group in leaf_streams(value):
         texts = [leaves[i] for i in group]
-        if stream_secret_found(texts) or unredacted('\n'.join(texts), personal):
+        if stream_secret_found(texts) or unredacted('\n'.join(texts), personal, joined=True):
             return True
     keyed = '\n'.join(_all_strings(value))
     return any(name == 'private key' and pattern.search(plain_text(keyed)) for name, pattern, _ in SECRET_PATTERNS)

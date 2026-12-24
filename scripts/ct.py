@@ -571,7 +571,8 @@ def main():
         # Searched again as written and, for JSON, with its strings read together (a key split across values,
         # a token cut between records, a private key whose lines are dict keys). Without raw text there is nothing to
         # search: every value was checked on its own (ShareableView.fact).
-        if args.include_raw and (unredacted(output, personal) or (data is not None and document_unredacted(data, personal))):
+        if args.include_raw and (unredacted(output, personal, joined=data is not None)
+                                 or (data is not None and document_unredacted(data, personal))):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:
@@ -1181,6 +1182,8 @@ def export_browser_run(root, args):
         (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced. keep lists
         the journey's own routes, which stay in its title, error and warnings while other paths there go."""
         text = ' '.join(str(value).split())
+        # curl called by its path keeps its name, or redact() could not tell whose user option (-u name:password) follows.
+        text = re.sub(r'(?<![\w./-])(?:/[\w.+-]{1,64}){1,16}/(curl(?:\.exe)?)(?=["\'\s])', r'\1', text)
         kept = {}
         for number, route in enumerate(sorted(keep, key=len, reverse=True)):
             token = f'\x00route{number}\x00'
