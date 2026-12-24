@@ -13,11 +13,19 @@
 - The report says how many journeys the map holds, which part was checked and
   who picked it, which parts were not checked and what was asked and answered.
 - One run at a time holds `.clickthrough/runs/ACTIVE`. A second run stops and
-  names the first. `/ct-run resume` takes over after an interrupted session.
+  names the first. `/ct-run resume` takes over after an interrupted session,
+  also from `ct-setup`, and reruns the list that run saved. If the run stopped
+  before it had a list, `resume` goes back to what you asked for, which the
+  report now records. An unanswered question is asked again unless you say
+  `auto`.
 - `ct-fix` repairs in one run and proves the result in a new one, so no result
   comes from a version that was edited halfway through a check.
-- `ct-ready-check` applies before a builder says a change is done. It starts
-  with affected and P0 journeys and labels a partial pass as a quick check.
+- `ct-ready-check` applies before a builder says a change is done. It lists
+  every saved journey, starts with affected and P0 ones and labels a partial
+  pass as a quick check.
+- A standalone `ct-discover` or `ct-catalog` request answers in chat and
+  writes no files. `ct-repro` checks the reported complaint without the
+  questions about the whole product.
 - `ct-test` covers second factors, CAPTCHAs, outside sign-in providers and
   controls that delete, pay or send. It includes an example test that records
   `observations.json` and marks when every check was reached.
@@ -26,10 +34,12 @@
   permissions allow it.
 - `.clickthrough/project.md` keeps confirmed setup facts that can be committed
   and shared. Results and open issues stay in the private report.
-- The report names the worst impact, the files changed and the changed tests
-  that await review. Journeys can record the `source` of each expectation.
-- `ct-run` keeps long traces and logs out of the conversation and rereads the
-  report after a compaction. It also explains how to keep files the app writes
+- The report names the worst impact and every failed journey before the totals,
+  then the files changed and the changed tests that await review. Journeys can
+  record the `source` of each expectation.
+- `ct-run` keeps long traces and logs out of the conversation. It starts with
+  what to reopen after a client compacts a long conversation and the rules that
+  still hold then. It also explains how to keep files the app writes
   into the checkout from invalidating a run.
 - Stop before installation if the Git index contains a missing `.gitignore`.
   This preserves existing rules in sparse checkouts and local deletions.
@@ -65,7 +75,7 @@
   test or its helpers require a person's review before a pass counts.
   A corrected test can still report `failed` when the same unedited files
   miss the expectation twice and independent evidence agrees. Reports name
-  problems seen but not proven beside the totals. Practice runs before the
+  problems seen but not proven before the totals. Practice runs before the
   first attempt are kept, and every failed one is named with its cause and
   the edit that followed.
 - `ct-ready-check` reports gaps before handoff. `ct-fix` reproduces a
@@ -78,6 +88,70 @@
   `ct-review` gives an independent opinion on a plan or completed run.
   `ct-score` compares a finished benchmark with its hidden answer key.
   The original pack and the five-skill engine preview remain separate.
+
+## Unreleased (shareable exports)
+
+- `ct.py export` leaves raw text out by default, for a file and for
+  `--from-browser-run`. The copy holds only structured facts: statuses from a
+  closed list, plausible counts and timings, timestamps, hashes, Clickthrough's
+  own ids, HTTP methods, path templates, plain steps and names of project files.
+  Everything else becomes `[raw text left out; rerun with --include-raw]`, and a
+  text file is reduced to its name, sha256 and size. See
+  [shareable output](docs/shareable-output.md).
+- In that default copy a number shows only where it can be a count, a timing, a
+  step number, an exit code or an HTTP status, so a numeric password under `pass`
+  is left out. A bare 32-digit hex value shows only where a run or attempt id
+  belongs. A field name shows only when Clickthrough's formats or ordinary request
+  records use it; any other is numbered (`[name 3 left out]`). A URL that matches
+  your `--redact-pattern` is left out too.
+- `--include-raw` puts the raw text back, masked by pattern. **Masking by pattern
+  is not complete: a person must read the whole copy before it is shared.** The
+  command, the exported Markdown report and the docs say so.
+  [Known limits](docs/retention.md#known-limits-of-masking-by-pattern) lists
+  shapes that pass through.
+- Scripts that relied on the text in an export need `--include-raw` now.
+- Redaction, in exports with `--include-raw` and in the dashboard, summaries, live
+  checks, review packets, receipts and probe logs, also masks short password names
+  (`DB_PASS=...`, `"db_pass": "..."`, `MYSQL_PWD=...`), the password in curl's user
+  option (`curl -u user:...`), `Basic` credentials in headers such as `X-Auth`, and
+  generated-looking values after "the password's". Test results such as `pass=12`,
+  `tests_pass: 12/15` and `PASS: test_login` stay, and so do `PWD=/home/ci` and
+  `docker run -u node:node`.
+- Redaction takes linear time on very long words that follow `Basic`, `Cookie:` or
+  a `code=` parameter.
+- `--redact-key` now reaches every field of a browser run's summary, such as
+  `recorded_at` and `mode`. `--include-blurred-video` copies `.webm` and `.mp4`
+  files only.
+- An invalid `--redact-pattern` ends `ct.py export` with one plain error and exit
+  code 2 instead of a traceback, and nothing is written.
+
+## Unreleased (installer and engine fixes)
+
+- The README commands that download and install Clickthrough can be run again.
+  They clone into a new temporary folder instead of `/tmp/clickthrough`, and so
+  does the fix that `ct.py doctor` prints. The skills-only section starts with
+  one command that downloads the pack and installs the skills.
+- The `git add` line an install prints lists what the project still has to
+  commit, so a second install before the first commit prints the same list. It
+  names no private or ignored file. "Backup of replaced files" is printed only
+  when a file was backed up.
+- Client settings the project already had (`.mcp.json`, `.cursor/mcp.json`,
+  `.codex/config.toml` and `.claude/settings.json`) can hold keys. While Git does
+  not track them, the installer leaves them out of that line, names them in a
+  separate sentence and asks you to check them first.
+- Under a Python older than 3.11, every `ct.py` command prints one sentence that
+  names the version it needs and exits 2 instead of ending in a traceback.
+- `ct.py run` records more of the helpers a test imports: those reached through
+  a link, in another letter case on a disk that ignores case, or ignored by Git.
+  A linked helper whose own import leads outside the project, and folders that
+  link to each other under more than 1,000 names, are listed in
+  `test_imports_unresolved`. [Approved rules](docs/approved-rules.md) says which
+  ignored files are still not recorded.
+- After upgrading, a flow with a failure on record may need one approval,
+  because its test now has more recorded imports. A helper Git ignores must be
+  committed before `ct-github.py status` can post a passing status, so a project
+  whose tests import generated, ignored code has to commit that code or stop
+  importing it.
 
 ## Unreleased (v1 preview engine)
 
