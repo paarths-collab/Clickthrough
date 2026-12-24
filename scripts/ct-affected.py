@@ -1094,7 +1094,9 @@ class ImportGraph:
             self.add(self.by_path, candidate, importer)
         if self.missing is not None:
             # Also beside a listed file: of made.ts and a compiled made.js that Git ignores, Node loads made.js.
-            self.missing.update(c for c in candidates if c not in self.files and c not in self.dirs)
+            # A folder of that name is not loaded then: a file goes before it.
+            self.missing.update(c for c in candidates if c not in self.files and c not in self.dirs
+                                and not (hits and c == base and (self.project / c).is_dir()))
         # A folder may be loaded through its package.json (`main`, `exports`) or a bundler's own rules.
         if base in self.dirs and (base + "/package.json" in self.files or not hits):
             self.add(self.by_dir, base, importer)

@@ -363,6 +363,12 @@ class HelperUnderAnotherNameTests(unittest.TestCase):
                 if not listed.startswith("lib/"):
                     self.assertIn(f"e2e/{listed}", found)
 
+    def test_an_ignored_folder_is_not_recorded_when_a_listed_file_has_the_name(self):
+        # Node loads report.js for './report', never the folder report/ beside it.
+        root = self.project({"e2e/t.spec.js": "require('./report');\n", "e2e/report.js": "", "e2e/report/package.json": "{}",
+                             "e2e/report/z.js": "", "e2e/report/out.txt": "", ".gitignore": "/e2e/report/\n"}, git=True)
+        self.assertEqual(self.imports(root, "e2e/t.spec.js"), ["e2e/report.js"])
+
     def test_what_a_linked_helper_imports_is_recorded_beside_the_link_and_beside_the_real_file(self):
         # Node looks a relative import up beside the real file: that is the last file named in each case.
         cases = (
