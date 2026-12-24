@@ -51,7 +51,8 @@ it needs and exits 2. Otherwise `doctor` prints JSON with a `checks` list,
 each entry `{id, ok, required, detail, fix}`, where `fix` is the command or
 sentence that puts a failing check right:
 
-- Required, exit 1 when one fails: `python` (3.11 or newer), `pyyaml`,
+- Required, exit 1 when one fails: `python` (the version in use; it always
+  passes here, because an older Python stops earlier with exit 2), `pyyaml`,
   `install` (the tools, the guide and the rules block in `CLAUDE.md` or
   `AGENTS.md`), `gitignore` (every line the installer adds to `.gitignore` is
   ignored by git: the run, proof and complaints folders, the install backups

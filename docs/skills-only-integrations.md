@@ -20,7 +20,7 @@ Without a checkout, use the
 | Client and skill documentation | TARGET | Project directory |
 |---|---|---|
 | [VS Code with GitHub Copilot](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference) | `vscode` | `.github/skills/` |
-| [Cursor](https://cursor.com/docs/context/skills) | `cursor` | `.agents/skills/` |
+| Cursor | `cursor` | `.agents/skills/` |
 | [Google Antigravity](https://antigravity.google/docs/skills/) | `antigravity` | `.agents/skills/` |
 | [Devin Desktop (formerly Windsurf)](https://docs.devin.ai/desktop/devin-local/customizations) | `devin` | `.devin/skills/` |
 | [JetBrains Junie](https://junie.jetbrains.com/docs/agent-skills.html) | `junie` | `.junie/skills/` |

@@ -154,7 +154,7 @@ it couldn't verify.
 Each listed journey gets one result. **Checked** requires an executed test
 and evidence of its expected outcomes. **Failed** describes an observed
 product defect. **Couldn't verify** explains a blocker or uncertainty.
-If a run saw a problem it could not prove, the report names it next to
+If a run saw a problem it could not prove, the report names it before
 the totals. It also lists practice runs that failed and what was edited
 afterwards.
 Journeys outside the list stay untested.
