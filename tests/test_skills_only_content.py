@@ -249,6 +249,16 @@ class RunReportTest(unittest.TestCase):
         self.assertIn('start at the first bullet not done yet', plan)
         self.assertIn('Unless this rechecks the whole list', plan)
 
+    def test_setup_lets_an_explicit_resume_take_over_a_recent_run(self):
+        setup = flat(read('ct-setup'))
+        stop = setup.index('Stop on an active run, which is a checkpoint under two hours old')
+        for words in ('The exception is an explicit `/ct-run resume`', 'the user\'s word that the session ended',
+                      'leave `ACTIVE` as it is'):
+            self.assertGreater(setup.index(words), stop)
+        first = flat(step(read('ct-run'), 'Start a run folder')[1])
+        for words in ('checkpoint is under two hours old', 'an explicit `resume` or the user\'s word that the session ended'):
+            self.assertIn(words, first)
+
     def test_the_run_asks_the_user_whenever_it_is_stuck(self):
         asking = flat(section(read('ct-run'), 'Modes').split('### Ask when you are stuck')[1])
         for words in ('whenever you are stuck', 'unsure what the product should do', 'more than one sensible way',
@@ -731,6 +741,27 @@ class SafetyTest(unittest.TestCase):
         for path in ('`.clickthrough/runs/`', '`clickthrough-tests/.results/`', '`clickthrough-tests/node_modules/`',
                      '`clickthrough-tests/.env`', 'git check-ignore', '`.gitignore`'):
             self.assertIn(path, first)
+
+    def test_the_private_path_check_works_before_the_folders_exist(self):
+        # Git matches `dir/` rules only for an existing folder or a path with the slash, and `-q` takes one path.
+        paths = snippet(read('ct-setup'), 'text').split()
+        self.assertEqual(len(paths), 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            (Path(tmp) / '.gitignore').write_text('\n'.join(paths) + '\n')
+
+            def ignored(*names):
+                return subprocess.run(['git', 'check-ignore', '-q', '--', *names], cwd=tmp, capture_output=True).returncode == 0
+
+            for path in paths:
+                self.assertTrue(ignored(path), path)
+            self.assertFalse(ignored('.clickthrough/runs'))
+            self.assertFalse(ignored(*paths))
+        first = flat(step(read('ct-run'), 'Start a run folder')[1])
+        for text in (first, flat(read('ct-setup'))):
+            self.assertIn('`git check-ignore -q -- <path>`', text)
+            self.assertIn('does not exist yet', text)
+        self.assertIn('one path per command. Keep the final `/` of a folder', first)
 
     def test_the_lock_creates_one_private_run_folder_and_never_replaces_a_run(self):
         command = snippet(step(read('ct-run'), 'Start a run folder')[1], 'bash')

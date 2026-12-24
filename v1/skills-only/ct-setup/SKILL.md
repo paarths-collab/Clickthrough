@@ -32,16 +32,21 @@ create a run during setup.
    .clickthrough-backups/
    ```
 
-   Stop on an active run (a recent checkpoint in `.clickthrough/runs/ACTIVE`),
-   symlinks in these paths, `.gitignore`, `.clickthrough/flows.yaml`,
-   `.clickthrough/map.md` or `.clickthrough/project.md`, or tracked private
-   files. Check the index
-   with `git ls-files --` using the paths without trailing slashes. For a
-   manual copy, add only missing entries to `.gitignore`. If the file
-   is absent, apply the tracked-file check in `ct-run` step 1 before
-   creating it, including in sparse checkouts. Verify each path
-   individually with `git check-ignore -q -- <path>`. If any check fails,
-   report the path and reason. Never expose, delete or untrack its contents.
+   Stop on an active run, which is a checkpoint under two hours old in
+   `.clickthrough/runs/ACTIVE`. The exception is an explicit
+   `/ct-run resume` or the user's word that the session ended. Then leave
+   `ACTIVE` as it is, because `ct-run` step 1 takes it over, and go on. Stop
+   on tracked private files and on a symlink at any of these paths, at
+   `.gitignore`, `.clickthrough/flows.yaml`, `.clickthrough/map.md` or
+   `.clickthrough/project.md`. Check the index with `git ls-files --` using
+   the paths without trailing slashes. For a manual copy, add only missing
+   entries to `.gitignore`. If the file is absent, apply the tracked-file
+   check in `ct-run` step 1 before creating it, including in sparse
+   checkouts. Verify each path individually with
+   `git check-ignore -q -- <path>`, exactly as listed above. Without the
+   trailing slash Git does not match a folder that does not exist yet. If
+   any check fails, report the path and reason. Never expose, delete or
+   untrack its contents.
 3. **Identify prerequisites.** Check for a commit with `git rev-parse --verify HEAD`,
    Bash or zsh, `shasum` or `sha256sum`, a listener inspection tool and a YAML
    reader. The Playwright example in `ct-test` needs Node 20.12 or newer.
