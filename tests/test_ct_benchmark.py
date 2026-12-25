@@ -288,10 +288,11 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertIn('The treatment did not execute the procedure.', doc)
         self.assertIn('no comparison is claimed', doc)
         self.assertNotIn('as comparison-ready', doc)
-        # Item 76: the README and changelog must not present the pilot as a comparison either.
-        for name in ('README.md', 'CHANGELOG.md'):
+        # Item 76: the README, the full pack page and the changelog must not present the pilot as a comparison either.
+        for name in ('README.md', 'docs/full-pack.md', 'CHANGELOG.md'):
             text = ' '.join((ROOT / name).read_text().split())
-            self.assertIn('no comparison is claimed', text, name)
+            if name != 'README.md':  # the README does not mention the pilot
+                self.assertIn('no comparison is claimed', text, name)
             for claim in ('comparable benchmark cohort', 'such cohort, a small headless pilot',
                           'shows no measured gain', 'three times the tokens'):
                 self.assertNotIn(claim, text, name)

@@ -275,18 +275,23 @@ class ChangeWatch:
             raise Superseded(dict(moved, paths=paths))
 
 
-def gate(root, accept_suite_command=False):
+def gate(root, accept_suite_command=False, scope='full'):
     """`ct-check.py --json` as it prints by itself. The verdict is copied, never rewritten."""
     report, process = tool_json([str(HERE / 'ct-check.py'), '--json']
-                                + (['--accept-suite-command'] if accept_suite_command else []), root)
+                                + (['--accept-suite-command'] if accept_suite_command else [])
+                                + (['--scope', 'listed'] if scope == 'listed' else []), root)
     if report is None:
         return {'verdict': None, 'exit_code': process.returncode,
                 'errors': [f'ct-check.py printed no JSON report (exit {process.returncode}): '
                            + last_line(process.stderr, 'no output')]}
-    return {'verdict': report.get('verdict'), 'errors': report.get('errors') or [], 'exit_code': process.returncode}
+    return {'verdict': report.get('verdict'), 'errors': report.get('errors') or [], 'exit_code': process.returncode,
+            'scope': scope}
 
 
-def is_ready(verdict):
+def is_ready(verdict, scope='full'):
+    """Whether the verdict is the passing one for the scope asked for; a listed-scope pass never reads as READY."""
+    if scope == 'listed':
+        return isinstance(verdict, str) and verdict.startswith('LISTED FLOWS READY (')
     return isinstance(verdict, str) and (verdict == 'READY' or verdict.startswith('READY ('))
 
 
@@ -310,6 +315,9 @@ def change_check(jobs, known, result, skipped):
         text += f' The release gate was not run: {skipped}.'
     elif result['verdict'] is None:
         text += ' The release gate gave no verdict: see gate.errors.'
+    elif result.get('scope') == 'listed' and is_ready(result['verdict'], 'listed'):
+        text += (' The gate says LISTED FLOWS READY: the flows in flows.yaml passed; application coverage was '
+                 'not checked.')
     elif is_ready(result['verdict']):
         text += ' The release gate says READY.'
     else:
@@ -435,6 +443,9 @@ def main():
     parser.add_argument('--accept-suite-command', action='store_true',
                         help='with --gate: pass --accept-suite-command to ct-check.py, so suite-command passes count '
                              'toward READY (never for a flow with a failure on record or of a bug marked fixed)')
+    parser.add_argument('--scope', choices=('full', 'listed'), default='full',
+                        help='with --gate: pass --scope to ct-check.py; listed judges only the flows in flows.yaml '
+                             '(docs/listed-flows.md)')
     parser.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     parser.add_argument('--environment', required=True, help='non-secret environment/version description')
     parser.add_argument('--jobs', type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)),
@@ -486,6 +497,8 @@ def main():
             raise Usage('--change-interval must be positive')
         if args.accept_suite_command and not args.gate:
             raise Usage('--accept-suite-command needs --gate')
+        if args.scope != 'full' and not args.gate:
+            raise Usage('--scope needs --gate')
         root = Path(args.project).resolve()
         if args.run_id is not None and ('/' in args.run_id or args.run_id in ('', '.', '..')
                                         or not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file()):
@@ -606,9 +619,9 @@ def main():
         extra['watch_running'] = {'pid': watching}
     if args.gate:
         skipped = 'the batch was interrupted' if interrupted else ('ct-parallel hit an error' if error else None)
-        result = None if skipped else gate(root, args.accept_suite_command)
+        result = None if skipped else gate(root, args.accept_suite_command, args.scope)
         extra.update(gate=result, change_check=change_check(jobs, list(flows), result, skipped))
-        if args.require_ready and not (result and is_ready(result['verdict'])):
+        if args.require_ready and not (result and is_ready(result['verdict'], args.scope)):
             code = max(code, 2)
     summary = {'version': 1, 'run_id': args.run_id, 'target': args.target, 'selection': selection, 'jobs': args.jobs,
                'timeout_seconds': args.timeout, 'deadline_seconds': args.deadline, 'deadline_reached': deadline_reached,

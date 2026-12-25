@@ -170,7 +170,19 @@ files Python may load for them instead of the source (docs/runner.md), each
 with its hash (`test_imports`), their combined hash
 (`test_imports_sha256`, kept in the ledger too) and the files whose imports
 cannot be followed (`test_imports_unresolved`). It reads them statically, with
-the same import reading `ct-affected.py` uses; nothing is executed. Only for a
+the same import reading `ct-affected.py` uses; nothing is executed. A relative
+JavaScript or style import is also looked up on disk under each name it may
+mean, so a helper reached through a link, in another letter case on a disk that
+ignores case, or one Git ignores is recorded too. When several of those files
+exist (`made.ts` and a compiled `made.js` that Git ignores), each is recorded.
+Two kinds of ignored files are not: those in an installed or built folder
+(`node_modules/`, `dist/`), and, outside the tests folders, those in a folder an
+import covers as a whole (a glob, a path computed at run time, a folder with a
+`package.json` or without an index file) when Git lists other files there. In a
+file reached through a link, a relative import is looked up beside the link and
+beside the real file, where Node looks, and what is found in either place is
+recorded; when it leads outside the project, the linked file is listed in
+`test_imports_unresolved`. Only for a
 flow with a failure on record: when those files now differ from what any run of
 it on record imported, the change is held like a changed shared helper:
 `CANNOT TELL (test changed since its flow failed, not approved by a person:

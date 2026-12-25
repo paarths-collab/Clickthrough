@@ -72,7 +72,7 @@ NARROWED = {
     "docs/isolation.md": ["hygiene filter, not a secret boundary", "/proc/<ppid>/environ",
                           "Real confinement exists only through macOS `sandbox-exec`"],
     "skills/ct-ai/SKILL.md": ["System-prompt or instruction changes are not traced or checked"],
-    "README.md": ["Mechanical requirements review", "it does not infer unstated requirements",
+    "docs/full-pack.md": ["Mechanical requirements review", "it does not infer unstated requirements",
                   "from framework and dependency signals",
                   "databases and services are identified by the agent, not this tool",
                   "tool calls, memory, handoffs and model messages (not system-prompt or instruction changes)",
@@ -81,9 +81,11 @@ NARROWED = {
 }
 
 # Wordings that claimed more than is built; they must not come back.
+README_OVERSTATED = ["| Rerun affected flows while you edit", "| Gaps and mechanical conflicts between",
+                     "(not a sandbox on Linux)", "lists every trust assumption"]
 OVERSTATED = {
-    "README.md": ["| Rerun affected flows while you edit", "| Gaps and mechanical conflicts between",
-                  "(not a sandbox on Linux)", "lists every trust assumption"],
+    "README.md": README_OVERSTATED,
+    "docs/full-pack.md": README_OVERSTATED,  # the README's tool table moved here
     "docs/release-limits.md": ["`ct-approve.py` flags", "lists, in one place",
                                "silently drops `mcp_tool_use`"],
     "docs/ai-checks.md": ["dropped without a warning, including `mcp_tool_use`"],

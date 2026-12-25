@@ -8,11 +8,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
 # Folders renamed when the product became Clickthrough: (old, new).
@@ -191,9 +193,46 @@ def interrupts_held():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-USAGE = ('usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--with-hook] [--with-mcp] '
-         '[--agents=claude,codex,cursor]')
-FLAGS = ('--with-hook', '--with-mcp')
+SKILL_ROOTS = {
+    'vscode': '.github/skills',
+    'cursor': '.agents/skills',
+    'antigravity': '.agents/skills',
+    'devin': '.devin/skills',
+    'junie': '.junie/skills',
+    'kiro': '.kiro/skills',
+    'zed': '.agents/skills',
+    'visual-studio': '.github/skills',
+    'claude': '.claude/skills',
+    'codex': '.agents/skills',
+    'hermes': '.hermes/skills',
+    'opencode': '.opencode/skills',
+}
+
+
+def skill_destinations(target):
+    if target == 'both':
+        return [SKILL_ROOTS['claude'], SKILL_ROOTS['codex']]
+    return [] if target == 'plugin' else [SKILL_ROOTS[target]]
+
+
+USAGE = ('usage: install.sh TARGET EXISTING_PROJECT [--v1 | --skills-only] [--with-hook] '
+         '[--with-mcp] [--agents=claude,codex,cursor]\n'
+         'Targets: claude, codex, cursor, both, plugin (engine only). With --skills-only: '
+         + ', '.join(SKILL_ROOTS) + ', both')
+FLAGS = ('--with-hook', '--with-mcp', '--v1', '--skills-only')
+# --v1: the lightweight preview install (docs/listed-flows.md). Every script is still installed, because the
+# runner, gate and hook load each other; only these five skills (short versions under v1/skills/) and the
+# listed-scope Stop hook differ.
+V1_SKILLS = ('ct-run', 'ct-flows', 'ct-test', 'ct-ready-check', 'ct-fix')
+# One allowlist for the Markdown edition, independent of the five-skill engine preview.
+MARKDOWN_SKILLS = ('ct-ai', 'ct-cases', 'ct-catalog', 'ct-code', 'ct-discover', 'ct-env', 'ct-evaluate',
+                   'ct-fix', 'ct-flows', 'ct-parallel', 'ct-patterns', 'ct-preflight', 'ct-ready-check',
+                   'ct-repro', 'ct-review', 'ct-run', 'ct-score', 'ct-security', 'ct-setup', 'ct-test')
+MARKDOWN_FILES = tuple(name + '/SKILL.md' for name in MARKDOWN_SKILLS) + ('ct-run/report-template.md',)
+PRIVATE_PATHS = ('.clickthrough/runs/', 'clickthrough-tests/.results/', 'clickthrough-tests/node_modules/',
+                 'clickthrough-tests/.env', '.clickthrough-backups/')
+V1_HOOK_EXAMPLE = 'hooks/claude-code-stop-hook.listed.example.json'
+MIN_PYTHON = (3, 11)
 AGENTS = ('claude', 'codex', 'cursor')
 CLAUDE_MODES = ('claude', 'both', 'plugin')
 SETTINGS = '.claude/settings.json'
@@ -214,6 +253,10 @@ CODEX_TABLE = ('[mcp_servers.clickthrough]\n'
                'args = ["mcp"]\n'
                'startup_timeout_sec = 20\n'
                'tool_timeout_sec = 120\n')
+# Client settings a project shares with other tools: one can hold keys, so one the project had is not offered to Git.
+SHARED_FILES = (SETTINGS, *AGENT_FILES.values())
+PLUGIN_SETTINGS = {'extraKnownMarketplaces': {'clickthrough': {'source': {'source': 'github', 'repo': 'paarths-collab/Clickthrough'}}},
+                   'enabledPlugins': {'clickthrough@clickthrough': True}}   # what install.sh writes in plugin mode
 AGENT_APPROVAL = {
     'claude': 'Claude Code asks each person once to approve a project server: start claude here and approve '
               '"clickthrough" (claude mcp list shows it as pending until then)',
@@ -248,21 +291,74 @@ def main():
     target, destination = positional
     root = Path(destination).resolve()
     pack = Path(__file__).resolve().parent.parent
-    if target not in ('claude', 'codex', 'cursor', 'both', 'plugin') or not root.is_dir():
+    skills_only = '--skills-only' in flags
+    if not root.is_dir() or (target not in ('claude', 'codex', 'cursor', 'both', 'plugin')
+                             and not (skills_only and target in SKILL_ROOTS)):
         raise ValueError(USAGE)
-    if flags and target not in CLAUDE_MODES:
+    if skills_only:
+        others = [f for f in flags if f != '--skills-only'] + (['--agents'] if agent_values else [])
+        if target == 'plugin':
+            raise ValueError('--skills-only copies the Markdown skills into the project; plugin mode copies none. Use claude, '
+                             'codex, cursor or both mode with --skills-only. No files changed')
+        if others:
+            raise ValueError('--skills-only installs the skill files and nothing else, so it cannot be combined with %s. '
+                             'No files changed' % ' or '.join(others))
+    v1 = '--v1' in flags
+    claude_flags = [f for f in flags if f not in ('--v1', '--skills-only')]
+    if claude_flags and target not in CLAUDE_MODES:
         raise ValueError('%s registers something for Claude Code; use it with claude, both or plugin mode. No files changed'
-                         % ' and '.join(flags))
+                         % ' and '.join(claude_flags))
+    if v1 and target == 'plugin':
+        raise ValueError('--v1 copies the five v1 skills into the project; plugin mode copies none. Use claude or both '
+                         'mode with --v1. No files changed')
+    if v1:
+        check_python_for_v1()
     if agents and '--with-mcp' in flags:
         raise ValueError('use --agents or --with-mcp, not both: --agents=claude registers the same server in .mcp.json '
                          'with the clickthrough mcp command. No files changed')
     lock = root / '.ct-install.lock'
     lock_fd = acquire_lock(lock)
     try:
-        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents)
+        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents,
+                v1=v1, skills_only=skills_only)
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
+
+
+def skill_folders(pack, v1=False, skills_only=False):
+    """The skill folders managed by the selected edition."""
+    if skills_only:
+        return [pack / 'v1' / 'skills-only' / name for name in MARKDOWN_SKILLS]
+    if v1:
+        return [pack / 'v1' / 'skills' / name for name in V1_SKILLS]
+    return [skill for skill in (pack / 'skills').iterdir() if skill.is_dir()]
+
+
+def check_python_for_v1(python='python3'):
+    """Refuse a --v1 install, before any change, when the python3 the hook and skills call is too old or lacks PyYAML.
+
+    The default install only warns (it may be run to read the files first); a --v1 install also adds a Stop hook
+    and skills that run `python3 .clickthrough/bin/...`, and with an older python3 those would never run."""
+    probe = ('import sys\nv = sys.version_info\nprint(".".join(map(str, v[:3])))\n'
+             'ok = v >= ' + repr(MIN_PYTHON) + '\ntry:\n import yaml\nexcept Exception:\n print("no-yaml")\n'
+             'sys.exit(0 if ok else 1)')
+    try:
+        run = subprocess.run([python, '-c', probe], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError('--v1 needs python3 (Python %d.%d or newer, with PyYAML) on PATH, and running it failed (%s). '
+                         'No files changed' % (*MIN_PYTHON, exc))
+    lines = run.stdout.split()
+    version = lines[0] if lines else 'of unknown version'
+    if run.returncode != 0:
+        raise ValueError('python3 on PATH is Python %s; Clickthrough --v1 needs Python %d.%d or newer, because the Stop '
+                         'hook and the skills run python3. Put a newer Python first on PATH as python3 (for example '
+                         '`brew install python@3.13`, `uv python install 3.13` or a virtual environment), then rerun. '
+                         'No files changed' % (version, *MIN_PYTHON))
+    if 'no-yaml' in lines:
+        raise ValueError('python3 on PATH (Python %s) has no PyYAML, which the Clickthrough gate needs: run '
+                         "python3 -m pip install 'PyYAML>=6,<7' (in a virtual environment if pip refuses), then rerun. "
+                         'No files changed' % version)
 
 
 def read_json_object(path, name):
@@ -302,12 +398,12 @@ def names_hook_script(handler):
     return any(isinstance(p, str) and 'ct-hook.py' in p for p in parts)
 
 
-def plan_stop_hook(root, pack):
+def plan_stop_hook(root, pack, example=HOOK_EXAMPLE):
     """Project settings with the Clickthrough Stop hook added, or None when it is already there.
 
     The entry is read from the example file, the one source for it. Hook settings shape:
     https://code.claude.com/docs/en/hooks (hooks.<Event>[] groups, each with a hooks[] list)."""
-    entries = json.loads((pack / HOOK_EXAMPLE).read_text(encoding='utf-8'))['hooks']['Stop']
+    entries = json.loads((pack / example).read_text(encoding='utf-8'))['hooks']['Stop']
     data = read_json_object(root / SETTINGS, SETTINGS)
     hooks = data.get('hooks', {})
     if not isinstance(hooks, dict):
@@ -321,6 +417,17 @@ def plan_stop_hook(root, pack):
     hooks['Stop'] = stop + entries
     data['hooks'] = hooks
     return data
+
+
+def listed_hook_present(root):
+    """Whether a Stop hook in the project settings runs ct-hook.py with --scope listed."""
+    try:
+        stop = json.loads((root / SETTINGS).read_text(encoding='utf-8')).get('hooks', {}).get('Stop', [])
+    except (OSError, ValueError, AttributeError):
+        return False
+    handlers = [h for group in stop if isinstance(group, dict) for h in group.get('hooks') or [] if names_hook_script(h)]
+    return any('--scope listed' in str(h.get('command', '')) or '--scope=listed' in str(h.get('command', ''))
+               for h in handlers)
 
 
 def plan_mcp_server(root):
@@ -401,6 +508,39 @@ def plan_codex(root):
     return new_text, None
 
 
+def project_had(folder, pack, name):
+    """Whether the shared client file `name` in `folder` (the project, or an earlier backup of it) holds more than an
+    install writes there. One that cannot be looked at counts, so a person checks the file."""
+    try:
+        os.stat(folder / name)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return not only_installed(folder, pack, name)
+
+
+def only_installed(root, pack, name):
+    """Whether the shared client file `name` in the folder `root` holds nothing but what an install writes there, such
+    as one an earlier install created and nobody has committed yet."""
+    def once(pairs):   # a key given twice would hide its first value
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('duplicate key')
+        return dict(pairs)
+    try:
+        text = (root / name).read_text(encoding='utf-8')
+        if name == AGENT_FILES['codex']:
+            return text == CODEX_TABLE   # as text: a comment can hold a key too
+        data = json.loads(text, object_pairs_hook=once)
+        if name == SETTINGS:
+            hooks = [json.loads((pack / example).read_text(encoding='utf-8')) for example in (HOOK_EXAMPLE, V1_HOOK_EXAMPLE)]
+            return data in [PLUGIN_SETTINGS, *hooks, *({**hook, **PLUGIN_SETTINGS} for hook in hooks)]
+        entries = [AGENT_ENTRIES[agent] for agent in AGENTS if AGENT_FILES[agent] == name]
+        return data in [{'mcpServers': {'clickthrough': entry}} for entry in [*entries, *([MCP_ENTRY] if name == MCP_FILE else [])]]
+    except (OSError, ValueError):
+        return False
+
+
 def migrate_registry_paths(root, registry, renamed):
     """Rewrite old folder paths in flows.yaml under the registry lock runners use.
 
@@ -441,11 +581,76 @@ def migrate_registry_paths(root, registry, renamed):
         return changes
 
 
-def run_transaction(pack, target, root):
+def check_private_paths(root):
+    """Check the Git index and effective ignores before copying even the first backup."""
+    if not any(os.path.lexists(p / '.git') for p in (root, *root.parents)):
+        return  # A plain directory still gets .gitignore for a future git init.
+    # A sparse checkout can omit the tracked file. Creating an empty replacement
+    # would silently discard existing project exclusions when staged.
+    if not (root / '.gitignore').exists():
+        tracked = subprocess.run(['git', '-C', str(root), 'ls-files', '--cached', '-z', '--', '.gitignore'],
+                                 capture_output=True)
+        if tracked.returncode:
+            raise ValueError('Git could not check .gitignore. No files changed')
+        if tracked.stdout:
+            raise ValueError('Tracked .gitignore is missing from the working tree. Include it in your checkout '
+                             'or review its deletion before installing. No files changed')
+    # Supply the planned rules at Git's lowest precedence, so a conflicting project
+    # exception (including one in a nested .gitignore) wins and stops the install.
+    # **/ also covers installing into a subdirectory of a monorepo.
+    with tempfile.NamedTemporaryFile() as excludes:
+        excludes.write(''.join('**/%s\n' % p for p in PRIVATE_PATHS).encode())
+        excludes.flush()
+        git = ['git', '-C', str(root), '-c', 'core.excludesFile=' + excludes.name]
+        files = subprocess.run(git + ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
+                                      *(p.rstrip('/') for p in PRIVATE_PATHS)], capture_output=True)
+        ignored = subprocess.run(git + ['check-ignore', '--no-index', '-z', '--stdin'],
+                                 input='\0'.join(PRIVATE_PATHS).encode() + b'\0', capture_output=True)
+    if files.returncode or ignored.returncode not in (0, 1):
+        raise ValueError('Git could not check private Clickthrough paths. Check the repository and rerun. No files changed')
+    listed = files.stdout.split(b'\0')
+    hidden = set(ignored.stdout.split(b'\0'))
+    visible = [p for p in PRIVATE_PATHS if p.encode() not in hidden or any(
+        f == p.rstrip('/').encode() or f.startswith((p.rstrip('/') + '/').encode()) for f in listed)]
+    if files.stdout or visible:
+        raise ValueError('Git tracks or explicitly unignores private Clickthrough files under %s. '
+                         'Review the index and ignore rules before installing. No files changed' % ', '.join(visible))
+
+
+def protect_backup(root, backup):
+    """Keep backups private even before installation and after a rollback of the root .gitignore."""
+    guard = backup.parent / '.gitignore'
+    if not os.path.lexists(guard):
+        with guard.open('x', encoding='utf-8') as stream:
+            stream.write('*\n')
+    if any(os.path.lexists(p / '.git') for p in (root, *root.parents)):
+        check = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', '--no-index', '--',
+                                backup.relative_to(root).as_posix() + '/'], capture_output=True)
+        if check.returncode:
+            raise ValueError('Git does not ignore the backup directory. Review .clickthrough-backups/.gitignore')
+    elif not guard.is_file() or guard.read_bytes().strip() != b'*':
+        raise ValueError('cannot verify custom backup ignore rules outside Git')
+
+
+def run_transaction(pack, target, root, v1=False, skills_only=False, owned=(), shared=()):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
-    # install.sh copies through this script (put), with the interpreter running it now.
+    with tempfile.NamedTemporaryFile(prefix='ct-install-') as log:
+        record_owned(log.name, owned)
+        return run_script(pack, target, root, v1, skills_only, log.name, shared)
+
+
+def run_script(pack, target, root, v1, skills_only, log, shared=()):
+    # install.sh copies through this script (put), with the interpreter running it now; put adds what it wrote to log.
+    env = {k: v for k, v in os.environ.items() if k not in ('CT_INSTALL_V1', 'CT_INSTALL_SKILLS_ONLY')}
+    env.update(CT_INSTALL_PYTHON=sys.executable, CT_INSTALL_OWNED=log, CT_INSTALL_SHARED='\n'.join(shared))
+    if v1:
+        env['CT_INSTALL_V1'] = '1'
+    if skills_only:
+        env.update(CT_INSTALL_SKILLS_ONLY='1', CT_INSTALL_PRIVATE_PATHS='\n'.join(PRIVATE_PATHS),
+                   CT_INSTALL_SKILL_ROOTS='\n'.join(skill_destinations(target)),
+                   CT_INSTALL_SKILL_FILES='\n'.join(MARKDOWN_FILES))
     process = subprocess.Popen(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'],
-                               start_new_session=True, env={**os.environ, 'CT_INSTALL_PYTHON': sys.executable})
+                               start_new_session=True, env=env)
     try:
         return process.wait()
     except BaseException:
@@ -453,6 +658,96 @@ def run_transaction(pack, target, root):
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
         raise
+
+
+# Files an install creates once and leaves to the project from then on: a later change to one is not the install's.
+KEPT_PATHS = ('.clickthrough/flows.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/bugs.yaml',
+              '.clickthrough/coverage.yaml', 'clickthrough-tests/.gitattributes')
+OUTPUT_PATHS = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', 'clickthrough-tests/.results/')
+
+
+def record_owned(log, names):
+    """Add project-relative names to the list of the files this install wrote or edited."""
+    with open(log, 'a', encoding='utf-8', errors='surrogateescape') as stream:
+        stream.writelines(name + '\n' for name in names)
+
+
+def ignores_case(root):
+    """Whether the project's disk opens a file under a name in another letter case (every install writes .gitignore)."""
+    try:
+        return os.path.samefile(root / '.gitignore', root / '.GITIGNORE')
+    except OSError:
+        return False
+
+
+def commit_list(root, owned, folders=(), shared=()):
+    """(what to give `git add` for this install, the files left out of it for a person to check first). The first are
+    the files it owns that Git holds in no version yet, or in another than the one on disk. Never a file it does not
+    own, one Git ignores or a private one. A folder in `folders` (or one below it) is given as one name when every
+    changed file in it is the install's. The second are the files in `shared` (client settings that were there before
+    the install) that Git does not track. Each is named as Git, or the disk, spells it: on a disk that ignores letter
+    case the install wrote into the project's own .Claude/ or claude.md. Outside Git, where nothing is committed yet,
+    every file there is counts."""
+    fold = str.casefold if ignores_case(root) else str
+    folders = [*folders, *(old for old, _ in RENAMES)]
+    tops = sorted({*owned, *KEPT_PATHS, *folders, *(new for _, new in RENAMES)})
+    owned, kept, shared = ({fold(name) for name in names} for names in (owned, KEPT_PATHS, shared))
+
+    def git(*args):
+        try:
+            out = subprocess.run(['git', '--no-literal-pathspecs', '-C', str(root), *args], capture_output=True)
+        except OSError:   # no git here
+            return None
+        return None if out.returncode else os.fsdecode(out.stdout)
+
+    def listed(*options):
+        # From the top of the repository: below it Git finds no untracked file for a name given with icase alone.
+        prefix = git('rev-parse', '--show-prefix')
+        magic = ':(top,literal%s)%s' % (',icase' if fold is str.casefold else '', (prefix or '').rstrip('\n'))
+        out = git('ls-files', '-z', *options, '--', *(magic + top for top in tops))
+        return None if prefix is None or out is None else {n for n in out.split('\0') if n}
+    new, changed = listed('--others', '--exclude-standard'), listed('--modified')   # a deleted file is modified too
+    if new is None or changed is None:
+        first = {fold(top.split('/')[0]) for top in tops}
+        files = {path for top in os.listdir(root) if fold(top) in first
+                 for path in (root / top, *(root / top).rglob('*')) if path.is_file()}
+        # Without what the rules the install adds to .gitignore keep out once this is a repository.
+        new, changed = {name for name in (path.relative_to(root).as_posix() for path in files)
+                        if not fold(name).startswith(OUTPUT_PATHS)}, set()
+    changed |= new
+    for old, renamed in RENAMES:   # a folder this install, or an earlier one not committed yet, moved to its new name
+        gone = {fold(name) for name in changed if fold(name).startswith(old + '/') and not (root / old).exists()}
+        owned |= gone | {renamed + name[len(old):] for name in gone}
+    left = {name for name in new if fold(name) in shared}
+    # A private file is never the install's, so it also keeps its folder from being given as one name.
+    ours = {name for name in changed - left if not fold(name).startswith(PRIVATE_PATHS)
+            and (fold(name) in owned or (fold(name) in kept and name in new))}
+
+    def start(name, depth):
+        return '/'.join(name.split('/')[:depth])
+
+    def cover(folder):
+        depth = folder.count('/') + 1
+        inside = {name for name in changed if fold(name).startswith(fold(folder) + '/')}
+        if inside <= ours:
+            return {start(name, depth) for name in inside}
+        out = set()
+        for child in {start(name, depth + 1) for name in inside & ours}:
+            out |= {child} if child in ours else cover(child)
+        return out
+    names = {name for name in ours if not fold(name).startswith(tuple(folder + '/' for folder in folders))}
+    return sorted(names.union(*(cover(folder) for folder in folders))), sorted(left)
+
+
+def commit_step(names, left):
+    """The step an install prints about Git, from what commit_list returns."""
+    names, left = (' '.join(shlex.quote(name) for name in part) for part in (names, left))
+    text = ('Review the installed files. If you choose to publish them:\n       git add -- ' + names if names else
+            'Nothing to add: Git already has, or ignores, every %sfile this install wrote.' % ('other ' if left else ''))
+    if left:
+        text += ('\n     Left out: %s (there before this install, and not tracked by Git).\n'
+                 '     Look for keys and passwords in what is left out before you commit it yourself.' % left)
+    return text
 
 
 def rollback(root, backup, paths, existed, migrations):
@@ -487,16 +782,15 @@ def refuse_link(name, why):
                      'then rerun. No files changed' % (name, why))
 
 
-def check_destinations(root, pack, target, rule_files):
+def check_destinations(root, pack, target, rule_files, v1=False, skills_only=False):
     """Refuse, before any change, when a path the install writes has a symlink in it or resolves outside root.
 
     Sweep N03: cp, mkdir -p and >> follow links, so a link at bin/<tool>.py, sandbox/, a skill file or any
     folder above them would make the install overwrite files outside the project."""
-    names = list(WRITTEN_PATHS)
-    trees = list(WRITTEN_TREES)
-    for mode, directory in [('claude', '.claude/skills'), ('codex', '.agents/skills')]:
-        if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            trees.extend('%s/%s' % (directory, skill.name) for skill in (pack / 'skills').iterdir() if skill.is_dir())
+    names = ['.gitignore', '.gitignore.ct-tmp', '.clickthrough-backups/.gitignore'] if skills_only else list(WRITTEN_PATHS)
+    trees = [] if skills_only else list(WRITTEN_TREES)
+    for directory in skill_destinations(target):
+        trees.extend('%s/%s' % (directory, skill.name) for skill in skill_folders(pack, v1, skills_only))
     names.extend(name + '.ct-tmp' for name in rule_files)
     names.extend(trees)
     # A folder from before the rename becomes the new one: its contents are written too.
@@ -527,7 +821,8 @@ def put(project, destination, sources):
     `destination` is relative to `project`. Ending in `/` it is a folder (created as needed) that receives
     each source under its own name, folders recursively and merged like `cp -R`; otherwise it is the one
     file to write. Each file goes to a new temporary file in its folder and is renamed over the old one,
-    which keeps a regular file's mode; a symlink or folder in the way is refused."""
+    which keeps a regular file's mode; a symlink or folder in the way is refused. Returns the names written."""
+    written = []
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     umask = os.umask(0)
     os.umask(umask)
@@ -573,6 +868,7 @@ def put(project, destination, sources):
                 shutil.copyfileobj(stream, target)
                 os.fchmod(target.fileno(), stat.S_IMODE(mode))
             os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            written.append(shown + name)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp, dir_fd=fd)
@@ -622,16 +918,32 @@ def put(project, destination, sources):
                     os.close(fd)
     finally:
         os.close(top)
+    return written
 
 
-def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
-    paths = ['.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
-             '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
+def markdown_sources(pack):
+    """Check the complete pack before writing. Never copy neighboring local files."""
+    folder = pack / 'v1' / 'skills-only'
+    sources = {}
+    for name in MARKDOWN_FILES:
+        path = folder / name
+        if (path.is_symlink() or path.parent.is_symlink() or folder.is_symlink()
+                or folder.parent.is_symlink() or not path.is_file() or not path.stat().st_size):
+            raise ValueError('missing, empty or linked skill file: %s. No files changed' % name)
+        sources[name] = path
+    return sources
+
+
+def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=False, skills_only=False):
+    paths = ['.gitignore'] if skills_only else [
+        '.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
+        '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
     rules = []
-    for mode, directory, rule in [('claude', '.claude/skills', 'CLAUDE.md'), ('codex', '.agents/skills', 'AGENTS.md')]:
-        if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
-            rules.append(rule)
-            paths.extend(str(Path(directory) / skill.name) for skill in (pack / 'skills').iterdir() if skill.is_dir())
+    destinations = skill_destinations(target)
+    for directory in destinations:
+        if not skills_only:
+            rules.append('CLAUDE.md' if directory == SKILL_ROOTS['claude'] else 'AGENTS.md')
+        paths.extend(str(Path(directory) / skill.name) for skill in skill_folders(pack, v1, skills_only))
     if target == 'plugin':
         rules.append('CLAUDE.md')
     if target == 'plugin' or with_hook:
@@ -646,7 +958,10 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
         path = root / name
         if any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
             raise ValueError(f'refusing symlink in managed path: {name}. No files changed')
-    check_destinations(root, pack, target, rule_files)
+    check_destinations(root, pack, target, rule_files, v1, skills_only)
+    if skills_only:
+        sources = markdown_sources(pack)
+        check_private_paths(root)
     for name in rule_files:
         path = root / name
         if not path.exists():
@@ -660,7 +975,7 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
         if not isinstance(data, dict) or any(not isinstance(data.get(k, {}), dict) for k in ('extraKnownMarketplaces', 'enabledPlugins')):
             raise ValueError('plugin settings must contain JSON objects')
     # Checked now, so a settings file the merge cannot handle stops the install before any change.
-    hook_settings = plan_stop_hook(root, pack) if with_hook else None
+    hook_settings = plan_stop_hook(root, pack, V1_HOOK_EXAMPLE if v1 else HOOK_EXAMPLE) if with_hook else None
     mcp_settings = plan_mcp_server(root) if with_mcp else None
     agent_texts, agent_printed = {}, {}
     for agent in agents:
@@ -670,8 +985,12 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
                 agent_printed[agent] = why
         else:
             agent_texts[agent] = plan_json_agent(root, agent)
+    # The client settings the project had before its first install: as they are now, or as an earlier install found them.
+    versions = [root, *(root / '.clickthrough-backups').glob('*')]
+    shared = [name for name in SHARED_FILES if name in paths
+              and any(project_had(folder, pack, name) for folder in versions)]
     migrations = []
-    for old, new in RENAMES:
+    for old, new in ([] if skills_only else RENAMES):
         old_present = (root / old).exists() or (root / old).is_symlink()
         if old_present and ((root / new).exists() or (root / new).is_symlink()):
             raise ValueError(f'both {old}/ and {new}/ exist. {old}/ is from before the rename to Clickthrough and '
@@ -684,13 +1003,16 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
             paths.append(old)
     # Paths in the registry that still name a renamed folder would point at nothing
     # once that folder is moved (now, or by an earlier install).
-    renamed = [(old, new) for old, new in RENAMES if (old, new) in migrations or not (root / old).exists()]
+    renamed = [] if skills_only else [(old, new) for old, new in RENAMES
+                                      if (old, new) in migrations or not (root / old).exists()]
     registry = root / ('.userflow' if ('.userflow', '.clickthrough') in migrations else '.clickthrough') / 'flows.yaml'
     backup = root / '.clickthrough-backups' / uuid.uuid4().hex
     existed = []
     backed_up = False
     try:
         backup.mkdir(parents=True, mode=0o700)
+        if skills_only:
+            protect_backup(root, backup)
         for name in paths:
             src, dst = root / name, backup / name
             if src.exists():
@@ -713,7 +1035,23 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
                 staged.write_text(text, encoding='utf-8')
                 put(str(root), AGENT_FILES[agent], [str(staged)])
                 staged.unlink()
-        if run_transaction(pack, target, root):
+        # What this install writes or edits, for the `git add` it prints; put adds each file install.sh copies.
+        owned = ['.gitignore', *rule_files]
+        owned += [SETTINGS] if SETTINGS in paths else []
+        owned += [MCP_FILE] if with_mcp else []
+        owned += [AGENT_FILES[agent] for agent in agents if agent not in agent_printed]
+        owned += ['.clickthrough/flows.yaml'] if changes else []
+        if skills_only:
+            # Stay inside the rollback boundary. One interpreter handles both clients.
+            for directory in destinations:
+                for name, source in sources.items():
+                    owned += put(str(root), directory + '/' + name, [str(source)])
+                extras = sorted(p.name for p in (root / directory).glob('ct-*')
+                                if p.name not in MARKDOWN_SKILLS and p.is_dir())
+                if extras:
+                    print('skills   -> NOTE: extra skills in %s may be from another install. Left alone '
+                          '(the install never deletes): %s' % (directory, ' '.join(extras)), file=sys.stderr)
+        if run_transaction(pack, target, root, v1, skills_only, owned, [name for name in shared if name in owned]):
             raise ValueError('installer step failed')
     except BaseException as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)
@@ -736,7 +1074,12 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
     if with_hook:
         print('hook     -> ' + ('added the Clickthrough Stop hook to ' if hook_settings is not None
                                 else 'the Clickthrough Stop hook is already in ') + SETTINGS
+              + (' with --scope listed' if v1 and hook_settings is not None else '')
               + ' (docs/hooks.md says how to turn it off)')
+        if v1 and hook_settings is None and not listed_hook_present(root):
+            print('hook     -> WARNING: the Stop hook already in %s runs the full gate, so on a --v1 project it reports '
+                  'errors as "unverified" and never checks the listed flows. Add --scope listed to its ct-hook.py '
+                  'command (docs/listed-flows.md)' % SETTINGS, file=sys.stderr)
     if with_mcp:
         print('mcp      -> ' + ('registered the read-only Clickthrough MCP server in ' if mcp_settings is not None
                                 else 'the Clickthrough MCP server is already in ') + MCP_FILE
@@ -755,15 +1098,24 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=()):
         print('agents   -> every client starts the same server, clickthrough mcp, on this project (docs/one-mcp.md)'
               + ('' if shutil.which('clickthrough') else '. clickthrough is not on PATH here: install the clickthrough package '
                  'where the clients find it on PATH (docs/package.md), or they cannot start the server'))
-    print('Backup of replaced files: ' + str(backup))
+    if any(path.is_file() and path != backup / 'manifest.json' for path in backup.rglob('*')):
+        print('Backup of replaced files: ' + str(backup))
 
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--put']:  # install.sh's copy step: --put PROJECT DESTINATION SOURCE...
         try:
-            put(sys.argv[2], sys.argv[3], sys.argv[4:])
+            names = put(sys.argv[2], sys.argv[3], sys.argv[4:])
+            if os.environ.get('CT_INSTALL_OWNED'):
+                record_owned(os.environ['CT_INSTALL_OWNED'], names)
         except (ValueError, OSError, IndexError) as exc:
             sys.exit('Install error: ' + str(exc))
+        sys.exit(0)
+    if sys.argv[1:2] == ['--commit-step']:  # install.sh's last step: --commit-step PROJECT [FOLDER...]
+        with open(os.environ.get('CT_INSTALL_OWNED') or os.devnull, encoding='utf-8', errors='surrogateescape') as stream:
+            step = commit_step(*commit_list(Path(sys.argv[2]), stream.read().splitlines(), sys.argv[3:],
+                                            os.environ.get('CT_INSTALL_SHARED', '').splitlines()))
+        sys.stdout.buffer.write(os.fsencode(step))
         sys.exit(0)
     signal.signal(signal.SIGTERM, stop)
     try:

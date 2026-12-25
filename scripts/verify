@@ -87,17 +87,23 @@ bad = []
 paths = sorted(glob.glob("skills/*/SKILL.md"))
 if not paths:
     bad.append("no skills/*/SKILL.md files found")
-for path in paths:
+v1 = sorted(glob.glob("v1/skills/*/SKILL.md"))  # the five short skills of install.sh --v1
+if v1 and len(v1) != 5:
+    bad.append(f"v1/skills/ must hold the five v1 skills, found {len(v1)}")
+only = sorted(glob.glob("v1/skills-only/*/SKILL.md"))
+if len(only) != 20 or {p.split("/")[-2] for p in only} != {p.split("/")[-2] for p in paths}:
+    bad.append("v1/skills-only/ must cover all 20 original skill names")
+for path in paths + v1 + only:
     text = open(path, encoding="utf-8").read()
     meta = yaml.safe_load(text.split("---\n")[1])
-    folder = path.split("/")[1]
+    folder = path.split("/")[-2]
     if meta.get("name") != folder or not re.fullmatch(r"[a-z0-9-]{1,64}", folder):
         bad.append(f"{path}: name must equal the folder name")
     if not meta.get("description") or len(meta["description"]) > 1024:
         bad.append(f"{path}: description missing or over 1024 characters")
 if bad:
     raise SystemExit("\n".join(bad))
-print(f"{len(paths)} skills ok")
+print(f"{len(paths)} skills, {len(v1)} v1 skills and {len(only)} skills-only skills ok")
 PY
 }
 

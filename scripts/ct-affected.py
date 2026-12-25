@@ -906,6 +906,10 @@ class ImportGraph:
         # Folders a standard-library module name may be found in ahead of the standard library (imported_files):
         # None reads a name like `json` as any project file of that name, which is safe for selection.
         self.stdlib_roots = None
+        # A set imported_files collects in: the names a relative JavaScript or style import may mean that no listed
+        # file has.
+        self.missing = None
+        self.linked = {}        # imported_files: file reached through a link -> the real file, from the project root
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
         if not read_all:
@@ -954,6 +958,10 @@ class ImportGraph:
         """Read what `path` loads, by its extension; with python=True as Python whatever its name (a test file
         Python runs, such as one without an extension)."""
         self.read.add(path)
+        if self.missing is not None and path.endswith(JS_HOSTS + STYLES):
+            real = os.path.relpath(os.path.realpath(self.project / path), os.path.realpath(self.project))
+            if real != path:
+                self.linked[path] = real
         python = python or path.endswith(".py")
         try:
             large = (self.project / path).is_file() and (self.project / path).stat().st_size > MAX_SOURCE
@@ -1009,8 +1017,14 @@ class ImportGraph:
             self.mark_opaque(path, problem)
         if not path.endswith(JS_CODE):
             self.style_specs(path, *style_block_loads(text))
+        if path in self.linked and folders:
+            real = posixpath.join(posixpath.dirname(self.linked[path]), posixpath.basename(path))
+            folders += [name for folder, other in zip(folders, js_loads(text, real)[1])
+                        for name in self.beside_real(path, folder, other)]
         for folder in folders:
             self.add(self.by_dir, folder, path)
+            if self.missing is not None and folder not in self.dirs:
+                self.missing.add(folder)
         for spec in specs:
             spec = spec.split("?", 1)[0]
             if spec.startswith(("./", "../", "/")) or spec in (".", ".."):
@@ -1042,10 +1056,29 @@ class ImportGraph:
             if not found and not spec.startswith("."):
                 self.bare.append((path, spec))  # a load path or package, as Sass allows
 
+    def beside_real(self, importer, name, other):
+        """[other], what a relative import in a file reached through a link means beside the real file, where Node and
+        the bundlers look, or [] when that is the file `name`, its meaning beside the link. What lies outside the
+        project is not read, so the importer is reported."""
+        top = os.path.realpath(self.project)
+        if os.path.realpath(os.path.join(top, other)) == os.path.realpath(os.path.join(top, name)):
+            return []
+        other = os.path.relpath(os.path.join(top, other), top)
+        if other.split("/")[0] != "..":
+            return [other]
+        if importer not in self.opaque:
+            self.mark_opaque(importer, "is reached through a link and imports a file outside the project, which is not read")
+        return []
+
     def resolve(self, importer, spec, style=False, record_missing=True):
         """Record `importer` against every file `spec` could name; True if any exists."""
-        base = spec.lstrip("/") if spec.startswith("/") else posixpath.join(posixpath.dirname(importer), spec)
-        base = posixpath.normpath(base)
+        bases = [posixpath.normpath(spec.lstrip("/") if spec.startswith("/")
+                                    else posixpath.join(posixpath.dirname(importer), spec))]
+        if importer in self.linked and not spec.startswith("/"):
+            bases += self.beside_real(importer, bases[0], posixpath.join(posixpath.dirname(self.linked[importer]), spec))
+        return any([self.resolve_base(importer, base, style, record_missing) for base in bases])
+
+    def resolve_base(self, importer, base, style, record_missing):
         root, ext = posixpath.splitext(base)
         if style:
             head, name = posixpath.split(base)
@@ -1059,6 +1092,11 @@ class ImportGraph:
         hits = [c for c in candidates if c in self.files]
         for candidate in hits:
             self.add(self.by_path, candidate, importer)
+        if self.missing is not None:
+            # Also beside a listed file: of made.ts and a compiled made.js that Git ignores, Node loads made.js.
+            # A folder of that name is not loaded then: a file goes before it.
+            self.missing.update(c for c in candidates if c not in self.files and c not in self.dirs
+                                and not (hits and c == base and (self.project / c).is_dir()))
         # A folder may be loaded through its package.json (`main`, `exports`) or a bundler's own rules.
         if base in self.dirs and (base + "/package.json" in self.files or not hits):
             self.add(self.by_dir, base, importer)
@@ -1150,19 +1188,22 @@ class ImportGraph:
         return None
 
 
-def imported_files(project, test_file, names=None, modules=None, python=False):
+def imported_files(project, test_file, names=None, modules=None, python=False, missing=None):
     """(sorted project files `test_file` imports, directly or through other files, {file: why what it loads
     cannot be followed}) by the same static reading ImportGraph does for `ct-affected.py`. Nothing is executed.
     With python=True the test file is read as Python whatever its name (one without an extension).
 
     A name that may mean several files (a Python module name, a path without its extension) counts as all of
     them. What a file loads by a computed name, and imports in other languages, are not followed: the files
-    that do so are returned with the reason."""
+    that do so are returned with the reason. The names a relative JavaScript or style import may mean that no listed
+    file has are added to the set `missing`, so the caller can look on disk. In a file reached through a link such an
+    import may mean a file beside the link or beside the real file: it counts as both."""
     project = Path(project)
     graph = ImportGraph(project, set(), lambda path: False, (test_file,), names=names, read_all=False)
     # A project file named like a standard-library module is loaded instead of it only from a folder ahead of
     # the standard library: the test's own folder (a script's) or the project root (`-m`, pytest).
     graph.stdlib_roots = {"", posixpath.dirname(test_file)}
+    graph.missing = missing
     if test_file not in graph.files:
         graph.files.add(test_file)
     graph.read_file(test_file, python=python)

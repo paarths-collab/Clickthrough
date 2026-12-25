@@ -79,7 +79,7 @@ class ResponsiveDemoTests(unittest.TestCase):
         demos = sorted(set(re.findall(r'run: python examples/([\w-]+)/verify_demo\.py', workflow)))
         self.assertIn('responsive', demos)
         word = {3: 'Three', 4: 'Four', 5: 'Five', 6: 'Six'}[len(demos)]
-        self.assertIn(f'| {word} runnable browser demos |', (ROOT / 'README.md').read_text(encoding='utf-8'))
+        self.assertIn(f'| {word} runnable browser demos |', (ROOT / 'docs/full-pack.md').read_text(encoding='utf-8'))
         doc = (ROOT / 'docs/demos.md').read_text(encoding='utf-8')
         self.assertIn(f'{word} synthetic apps', doc)
         self.assertIn(f'runs all {word.lower()} demos', doc)

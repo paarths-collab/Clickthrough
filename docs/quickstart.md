@@ -829,16 +829,19 @@ Output folders must be empty, so reruns never erase earlier evidence.
 `report.html` links screenshots, recordings and traces, so it is not shareable
 as it is. `python3 .clickthrough/bin/ct.py export --from-browser-run
 .clickthrough/runs/check-2 --out .clickthrough/shared/browser-check.md` writes a
-Markdown version from the folder's `summary.json`: status and mode, the note that
-only configured checks ran, and for each journey its status, error, warnings,
-steps and accessibility counts, plus the comparison when there is one. Captures
-are counted as withheld, never named or linked; text typed into the page becomes
-`<entered text>`, the project and home folders `<project>` and `<home>`, and
-credential patterns are masked. It never overwrites a file. Videos are left out
-unless you pass `--include-blurred-video`, and then only those whose timeline
-confirms the blur at every step are copied ([video](video.md)). Review it for personal
-data and unknown secrets before sharing: no pattern-based scanner removes
-everything sensitive. See "Compare reports and share evidence" in [the runner guide](runner.md).
+Markdown version from the folder's `summary.json`: status and mode, the note
+that only configured checks ran, and for each journey its status, steps and
+accessibility counts, plus the comparison when there is one. Captures are
+counted as withheld, never named or linked. Titles, errors, warnings and other
+raw text are left out ([shareable output](shareable-output.md)); `--include-raw`
+puts them in, with text typed into the page as `<entered text>`, the project and
+home folders as `<project>` and `<home>`, and credential patterns masked. It
+never overwrites a file. Videos are left out unless you pass
+`--include-blurred-video`, and then only those whose timeline confirms the blur
+at every step are copied ([video](video.md)). Review it before sharing. A person
+must read the whole copy made with `--include-raw`: masking by pattern is not
+complete.
+See "Compare reports and share evidence" in [the runner guide](runner.md).
 
 ### Exit codes
 

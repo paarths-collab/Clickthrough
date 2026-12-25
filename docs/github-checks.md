@@ -414,7 +414,9 @@ posted on. The script refuses (exit 1, nothing sent) when:
     receipt says the test reached (`test_imports`: a helper kept in
     `.clickthrough/` or `.claude/`, for example, or one a test requires from
     run output such as `clickthrough-tests/.results/` or `test-results/`,
-    which is otherwise skipped below);
+    which is otherwise skipped below). A helper Git ignores counts too, such
+    as a generated client or a compiled `.js` beside its `.ts`: no status is
+    posted until it is committed (`git add -f`) or the test no longer imports it;
   - each flow's trace rules file (`trace_rules: {rules: ...}`), wherever it is
     kept: `ct.py run` hashes and applies it, and the checker reads it again;
   - anything under `clickthrough-tests/` (or `userflow-tests/`), tracked,

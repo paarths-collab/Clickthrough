@@ -19,11 +19,14 @@ import html
 import importlib.util
 import json
 from pathlib import Path
+import random
 import re
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -33,7 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'scripts'))
 import test_ct_lifecycle  # noqa: E402  (its minimal valid READY project, for the dashboard)
-from ct_core import personal_found, redact, redact_document, secret_found, unredacted  # noqa: E402
+from ct_core import document_unredacted, personal_found, redact, redact_document, secret_found, unredacted  # noqa: E402
 
 CT = str(ROOT / 'scripts/ct.py')
 TRACE = str(ROOT / 'scripts/ct-trace.py')
@@ -165,7 +168,81 @@ BYPASSES_3 = [
     ('github key with an underscore tail', 'ghp_' + 'Und3rsc0re' * 2 + '_t4ilplanted', 't4ilplanted'),
     ('password value holding a quote', 'password: abc"qu0tetail', 'qu0tetail'),
 ]
-BYPASSES += BYPASSES_2 + BYPASSES_3
+
+
+def planted(name):
+    """A fake value, joined at run time."""
+    return 'pl' + '4nted' + name
+
+
+# What `ct.py export` still showed: short password names, curl's user option, a possessive in a sentence, and Basic
+# with a value that is not base64 in a header of another name than Authorization.
+BYPASSES_4 = [(name, text.format(planted(leak)), planted(leak)) for name, text, leak in (
+    ('short password name', 'DB_PASS={}', 'dbpass'),
+    ('short password name in quotes', 'export DB_PASS="{} two words"', 'dbpassquoted'),
+    ('short password name in yaml', 'db_pass: {}', 'dbpassyaml'),
+    ('short password name in camel case', 'dbPass={}', 'dbpasscamel'),
+    ('short password name in json text', '{{"DB_PASS": "{}"}}', 'dbpassjson'),
+    ('short password name in escaped json', '{{\\"DB_PASS\\": \\"{}\\"}}', 'dbpassescaped'),
+    ('pwd variable', 'MYSQL_PWD={}', 'mysqlpwd'),
+    ('form field called pass', "-d 'user=ann&pass={}&next=1'", 'formpass'),
+    ('curl user', 'curl -u admin:{} https://api.test/x', 'curlu'),
+    ('curl user in a group of options', 'curl -sSu "admin:{} x" https://api.test/x', 'curlgroup'),
+    ('curl long user option', "curl https://api.test/x --user='admin:{}'", 'curluser'),
+    ('curl proxy user on a continued line', 'curl https://api.test/x \\\n  -U admin:{}', 'curlproxy'),
+    ('curl user in a printed list', '["curl", "-u", "admin:{}"]', 'curllist'),
+    ('possessive password', "the password's {}", 'possessive'),
+    ('possessive with a curly apostrophe', 'the password\u2019s "{}"', 'possessivecurly'),
+    ('basic in another header', 'X-Auth: Basic {}', 'xauth'),
+    ('basic in another header as json text', '{{"X-Auth": "Basic {}"}}', 'xauthjson'),
+    ('basic in a header tuple', "('x-auth', 'Basic {}')", 'xauthtuple'),
+)]
+# The next round: a value that starts like a count or a folder, holds a sign or a quote, or stands behind a longer
+# curl command. {} is the end of the value, so what comes before it in the value must not stop the rule.
+BYPASSES_5 = [(f'{name} {n}', text.format(planted(f'r{n}x')), planted(f'r{n}x')) for n, (name, text) in enumerate((
+    *((f'short name with {start!r}', 'DB_PASS=' + start + '{}') for start in (
+        '7)', '42?', '12:', '9;aB', '3|kQ', '0,Lk', '100%&', '5/6', 'ok(', 'all;', 'on,', '7]', '8}}', '3.', '=', '<b', '42&a=')),
+    *((f'short name in yaml with {start!r}', 'db_pass: ' + start + '{}') for start in ('42?', '7)', '0,', 'ok:', '8;jya=')),
+    *((f'short name in json text with {start!r}', '{{"db_pass": "' + start + '{}"}}') for start in ('42?', '7) ', '3 of 4', ',')),
+    ('short name in quotes after a count', 'DB_PASS="42 {}"'),
+    ('short name in quotes after a sign', "export DB_PASS=';{}'"),
+    ('short name in a form after a count', "-d 'user=ann&pass=42){}&next=1'"),
+    ('mysql pwd like a folder', 'MYSQL_PWD=/{}'),
+    ('db pwd like a home folder', 'DB_PWD=~/{}'),
+    ('db pwd like a folder in json text', '"db_pwd": "/{}"'),
+    ('quote inside a yaml value', 'db_pass: a"{}'),
+    ('shell-escaped apostrophe', "DB_PASS='it'\\''s{}'"),
+    ('escaped quote in a yaml value', 'db_pass: "a\\"{}"'),
+    ('short name with a cut-off quote', 'DB_PASS="two {}'),
+    ('camel case passphrase', 'sshPassphrase={}'),
+    ('number as data', '{{"DB_PASS": 4829{}, "x": 1}}'),
+    ('curl domain user', "curl --ntlm -u 'CORP\\jane:{}' https://app.test/"),
+    ('curl user with a space', 'curl -u "jane doe:{}" https://app.test/'),
+    ('curl after a quoted separator', "curl -H 'A: b ;q=1' -u admin:{} https://app.test/"),
+    ('curl after a quoted pipe', "curl -d '{{\"q\": \"a | b\"}}' -u admin:{} https://app.test/"),
+    ('curl after a body of several lines', "curl -d '{{\n \"a\": 1\n}}' -u admin:{} https://app.test/"),
+    ('curl continued in cmd', 'curl https://app.test/ ^\n  -u admin:{}'),
+    ('curl continued in powershell', 'curl https://app.test/ `\n  -u admin:{}'),
+    ('curl in escaped json text', '"cmd": "curl -H \\"A: b\\" -u admin:{}"'),
+    ('curl user with signs', 'curl -u admin:7)&;|{} https://app.test/'),
+    ('possessive with signs', "the password's 7)&{}"),
+    ('possessive after spaces', "the password's   {}"),
+    ('basic with signs', 'X-Auth: Basic 7)&;{}'),
+    ('basic in another authorization header', 'X-Authorization: Basic {}'),
+    ('basic in a list as go prints it', 'map[X-Auth:[Basic {}]]'),
+    ('curl by its path', '/usr/bin/curl -sS -u admin:{} https://app.test/'),
+    *((f'quote and a sign in {name}', text) for name, text in (
+        ('a yaml value', 'db_pass: k"^{}'), ('a shell value', 'DB_PASS=k"^{}'), ('a curl user', 'curl -u admin:k"^{} https://app.test/'),
+        ('a basic value', 'X-Auth: Basic 7k"^{}'), ('a possessive', 'the password\'s 7k"^{}'),
+        ('a basic value in json text', '{{"X-Auth": "Basic 7k\\"^{}"}}'))),
+    ('curl shell-escaped apostrophe', "curl -u 'admin:ab'\\''{}' https://app.test/"),
+    ('curl apostrophe in double quotes', "curl -u 'admin:ab'\"'\"'{}' https://app.test/"),
+    ('curl password with slashes', 'curl -u admin://{} https://app.test/'),
+    ('curl by its path in a printed list', "['/usr/bin/curl', '--user=admin:{}']"),
+), 1)]
+BYPASSES_5 = [(name, text.replace(leak, '4' * 6), '4829' + '4' * 6) if name.startswith('number as data') else (name, text, leak)
+              for name, text, leak in BYPASSES_5]
+BYPASSES += BYPASSES_2 + BYPASSES_3 + BYPASSES_4 + BYPASSES_5
 SECRETS += BYPASSES
 PERSONAL = [
     ('email', 'contact jane.planted@example.com today', 'jane.planted'),
@@ -216,6 +293,55 @@ KEEP = [
     'ws://localhost:8080?next=/a@b',
     'token_type=bearer&expires_in=3600',
     'max_tokens=500 temperature=0.7',
+    # Ordinary text next to the shapes of BYPASSES_4.
+    'PATH=/usr/bin:/bin',
+    'PWD=/home/ci/app and OLDPWD=/home/ci',
+    'docker run --user node:node app',
+    'use curl -u to sign in, or curl -u USER https://app.test/a:b',
+    'curl -u user:<password> https://app.test/',
+    'curl https://app.test/ && docker run -u node:node app',
+    'python3 -u tests/run.py:12',
+    'tests pass=12 fail=0',
+    'first_pass=true and smoke_pass: ok in 3 s',
+    'PASS: test_login1',
+    'two-pass: render3d',
+    'BYPASS=on COMPASS=north',
+    "the password's length and the token's expiresAt are checked",
+    "the password's 8-character minimum",
+    "the token's SHA-256 digest",
+    'WWW-Authenticate: Basic realm=app',
+    'auth: basic authentication is on',
+    'X-Auth: Basic <credentials>',
+    # Names that only hold the word, results that are not a bare number, and the end of a string in JSON.
+    'author: Basic Books Ltd',
+    'authority: Basic Rights 2024 Foundation',
+    'authenticated: basic plan user',
+    'auth: Basic usage of the API',
+    'auth: basic authentication.',
+    'tests_pass: 12/15',
+    'pass: 3 and first_pass: review the code',
+    'pass=12, fail=0 or pass=12,fail=0 or pass=12&fail=0 in 3 s',
+    'pass=100% then pass=12ms',
+    'if (pass === total) return; pass == 3',
+    'docker run -e DB_PASS= -e DB_USER=ann app',
+    'const renderPass = new RenderPass(); pw = playwright.start(); dbPass: string; PWD=$(pwd)',
+    'db_pass: <your password>',
+    'curl https://app.test/; docker run -u node:node app',
+    'see the curl docs, then run docker run --user 1000:1000 app',
+    "the token's 3600s lifetime and the token's **scopes**",
+]
+# The same with double quotes, which JSON output escapes.
+KEEP_DATA = [
+    '{"pass": "3 of 4", "fail": 0}',
+    '{"pass":"3 of 4","fail":0}',
+    'DB_PASS="" and db_pass: ""',
+    '{"line": "DB_PASS=", "status": "pass"}',
+    '{"line":"export PWD=","status":"pass"}',
+    "{'line': 'the count is pass=', 'status': 'pass'}",
+    '{"health": "curl -f http://localhost:3000/health", "start": "docker run -u node:node img"}',
+    '{"health":"curl -f http://localhost:3000/health","start":"docker run -u node:node img"}',
+    '["curl works", "python3 -u tests/run.py:12 fails"]',
+    '{"author": "Basic Books", "auth": "Basic"}',
 ]
 # Prose the patterns redact on purpose: the word Bearer is followed by its token, an Authorization
 # header's value is a credential whatever it looks like, and an `sk-` name of 16 or more characters is a
@@ -249,7 +375,7 @@ class CoreTest(unittest.TestCase):
                 self.assertNotIn(leak, redact(text, personal=True))
 
     def test_ordinary_text_is_kept(self):
-        for text in KEEP:
+        for text in KEEP + KEEP_DATA:
             with self.subTest(text):
                 self.assertEqual(redact(text, personal=True), text)
                 self.assertFalse(secret_found(text) or personal_found(text), text)
@@ -271,6 +397,130 @@ class CoreTest(unittest.TestCase):
         # Two keys that redact to the same text both stay.
         self.assertEqual(len(redact({'Bearer aaaa1111bbbb': 1, 'Bearer cccc2222dddd': 2})), 2)
 
+    def test_short_password_names_and_curl_users_inside_parsed_json(self):
+        value = planted('parsed')
+        for data, kept in (({'env': {'DB_PASS': value, 'pass': 5, 'PWD': '/home/ci'}},
+                            {'env': {'DB_PASS': '<redacted>', 'pass': 5, 'PWD': '/home/ci'}}),
+                           ({'pass': 'open ' + value, 'first_pass': 'ok'}, {'pass': '<redacted>', 'first_pass': 'ok'}),
+                           ({'name': 'DB_PASS', 'value': value}, {'name': 'DB_PASS', 'value': '<redacted>'}),
+                           ({'X-Auth': 'Basic ' + value}, {'X-Auth': '<redacted>'}),
+                           ({'name': 'X-Auth', 'value': 'Basic ' + value}, {'name': 'X-Auth', 'value': '<redacted>'}),
+                           (['X-Auth', 'Basic ' + value], ['X-Auth', '<redacted>']),
+                           (['/usr/bin/curl', '-sSu', 'admin:' + value, 'https://app.test/a:b'],
+                            ['/usr/bin/curl', '-sSu', 'admin:<redacted>', 'https://app.test/a:b']),
+                           (['curl', '--user=admin:' + value], ['curl', '--user=admin:<redacted>']),
+                           # A number of six or more digits, a list, and a password that starts like a folder.
+                           ({'DB_PASS': int('4829' + '1337'), 'db_pass': [value], 'X-Auth': ['Basic ' + value]},
+                            {'DB_PASS': '<redacted>', 'db_pass': '<redacted>', 'X-Auth': '<redacted>'}),
+                           ({'name': 'DB_PASS', 'value': int('4829' + '1337')}, {'name': 'DB_PASS', 'value': '<redacted>'}),
+                           ({'DB_PWD': '/open' + 'sesame', 'OLDPWD': '~/x'}, {'DB_PWD': '<redacted>', 'OLDPWD': '~/x'}),
+                           ({'DB_PASS': '42 ' + value, 'pass': '3 of 4', 'tests_pass': '12/15'},
+                            {'DB_PASS': '<redacted>', 'pass': '3 of 4', 'tests_pass': '12/15'}),
+                           ({'pass': ['F001', 'F002'], 'fail': [], 'db_pass': [], 'author': 'Basic Books'},) * 2,
+                           (['docker', 'run', '-u', 'node:node'], ['docker', 'run', '-u', 'node:node'])):
+            with self.subTest(data):
+                self.assertEqual(redact(data), kept)
+                self.assertEqual(redact_document(data), kept)
+        argv = ['curl', '-u', 'jane.planted@example.com:' + value]
+        self.assertEqual(redact(argv, personal=True)[2], '<redacted email>:<redacted>')
+        self.assertEqual(redact_document(argv, personal=True)[2], '<redacted>:<redacted>')
+
+    def test_a_password_hidden_in_one_record_leaves_the_next_record_as_it_would_be(self):
+        # Read on into the next record, the value took the name `password` there, and the rest of that password stayed.
+        signs, pick = string.ascii_letters + string.digits + string.punctuation, random.Random(7)
+        words = ['Zq7x"!Hunt' + 'er9kQ', *(''.join(pick.choice(signs) for _ in range(14)) for _ in range(40))]
+        # Not `Basic`: a token is read on into the next record (docs/retention.md, known limits).
+        firsts = ('DB_PASS={}', 'db_pass: {}', "the password's {}", '$ curl https://app.test/ -u admin:{}',
+                  'DB_PASS=', 'export MYSQL_PWD={}')
+        for n, word in enumerate(words):
+            first = firsts[n % len(firsts)].format(planted('first'))
+            for second in (json.dumps({'password': word}), 'password: ' + json.dumps(word), 'password: ' + word,
+                           "password: '" + word.replace("'", "'\\''") + "'", 'ordinary words'):
+                alone = redact_document([{'text': 'ok'}, {'text': second}])[1]
+                self.assertEqual(redact_document([{'text': first}, {'text': second}])[1], alone, (first, second))
+                self.assertEqual(redact_document([first, second])[1], alone['text'], (first, second))
+
+    def test_the_text_rules_only_add_to_what_the_other_rules_hide_in_a_document(self):
+        # The random records that showed it: a value of the new rules took a name that the joined readings look for.
+        for document, word in (
+                ([{'text': 'MYSQL_PWD: "-u passwd: \'\'api_key\'="'}, {'text': '<redacted:' + 'record' + 'rest('},
+                  {'text': 'x'}], 'record' + 'rest'),
+                ({'headers': [{'name': 'passphrase', 'value': '42 token="--user g'}, {'name': 'passwd', 'value': '\n'},
+                              {'name': '--user', 'value': '"J4ov' + 'RObC`'}]}, 'J4ov' + 'RObC')):
+            with self.subTest(document):
+                self.assertNotIn(word, json.dumps(redact_document(document)))
+
+    def test_what_the_text_rules_miss_is_in_the_docs(self):
+        docs = ' '.join((ROOT / 'docs/retention.md').read_text(encoding='utf-8').split())
+        limits = docs[docs.index('### Known limits of masking by pattern'):]
+        for text, words, where in (("the password's open" + "Sesame", 'camel-case word made of letters only', docs),
+                                   ("the password's open" + "sesame", "a plain or camel-case word after \"the password's\"", limits),
+                                   ('DB_PASS=4821', 'only a number of up to five digits', limits),
+                                   ('pass: ' + planted('bare'), 'after a bare `pass: ...`', limits),
+                                   ('DB_PASS_PROD=' + planted('prod'), '`DB_PASS_PROD=...`', limits),
+                                   ('--db-pass ' + planted('option'), '`--db-pass ...`', limits),
+                                   ("curl -u 'admin':'" + planted('apart') + "'", 'when user and password are quoted apart', limits),
+                                   ('X-Auth: Basic hunter', '`Basic` and a short plain word', limits),
+                                   ('DB_PASS=":{' + planted('signs') + '"', 'start' + 's with a few signs', limits)):
+            with self.subTest(text):
+                self.assertEqual(redact(text), text)
+                self.assertIn(words, where)
+
+    def test_the_text_rules_leave_no_rest_of_a_phone_number_or_a_callers_match(self):
+        for text, patterns, rest in (
+                ('user=bob;db_pass=x9y8z7;phone: 415 555 ' + '2671', (), '2671'),
+                ('DB_PASS=x9y8z7,tel: 415555' + '2671 next', (), '2671'),
+                ('curl -u bob:+44 20 7946 ' + '0958 https://app.test/', (), '0958'),
+                ('db_pass: +1(415) 555-' + '2671', (), '2671'),
+                ('customer\u00a0db_pass=x9y8z7;order\u00a0' + '4411 end', (r'order \d+',), '4411'),
+                ('DB_PASS=abc123\u00a0' + 'second', (r'abc123 \w+',), 'second')):
+            for made in (redact(text, (), patterns, True), redact_document([text], (), patterns, True)[0]):
+                self.assertNotIn(rest, made)
+        self.assertEqual(redact(['curl', '-b', 'Cookie', '--user=session=abc:x'])[3], '<redacted>')
+        self.assertEqual(redact(['curl', '-u', 'alice:q1w2e3'], (), (r'alice:\w+',))[2], '<redacted>')
+
+    def test_a_value_whose_start_another_rule_masked_goes_whole(self):
+        for text, patterns in (('DB_PASS=Zq7@host.com#' + 'tail9 end', ()), ('DB_PASS=corp-' + 'tail9', ('corp',)),
+                               ('curl -u bob:corp-' + 'tail9 https://app.test/', ('corp',)), ('X-Auth: Basic corp-' + 'tail9', ('corp',)),
+                               ("the password's Zq7@host.com!" + 'tail9', ())):
+            for made in (redact(text, (), patterns, True), redact_document([text], (), patterns, True)[0]):
+                self.assertNotIn('tail9', made)
+
+    def test_nothing_is_found_in_what_was_redacted(self):
+        for text in ("the password's Authorization=" + planted('left1'), "the password's 'pw'=\"--password:" + planted('left2')):
+            self.assertFalse(unredacted(redact(text)), redact(text))
+
+    def test_a_token_before_a_password_with_a_quote_is_a_documented_limit(self):
+        tail = '!Hunt' + 'er9kQ'
+        records = redact_document([{'text': 'X-Auth: Basic ' + planted('first')}, {'text': 'password: "Zq7x\\"' + tail + '"'}])
+        self.assertIn(tail, records[1]['text'])
+        docs = ' '.join((ROOT / 'docs/retention.md').read_text(encoding='utf-8').split())
+        self.assertIn('the token is read on into the next record', docs)
+
+    def test_a_long_argument_does_not_hide_the_curl_user_option(self):
+        value = planted('longbody')
+        for body in ('x' * 1100, '{"q": "a | b; c && d"}' * 200):
+            command = "curl -d '" + body + "' -u admin:"
+            self.assertEqual(redact(command + value + ' https://app.test/'), command + '<redacted> https://app.test/')
+
+    def test_two_records_do_not_read_as_one_command_or_assignment(self):
+        for records in (['curl https://app.test/ ok', 'docker run -u node:node app'],
+                        ['curl works', 'python3 -u tests/run.py:12 fails'], ['DB_PASS=', 'status ok'], ['pass=12', 'second run'],
+                        ['export PWD=', 'pass'], ['the count is pass=', '12 of 15']):
+            for document in (records, [{'text': text} for text in records]):
+                self.assertEqual(redact_document(document), document)
+                self.assertFalse(document_unredacted(document))
+
+    def test_the_text_rules_read_a_long_text_in_linear_time(self):
+        spaces, word = ' ' * 100000, 'a' * 100000
+        for text in ('curl ' * 40000, 'curl -u ' * 25000, 'curl x \\\n' * 20000, "curl -d 'x " * 9000, '"curl", "a", ' * 8000,
+                     "the password's" + spaces + 'x', "the password's " + word, "password's " * 9000, 'X-Auth: Basic ' + word,
+                     'auth-' * 20000, 'pass="' * 16000, 'DB_PASS=' + '\\' * 100000, 'a_pass_' * 14000):
+            with self.subTest(text[:30]):
+                started = time.monotonic()
+                redact(text)
+                self.assertLess(time.monotonic() - started, 10)
+
     def test_text_without_a_match_is_returned_unchanged(self):
         for text in ('zero\u200bwidth and \x1b[31mcolour\x1b[0m', 'no\u00a0break'):
             self.assertEqual(redact(text, personal=True), text)
@@ -283,8 +533,22 @@ class CoreTest(unittest.TestCase):
 
 class ExportTest(unittest.TestCase):
     def export(self, root, *args):
-        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', '--include-raw', *args], cwd=root, text=True,
                               capture_output=True, timeout=60)
+
+    def test_ordinary_json_is_exported_as_it_is(self):
+        # Read over the strings, two fields looked like one curl command or one assignment, and the export was refused.
+        scripts = {'scripts': {'health': 'curl -f http://localhost:3000/health', 'start': 'docker run -u node:node img'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'package.json').write_text(json.dumps(scripts))
+            records = [scripts['scripts'], {'line': 'DB_PASS=', 'status': 'pass'}, {'line': 'export PWD=', 'status': 'pass'},
+                       {'line': 'the count is pass=', 'status': 'pass'}, {'notes': ['curl works', 'python3 -u tests/run.py:12 fails']}]
+            (Path(tmp) / 'log.jsonl').write_text(''.join(json.dumps(record) + '\n' for record in records))
+            for name in ('package.json', 'log.jsonl'):
+                out = self.export(tmp, name, '--out', 'o-' + name)
+                self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads((Path(tmp) / 'o-package.json').read_text()), scripts)
+            self.assertEqual([json.loads(line) for line in (Path(tmp) / 'o-log.jsonl').read_text().splitlines()], records)
 
     def test_file_export_removes_every_sentinel_and_keeps_ordinary_text(self):
         texts = [t for _, t, _ in CORPUS] + KEEP
@@ -429,7 +693,7 @@ class ReviewPacketTest(unittest.TestCase):
         # The packet's stricter pass takes any Cookie value and any value of a name holding 'token', so
         # those lines go.
         strict_takes = ('Cookie: banner shown', 'token_type=bearer&expires_in=3600', 'max_tokens=500 temperature=0.7')
-        for text in [t for t in KEEP if t not in strict_takes]:
+        for text in [t for t in KEEP + KEEP_DATA if t not in strict_takes]:
             with self.subTest(text):
                 self.assertEqual(CR.scrub_text(text, '.log'), text)
 
@@ -588,7 +852,7 @@ class SplitTextTest(unittest.TestCase):
     terminal output events, a header and its value as two list items."""
 
     def export(self, root, *args):
-        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', '--include-raw', *args], cwd=root, text=True,
                               capture_output=True, timeout=60)
 
     def test_private_key_one_line_per_json_value_is_exported_redacted(self):
@@ -717,7 +981,7 @@ class Round3Test(unittest.TestCase):
                                                                for p in parts))
                     (Path(tmp) / 'c.json').write_text(json.dumps({'stdout_lines': parts, 'rc': 0}))
                     for name in ('c.jsonl', 'c.json'):
-                        out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--out', 'o-' + name],
+                        out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--include-raw', '--out', 'o-' + name],
                                              cwd=tmp, text=True, capture_output=True, timeout=60)
                         self.assertEqual(out.returncode, 0, out.stderr)
                         made['export ' + name] = (Path(tmp) / ('o-' + name)).read_text()

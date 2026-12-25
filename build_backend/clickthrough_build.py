@@ -4,7 +4,7 @@ It needs nothing downloaded, so `pip wheel .`, `uv build` and `python3 -m build`
 metadata is the current core metadata (2.4, with an SPDX License-Expression) whatever setuptools is around.
 
 The wheel holds the `clickthrough` command (src/clickthrough/) and, under clickthrough/pack/, the files
-install.sh installs from, laid out as in this repository: install.sh, scripts/, skills/, templates/,
+install.sh installs from, laid out as in this repository: install.sh, scripts/, skills/, v1/, templates/,
 hooks/, sandbox/, integrations/, the two docs install.sh copies and the licenses. Tests, evals, the
 experiment and the sample apps are never shipped. In a git checkout only files git tracks (committed or
 added to the index) are shipped: an untracked file, ignored or not (a private .env or a scratch file left in
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # Folders and files of the pack, relative to the repository root, shipped under clickthrough/pack/.
-PACK_TREES = ('scripts', 'skills', 'templates', 'hooks', 'sandbox', 'integrations')
+PACK_TREES = ('scripts', 'skills', 'templates', 'hooks', 'sandbox', 'integrations', 'v1')
 PACK_FILES = ('install.sh', 'LICENSE', 'docs/runner.md', 'docs/service-doubles.md')
 # Files only the source distribution carries (with src/ and build_backend/), so it can build the wheel again.
 SDIST_FILES = ('pyproject.toml', 'README.md', 'CHANGELOG.md', 'docs/package.md')

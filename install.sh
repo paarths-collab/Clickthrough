@@ -9,6 +9,15 @@
 #                                         the clickthrough plugin (see the note below)
 #
 # Options, after the project path (--with-hook and --with-mcp: claude, both and plugin modes only):
+#   --skills-only (12 clients, see docs/skills-only-integrations.md) all 20 v1 skills as Markdown files and
+#                 nothing else (v1/skills-only/): no scripts, rules, hook or MCP entry,
+#                 and no Python version check. .gitignore gets the run folder, the
+#                 tests' .results/, node_modules/ and .env, and .clickthrough-backups/.
+#                 Cannot be combined with plugin mode, --v1, --with-hook, --with-mcp or --agents
+#   --v1          (claude, codex, cursor, both) the lightweight preview: only the five v1
+#                 skills (ct-run, ct-flows, ct-test, ct-ready-check, ct-fix), whose gate
+#                 judges the listed flows (docs/listed-flows.md); every script is still
+#                 installed. Refused unless python3 is 3.11+ with PyYAML
 #   --with-hook   add the Clickthrough Stop hook to the project's .claude/settings.json
 #                 (docs/hooks.md); without it no Claude Code settings are touched
 #   --with-mcp    register the read-only MCP server in the project's .mcp.json
@@ -32,7 +41,7 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"
@@ -40,7 +49,9 @@ fi
 [ $# -eq 3 ] && [ "$3" = "--transaction" ] || usage
 set -- "$1" "$2"
 target="$1"
-case "$target" in claude|codex|cursor|both|plugin) ;; *) usage ;; esac
+if [ "${CT_INSTALL_SKILLS_ONLY:-}" != 1 ]; then
+  case "$target" in claude|codex|cursor|both|plugin) ;; *) usage ;; esac
+fi
 if [ ! -d "$2" ]; then
   echo "Project folder not found: $2" >&2
   exit 1
@@ -48,12 +59,13 @@ fi
 
 pack="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 project="$(cd "$2" && pwd)"
-touched=""   # paths to commit, printed at the end
-touch_path() { case " $touched " in *" $1 "*) ;; *) touched="$touched $1" ;; esac; }
 # put DESTINATION SOURCE...: copy into the project without following a symlink (sweep N03). DESTINATION is
 # relative to the project; ending in / it is a folder that gets each source by name (folders merged, as
 # cp -R), otherwise the one file to write. Each file is written to a temporary file and renamed into place.
 put() { "${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --put "$project" "$@"; }
+# commit_step [FOLDER...]: the step that says what to commit, from what Git has now (commit_step in ct-install.py): also
+# after a second install, before the first was committed. A FOLDER is named whole when only this install changed it.
+commit_step() { "${CT_INSTALL_PYTHON:-python3}" "$pack/scripts/ct-install.py" --commit-step "$project" "$@"; }
 
 # Many repos ignore all of .claude/ or .agents/. Then the files we add
 # never reach git, and cloud sessions never see them. Re-include only what
@@ -81,7 +93,6 @@ keep_tracked() { # $1 = folder (.claude or .agents), $2 = path inside it to keep
     echo "ignore   -> WARNING: $dir/$keep is still git-ignored by another rule; add it with git add -f" >&2
   else
     echo "ignore   -> .gitignore hid $dir/; now it keeps $dir/$keep and still ignores the rest"
-    touch_path .gitignore
   fi
 }
 
@@ -98,7 +109,6 @@ keep_tools() {
       if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
       printf '!.clickthrough/%s/\n' "$folder" >> "$ignore"
       echo "ignore   -> a git ignore rule hid .clickthrough/$folder/; .gitignore now keeps it"
-      touch_path .gitignore
     done
   fi
   # Only what was installed above: runs/ and proof/ are private, and ignored on purpose.
@@ -111,20 +121,82 @@ keep_tools() {
   fi
 }
 
+# An ignored parent must be re-included for Git to descend into it. Keep all
+# of its children ignored except the specific directories and files we ship.
+local_skills_only=0
+keep_skill_files() {
+  local dir="$1" ignore="$project/.gitignore" hidden path
+  shift
+  git -C "$project" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  if hidden=$(git -C "$project" check-ignore --no-index -- "$dir" "$dir/skills" "$@"); then
+    # A previously hidden .gitignore can expose settings or hide managed
+    # files when we reopen a parent. Preserve the user's rules in that case.
+    for path in "$dir" "$dir/skills" "$@"; do
+      if [ -d "$project/$path" ] && { [ -e "$project/$path/.gitignore" ] || [ -L "$project/$path/.gitignore" ]; }; then
+        echo "ignore   -> WARNING: nested .gitignore in $path/. Keeping the local install and existing skill ignore rules. Review them before sharing." >&2
+        local_skills_only=1
+        return 0
+      fi
+    done
+    if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
+    {
+      printf '# Clickthrough skills\n'
+      while IFS= read -r path; do
+        if [ -d "$project/$path" ]; then
+          printf '!/%s/\n/%s/*\n' "$path" "$path"
+        else
+          printf '!/%s\n' "$path"
+        fi
+      done <<< "$hidden"
+    } >> "$ignore"
+    if git -C "$project" check-ignore --no-index -- "$@" >/dev/null; then
+      echo "ignore   -> Git still hides Clickthrough files in $dir/ after adding exceptions" >&2
+      return 1
+    elif [ "$?" -ne 1 ]; then
+      return 1
+    fi
+    echo "ignore   -> .gitignore hid $dir/ skill files; added exceptions for the Clickthrough files only"
+  elif [ "$?" -ne 1 ]; then
+    return 1
+  fi
+}
+
 install_skills() { # $1 = skills folder inside the project
   local dest="$project/$1"
   # Each skill folder is merged into $1/<skill>/, as cp -R would.
-  put "$1/" "$pack"/skills/*/
-  echo "skills   -> $1/ ($(ls "$pack/skills" | tr '\n' ' '))"
+  if [ "${CT_INSTALL_SKILLS_ONLY:-}" = 1 ]; then
+    local file
+    local -a managed=()
+    # ct-install.py already copied the allowlisted files inside its transaction.
+    while IFS= read -r file; do
+      if [[ "$file" == */SKILL.md ]]; then managed+=("$1/${file%/*}"); fi
+      managed+=("$1/$file")
+    done <<< "$CT_INSTALL_SKILL_FILES"
+    keep_skill_files "${1%%/*}" "${managed[@]}"
+    echo "skills   -> $1/ (20 Markdown skills and one report template)"
+  elif [ "${CT_INSTALL_V1:-}" = 1 ]; then
+    put "$1/" "$pack"/v1/skills/ct-run/ "$pack"/v1/skills/ct-flows/ "$pack"/v1/skills/ct-test/ "$pack"/v1/skills/ct-ready-check/ "$pack"/v1/skills/ct-fix/
+    echo "skills   -> $1/ (v1: ct-run ct-flows ct-test ct-ready-check ct-fix)"
+    others=$(cd "$dest" && ls -d ct-*/ 2>/dev/null | grep -vxE 'ct-(run|flows|test|ready-check|fix)/' | tr '\n' ' ' || true)
+    if [ -n "$others" ]; then
+      echo "skills   -> NOTE: skills from a full install are still in $1/: $others- they were left as they are (the install never deletes)" >&2
+    fi
+  else
+    put "$1/" "$pack"/skills/*/
+    echo "skills   -> $1/ ($(ls "$pack/skills" | tr '\n' ' '))"
+  fi
   # Skills from before the rename (uf-*) would load next to the ct-* ones.
   old=$(cd "$dest" && ls -d uf-*/ 2>/dev/null | tr '\n' ' ' || true)
   if [ -n "$old" ]; then
     echo "skills   -> WARNING: old skills from before the rename are still in $1/: $old- delete them so they do not load twice" >&2
   fi
-  touch_path "$1"
-  keep_tracked "${1%%/*}" "skills/"
+  if [ "${CT_INSTALL_SKILLS_ONLY:-}" != 1 ]; then
+    keep_tracked "${1%%/*}" "skills/"
+  fi
 }
 
+snippet="$pack/templates/rules-snippet.md"
+if [ "${CT_INSTALL_V1:-}" = 1 ]; then snippet="$pack/v1/rules-snippet.md"; fi
 add_rules() { # $1 = instructions file inside the project
   local name="$1" rel
   if [ -L "$project/$1" ]; then
@@ -142,7 +214,7 @@ add_rules() { # $1 = instructions file inside the project
     # everything outside the markers exactly as it is.
     local tmp="$file.ct-tmp"
     rm -f "$tmp"
-    (set -C; awk -v snippet="$pack/templates/rules-snippet.md" '
+    (set -C; awk -v snippet="$snippet" '
       /<!-- (clickthrough|user-flow-qa):start -->/ { while ((getline line < snippet) > 0) print line; skip = 1; next }
       /<!-- (clickthrough|user-flow-qa):end -->/ { skip = 0; next }
       !skip { print }
@@ -153,19 +225,28 @@ add_rules() { # $1 = instructions file inside the project
     else
       mv "$tmp" "$file"
       echo "rules    -> updated the Clickthrough block in $name"
-      touch_path "$1"
     fi
     return
   fi
   if [ -s "$file" ]; then printf '\n' >> "$file"; fi
-  cat "$pack/templates/rules-snippet.md" >> "$file"
+  cat "$snippet" >> "$file"
   echo "rules    -> appended to $name"
-  touch_path "$1"
+}
+
+skills_only=0
+[ "${CT_INSTALL_SKILLS_ONLY:-}" = 1 ] && skills_only=1
+# --skills-only leaves a rules block from another install as it is, and says so.
+note_rules() { # $1 = instructions file inside the project
+  if [ -f "$project/$1" ] && grep -qE '(clickthrough|user-flow-qa):start' "$project/$1"; then
+    echo "rules    -> NOTE: $1 holds a Clickthrough rules block from another install, left alone (the install never deletes); it still tells agents to use the engine's gate, so remove the block to use skills only" >&2
+  fi
 }
 
 if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
-  install_skills ".claude/skills"
-  add_rules "CLAUDE.md"
+  if [ "$skills_only" != 1 ]; then
+    install_skills ".claude/skills"
+    add_rules "CLAUDE.md"
+  fi
   # The plugin's skills would load next to the copied ones, possibly at another version.
   for settings in .claude/settings.json .claude/settings.local.json; do
     if [ -f "$project/$settings" ] && grep -qE '"clickthrough@clickthrough"[[:space:]]*:[[:space:]]*true' "$project/$settings"; then
@@ -174,8 +255,66 @@ if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
   done
 fi
 if [ "$target" = "codex" ] || [ "$target" = "cursor" ] || [ "$target" = "both" ]; then
-  install_skills ".agents/skills"
-  add_rules "AGENTS.md"
+  if [ "$skills_only" != 1 ]; then
+    install_skills ".agents/skills"
+    add_rules "AGENTS.md"
+  fi
+fi
+
+if [ "$skills_only" = 1 ]; then
+  while IFS= read -r directory; do
+    case "$directory" in
+      .claude/skills|.agents/skills|.github/skills|.devin/skills|.junie/skills|.kiro/skills|.hermes/skills|.opencode/skills)
+        install_skills "$directory" ;;
+      *) usage ;;
+    esac
+  done <<< "$CT_INSTALL_SKILL_ROOTS"
+  note_rules "CLAUDE.md"
+  note_rules "AGENTS.md"
+  if [ "$target" = hermes ]; then
+    echo "Hermes only loads project skills in trusted repositories. Review the project before enabling trust."
+  fi
+  if [ -d "$project/.clickthrough/bin" ]; then
+    echo "folder   -> NOTE: .clickthrough/bin/ is from another install and was left alone (the install never deletes)" >&2
+  fi
+  for settings in .claude/settings.json .claude/settings.local.json; do
+    if [ -f "$project/$settings" ] && grep -q 'ct-hook\.py' "$project/$settings"; then
+      echo "hook     -> NOTE: $settings runs the Clickthrough Stop hook from another install, left alone (the install never deletes); remove it to use skills only" >&2
+    fi
+  done
+  ignore="$project/.gitignore"
+  # Run evidence can hold screens with personal data and what the tests typed; clickthrough-tests/.env holds the
+  # test accounts the user writes; every install keeps a backup in .clickthrough-backups/.
+  # A line may end in CRLF, so match it with or without the CR.
+  while IFS= read -r line; do
+    if [ -f "$ignore" ] && grep -qxF -e "$line" -e "$line"$'\r' "$ignore"; then
+      echo "ignore   -> .gitignore already has $line"
+    else
+      if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
+      printf '# Clickthrough\n%s\n' "$line" >> "$ignore"
+      echo "ignore   -> added $line to .gitignore"
+    fi
+  done <<< "$CT_INSTALL_PRIVATE_PATHS"
+  if [ "$local_skills_only" = 1 ]; then
+    echo "Installed 20 skills locally. Some files remain ignored. Review the nested rules before sharing the skills."
+    echo "Open a new session in this project and ask to use ct-run."
+    exit 0
+  fi
+  commit=$(commit_step)
+  cat <<EOF
+
+Installed 20 skills (skills only: no scripts, hooks or rules). Next:
+  1. $commit
+     Sessions only see what is on the branch they start from: merge it
+     into your default branch (or start sessions on this branch).
+  2. Open a NEW session. Select ct-run or ask "Use ct-run."
+     Say what to test, for example: /ct-run test that a new user can sign up
+     It asks follow-up questions and maps your code first. Use ct-run auto
+     to run without questions, or ct-run review to approve the list first.
+
+Nothing enforces these steps: the skills ask the agent to keep evidence and to report what it could not verify.
+EOF
+  exit 0
 fi
 
 enable_plugin() { # project settings that make Claude Code load the plugin
@@ -221,7 +360,6 @@ PY
 
 if [ "$target" = "plugin" ]; then
   enable_plugin
-  touch_path .claude/settings.json
   keep_tracked .claude settings.json
   add_rules "CLAUDE.md"
   cat <<'NOTE'
@@ -246,8 +384,6 @@ for pair in .userflow:.clickthrough userflow-tests:clickthrough-tests; do
   if [ -d "$project/$old" ] && [ ! -e "$project/$new" ]; then
     mv "$project/$old" "$project/$new"
     echo "moved    -> $old/ to $new/"
-    touch_path "$old"
-    touch_path "$new"
   fi
 done
 
@@ -259,7 +395,7 @@ put .clickthrough/templates/ "$pack/docs/runner.md" "$pack/docs/service-doubles.
 put .clickthrough/bin/ "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct_traffic.py" "$pack/scripts/ct-api.py" "$pack/scripts/ct-double.py"
 put .clickthrough/bin/ "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct_mcp_extra.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct-live.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py"
 put .clickthrough/bin/ "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$pack/scripts/ct_compare.py" "$pack/scripts/ct-import-session.py"
-put .clickthrough/bin/ "$pack/scripts/ct_isolate.py"
+put .clickthrough/bin/ "$pack/scripts/ct_isolate.py" "$pack/scripts/ct_build.py"
 put .clickthrough/bin/ "$pack/scripts/ct_graph.py" "$pack/scripts/ct_graph_query.py" "$pack/scripts/ct-graph.py" \
     "$pack/scripts/ct_graph_diagnose.py" "$pack/scripts/ct_graph_memory.py" "$pack/scripts/ct_graph_view.py"
 put .clickthrough/bin/vendor/ "$pack"/scripts/vendor/*
@@ -278,7 +414,6 @@ put .clickthrough/bin/ "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py"
 chmod +x "$ct/bin/ct-budget.py" "$ct/bin/ct-risk.py" "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-api.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-agent-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py" "$ct/bin/ct-github-app.py" "$ct/bin/ct-watch.py" "$ct/bin/ct-live.py"
 chmod +x "$ct/bin/ct-requirements.py" "$ct/bin/ct-complaint.py" "$ct/bin/ct-import-session.py" "$ct/bin/ct-graph.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
-touch_path .clickthrough
 
 for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do
   if [ -f "$ct/$keep" ]; then
@@ -300,7 +435,6 @@ for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complain
     if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
     printf '# Clickthrough\n%s\n' "$line" >> "$ignore"
     echo "ignore   -> added $line to .gitignore"
-    touch_path .gitignore
   fi
 done
 keep_tools
@@ -340,19 +474,23 @@ if ! found=$(python_ok python3); then
   fi
 fi
 
+ask="Is this project ready for real users? Use ct-run."
+if [ "${CT_INSTALL_V1:-}" = 1 ]; then
+  ask="Check that the user journeys I care about work. Use ct-run."
+fi
+commit=$(commit_step .claude/skills .agents/skills .clickthrough clickthrough-tests)
 cat <<EOF
 
-Installed. Next:
+Installed.$( [ "${CT_INSTALL_V1:-}" = 1 ] && printf ' (v1 preview: five skills; the gate judges the flows you list, not the whole app: docs/listed-flows.md)' ) Next:
   1. Check the runner can start (needs Python 3.11+ and PyYAML):
        $py .clickthrough/bin/ct.py doctor
      It exits 0 on a fresh install and names the next step in next_action.
-  2. Review the installed files. If you choose to publish them:
-       git add$touched
+  2. $commit
      Sessions only see what is on the branch they start from: merge it
      into your default branch (or start sessions on this branch).
   3. Open a NEW session (skills load when a session starts), one that did
      not build the product, and ask:
-       "Is this project ready for real users? Use ct-run."
+       "$ask"
      Add "auto" to run without stopping for your review.
 
 From now on, building sessions run ct-ready-check before saying "done".

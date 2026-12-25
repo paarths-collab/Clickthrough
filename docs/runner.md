@@ -45,11 +45,14 @@ python3 .clickthrough/bin/ct.py recheck
 ```
 
 `doctor` is the first-run check. It needs only Python, so it still answers
-when PyYAML or the install is missing. It prints JSON with a `checks` list,
+when PyYAML or the install is missing. Under a Python older than 3.11 every
+`ct.py` command, `doctor` included, prints one sentence that names the version
+it needs and exits 2. Otherwise `doctor` prints JSON with a `checks` list,
 each entry `{id, ok, required, detail, fix}`, where `fix` is the command or
 sentence that puts a failing check right:
 
-- Required, exit 1 when one fails: `python` (3.11 or newer), `pyyaml`,
+- Required, exit 1 when one fails: `python` (the version in use; it always
+  passes here, because an older Python stops earlier with exit 2), `pyyaml`,
   `install` (the tools, the guide and the rules block in `CLAUDE.md` or
   `AGENTS.md`), `gitignore` (every line the installer adds to `.gitignore` is
   ignored by git: the run, proof and complaints folders, the install backups
@@ -489,6 +492,12 @@ does not prove any of the following, and the gate accepts them as limits:
 
 - a fully consistent forged receipt: one written by hand so that every field,
   hash and file agrees;
+- which build answered the test, unless `run.build` is declared: the product
+  fingerprint is the checkout's, and an app started from an older build (a
+  release image, a container that was not rebuilt, a dev server that did not
+  reload) answers with old code. With `run.build`, `ct.py run` checks that a
+  build of this exact source answers before and after the test
+  ([build provenance](build-provenance.md));
 - which executable a program name resolves to: a `python3` or `pytest` earlier
   on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
   trusted by name and is not hashed (`npx` may also download a runner);
@@ -1021,8 +1030,8 @@ runners, so read each tool's row.
 | `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
 | `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
 | `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
-| `ct.py export` | done | bad input or refused | PyYAML missing | |
-| `ct.py doctor` | every required check passed | a required check failed | | |
+| `ct.py export` | done | bad input or refused | PyYAML missing, or a `--redact-pattern` that is not a valid regular expression | |
+| `ct.py doctor` | every required check passed | a required check failed | Python is older than 3.11 | |
 | `ct.py check` (quick check) | every journey passed | a journey failed (observed) | a step could not run (not checked), or a setup error | |
 | `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
 | `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |
@@ -1044,28 +1053,39 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
   --out .clickthrough/shared/request.json --redact-key email
 ```
 
-Comparisons include changed statuses, removed flows and the next action. Export
-redacts credential keys recursively and known credential patterns; add
-`--redact-key` or `--redact-pattern` for project-specific fields. In text
-(`.txt`, `.log`, `.md` and strings inside JSON), `--redact-key email` replaces
-the value in `email: value` and `email=value`, with or without quotes: a quoted
-value alone, otherwise the rest of the line (after `=`, up to `&` or the next
-`name=`). The line ends at a line break (`\n` or `\r`) only: a line or
-paragraph separator (U+2028, U+2029) or a no-break space inside the value does
-not end it, also when the same text holds another secret. It does not recognise
-other layouts, such as a table, XML or a value spread over several lines; use
-`--redact-pattern` for those. It copies only
-`.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
-and report pages stay private. It never overwrites an existing file.
+Comparisons include changed statuses, removed flows and the next action.
+
+Export leaves raw text out by default ([shareable output](shareable-output.md)).
+The copy of a JSON or JSON Lines file keeps its structure, the field names of
+known formats, statuses, counts, timings, timestamps, hashes, ids, methods and
+path templates; every other value becomes `[raw text left out; rerun with
+--include-raw]` and every other field name `[name N left out]`. The copy of a text file
+gives its name, sha256 and number of lines and characters only. It copies only `.json`,
+`.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces and
+report pages stay private. It never overwrites an existing file. The values of
+fields named with `--redact-key`, and values that match a `--redact-pattern`,
+are left out too.
+
+`--include-raw` puts the raw text in and masks credential keys, recursively, and
+known credential patterns. Masking by pattern is not complete, so a person must
+read the whole copy before it is shared (the command prints that too); add
+`--redact-key` or `--redact-pattern` for project-specific fields. In text (`.txt`, `.log`, `.md` and strings inside
+JSON), `--redact-key email` replaces the value in `email: value` and
+`email=value`, with or without quotes: a quoted value alone, otherwise the rest
+of the line (after `=`, up to `&` or the next `name=`). The line ends at a line
+break (`\n` or `\r`) only: a line or paragraph separator (U+2028, U+2029) or a
+no-break space inside the value does not end it, also when the same text holds
+another secret. It does not recognise other layouts, such as a table, XML or a
+value spread over several lines; use `--redact-pattern` for those.
 
 The patterns are the ones listed in
-[retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and
-Digest credentials, `Authorization` and cookie headers, passwords in URLs,
-OAuth and signature parameters, JWTs, vendor keys and private key blocks).
-Export also masks email addresses and phone numbers as `<redacted email>` and
-`<redacted phone>`; `--keep-personal-data` leaves them. After redaction the
-output is searched again with the same patterns, and the export is refused
-(nothing is written) if one still matches.
+[retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and Digest
+credentials, `Authorization` and cookie headers, passwords in URLs, OAuth and
+signature parameters, JWTs, vendor keys, private key blocks, `DB_PASS=` and
+`curl -u`). `--include-raw` also masks email addresses and phone numbers as
+`<redacted email>` and `<redacted phone>`; `--keep-personal-data` leaves them.
+After redaction the output is searched again with the same patterns, and the
+export is refused (nothing is written) if one still matches.
 
 Each flow in a summary names the receipt its registry entry points to (`receipt`),
 so `--compare` also lists, under `assertion_changes`, every flow in both
@@ -1090,24 +1110,32 @@ python3 .clickthrough/bin/ct.py export --from-browser-run .clickthrough/runs/bro
 ```
 
 It writes Markdown from that folder's `summary.json`: the status and mode, the
-note that only configured checks ran, and for each journey its status, error,
-warnings, steps and accessibility counts, plus the comparison when there is
-one. Captures are counted as withheld and never named or linked. Text typed
-into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>`, a `file:` URL and any other absolute path in error
-and warning text (one starting with a folder named exactly so at this machine's
-root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
-or a one-letter option such as `-I`, across spaces in folder names, and with a
-spaced file name of up to three words) as `<local path>`; the routes a journey's
-steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
-error and warnings, and credential patterns are masked as in any export. Videos
-are withheld like every capture. `--include-blurred-video` copies each journey's
-video and step timeline into a new `FILE-videos/` folder next to the Markdown
-and links them, but only a video whose hashed timeline confirms that sensitive
-fields were blurred at every step; any other is withheld with the reason
-([video](video.md)). Review the derivative for personal data
-and unknown secrets before sharing. No pattern-based scanner can guarantee all
-sensitive content is removed. Never commit raw traces or session logs.
+note that only configured checks ran, and for each journey its status, steps and
+accessibility counts, plus the comparison when there is one. Captures are
+counted as withheld and never named or linked. Titles, error messages, warnings
+and anything else that is raw text are left out, and a step is named by its
+action, path template and plain selector (`fill #password`,
+`goto /login?{query}`).
+
+With `--include-raw` the titles, errors, warnings and full step descriptions go
+in. Text typed into the page is then shown as `<entered text>`, the project and
+home folders as `<project>` and `<home>`, a `file:` URL and any other absolute
+path in error and warning text (one starting with a folder named exactly so at
+this machine's root, or with a usual one such as `/tmp`, `/var` or `/work`, also
+after a colon or a one-letter option such as `-I`, across spaces in folder
+names, and with a spaced file name of up to three words) as `<local path>`; the
+routes a journey's steps open, such as `/home/dashboard`, are kept, in its steps
+and in its title, error and warnings, and credential patterns are masked as in
+any export.
+
+Videos are withheld like every capture. `--include-blurred-video` copies each
+journey's video and step timeline into a new `FILE-videos/` folder next to the
+Markdown and links them, but only a video whose hashed timeline confirms that
+sensitive fields were blurred at every step; any other is withheld with the
+reason ([video](video.md)). Review every copy before sharing it. A person must
+read all of one made with `--include-raw`, for personal data and unknown secrets:
+masking by pattern does not find them all. Never commit raw traces
+or session logs.
 
 ## Upgrading older audits
 

@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -739,6 +741,290 @@ class IgnoredToolsTest(unittest.TestCase):
             root, out = self.installed(tmp, '.clickthrough/\n')
             self.assertIn('WARNING: git still ignores', out.stderr)
             self.assertNotIn('!.clickthrough', (root / '.gitignore').read_text())
+
+
+class CommitListTest(unittest.TestCase):
+    """The `git add` an install prints is run as it is printed: it must stage what the install owns and Git does not
+    have yet, also when the project was installed twice before the first commit, and nothing else."""
+    PRIVATE = ('clickthrough-tests/.env', '.clickthrough/runs/old/report.md', 'clickthrough-tests/.results/auth/owner.json')
+
+    def project(self, tmp, files=(), git=True):
+        root = Path(os.path.realpath(tmp)) / 'project'
+        root.mkdir()
+        if git:
+            self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+        for name in files:
+            self.write(root, name, 'mine')
+        return root
+
+    def write(self, root, name, text):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+    def install(self, root, mode, *flags):
+        out = run(root, 'bash', str(ROOT / 'install.sh'), mode, str(root), *flags)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        commands = [shlex.split(line) for line in out.stdout.splitlines() if line.strip().startswith('git add ')]
+        self.assertLessEqual(len(commands), 1, out.stdout)
+        self.assertEqual(bool(commands), 'Nothing to add: ' not in out.stdout, out.stdout)
+        return out, commands[0][3:] if commands else []
+
+    def staged(self, root, names):
+        added = run(root, 'git', 'add', '--', *names)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        return set(run(root, 'git', 'diff', '--cached', '--name-only').stdout.splitlines())
+
+    def commit(self, root):
+        out = run(root, 'git', '-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'commit.gpgsign=false',
+                  'commit', '-qm', 'install')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_second_install_before_the_commit_lists_the_same_files(self):
+        for mode, rules in (('claude', ['CLAUDE.md']), ('both', ['AGENTS.md', 'CLAUDE.md'])):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = self.project(tmp)
+                _, first = self.install(root, mode)
+                _, second = self.install(root, mode)
+                self.assertEqual(second, first)
+                skills = [f'{folder}/skills' for folder in ('.agents', '.claude') if mode == 'both' or folder == '.claude']
+                self.assertCountEqual(second, [*skills, '.clickthrough', '.gitignore', *rules, 'clickthrough-tests'])
+                self.staged(root, second)
+                self.assertEqual(run(root, 'git', 'status', '--porcelain', '--untracked-files=all').stdout.count('??'), 0)
+                self.commit(root)
+                self.assertEqual(self.install(root, mode)[1], [])   # nothing left to add
+
+    def test_files_of_the_project_and_private_ones_are_never_listed(self):
+        mine = ['.claude/skills/own/SKILL.md', '.claude/skills/ct-run/notes.md', '.claude/settings.local.json',
+                '.clickthrough/cases/S1.yaml', 'clickthrough-tests/F1.spec.ts', 'src/app.js']
+        for flags in ((), ('--skills-only',)):
+            for git in (True, False):
+                with self.subTest(flags=flags, git=git), tempfile.TemporaryDirectory() as tmp:
+                    root = self.project(tmp, [*mine, *self.PRIVATE], git=git)
+                    for _ in range(2):
+                        _, names = self.install(root, 'claude', *flags)
+                        self.assertIn('.gitignore', names)
+                    if not git:
+                        self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+                    staged = self.staged(root, names)
+                    self.assertEqual(staged & {*mine, *self.PRIVATE}, set())
+                    left = run(root, 'git', 'ls-files', '--others', '--exclude-standard').stdout.splitlines()
+                    self.assertLessEqual(set(left), {*mine, *self.PRIVATE})
+                    self.assertLessEqual({'.gitignore', '.claude/skills/ct-run/SKILL.md'}, staged)
+                    if not flags:
+                        self.assertLessEqual({'CLAUDE.md', '.clickthrough/bin/ct.py', '.clickthrough/flows.yaml',
+                                              'clickthrough-tests/.gitattributes'}, staged)
+
+    def test_an_upgrade_lists_only_what_it_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.project(tmp)
+            self.staged(root, self.install(root, 'claude')[1])
+            self.write(root, '.clickthrough/guide.md', 'an older guide')
+            self.write(root, '.claude/skills/ct-run/SKILL.md', 'an older skill')
+            run(root, 'git', 'add', '-A')
+            self.commit(root)
+            self.write(root, '.clickthrough/flows.yaml', 'flows: []\n')   # the audit's own change
+            out, names = self.install(root, 'claude')
+            self.assertCountEqual(names, ['.claude/skills', '.clickthrough/guide.md'])
+            self.assertEqual(self.staged(root, names), {'.clickthrough/guide.md', '.claude/skills/ct-run/SKILL.md'})
+
+    def test_settings_the_install_edits_and_folders_it_moves_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.project(tmp, ['userflow-tests/F1.spec.ts'])
+            run(root, 'git', 'add', '-A')
+            self.commit(root)
+            for _ in range(2):   # the second one finds the folder moved already
+                _, names = self.install(root, 'claude', '--with-hook', '--with-mcp')
+                self.assertLessEqual({'.claude/settings.json', '.mcp.json', 'clickthrough-tests', 'userflow-tests'}, set(names))
+            self.staged(root, names)
+            self.assertIn('R100\tuserflow-tests/F1.spec.ts\tclickthrough-tests/F1.spec.ts',
+                          run(root, 'git', 'diff', '--cached', '--name-status', '-M').stdout.splitlines())
+
+    def left_out(self, out):
+        lines = [line.split('Left out: ')[1] for line in out.stdout.splitlines() if 'Left out: ' in line]
+        self.assertLessEqual(len(lines), 1, out.stdout)
+        return shlex.split(lines[0].split(' (there before this install')[0]) if lines else []
+
+    def test_client_settings_the_project_had_are_left_to_a_person_while_git_does_not_track_them(self):
+        token = '-'.join(('sk', 'test', 'a1b2c3'))
+        server = {'command': 'x', 'env': {'KEY': token}}
+        ours = {'command': 'clickthrough', 'args': ['mcp']}
+        toml = '[mcp_servers.clickthrough]\ncommand = "clickthrough"\nargs = ["mcp"]\nstartup_timeout_sec = 20\ntool_timeout_sec = 120\n'
+        servers = json.dumps({'mcpServers': {'x': server}})
+        cases = [
+            (('claude', '--with-mcp'), {'.mcp.json': servers}),
+            (('claude', '--with-hook'), {'.claude/settings.json': json.dumps({'env': {'KEY': token}})}),
+            (('plugin',), {'.claude/settings.json': json.dumps({'env': {'KEY': token}})}),
+            (('both', '--agents=claude,cursor'), {'.mcp.json': servers, '.cursor/mcp.json': servers}),
+            (('claude', '--with-mcp'), {'.mcp.json': '{}\n'}),   # after the first install it holds nothing else
+            # The entry is there already, and the key is where reading the settings does not show it.
+            (('claude', '--agents=cursor'), {'.cursor/mcp.json': '{"mcpServers": {"clickthrough": %s, "clickthrough": %s}}'
+                                             % (json.dumps(server), json.dumps(ours))}),
+        ]
+        if run(ROOT, 'python3', '-c', 'import tomllib').returncode == 0:   # the installer writes TOML only with it
+            cases += [(('both', '--agents=codex'), {'.codex/config.toml': text}) for text in (
+                '[mcp_servers.x]\ncommand = "x"\nenv = { KEY = "%s" }\n' % token, toml + '# %s\n' % token)]
+        states = [(args, files, 'untracked') for args, files in cases]
+        states += [(*cases[0], state) for state in ('no git', 'tracked', 'ignored')] + [(*cases[2], 'ignored')]
+        for args, files, state in states:
+            # The plugin mode takes the settings out of the ignored files, so they are untracked after it.
+            left = sorted(files) if state in ('untracked', 'no git') or args == ('plugin',) else []
+            with self.subTest(args=args, state=state), tempfile.TemporaryDirectory() as tmp:
+                root = self.project(tmp, git=state != 'no git')
+                for name, content in files.items():
+                    self.write(root, name, content)
+                if state == 'tracked':
+                    run(root, 'git', 'add', '-A')
+                    self.commit(root)
+                if state == 'ignored':
+                    self.write(root, '.git/info/exclude', ''.join('/%s\n' % name for name in files))
+                for _ in range(2):
+                    out, names = self.install(root, *args)
+                    self.assertEqual(self.left_out(out), left)
+                    self.assertEqual(sorted(set(files) & set(names)), sorted(files) if state == 'tracked' else [])
+                if state == 'no git':
+                    self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+                self.assertIn('.gitignore', self.staged(root, names))
+                self.assertEqual(token in run(root, 'git', 'diff', '--cached').stdout, state == 'tracked')
+                self.assertEqual(run(root, 'git', 'ls-files', '--', *files).stdout.split(), sorted(files) if state == 'tracked' else [])
+                self.commit(root)
+                out, names = self.install(root, *args)   # nothing is left but the file a person has to look at
+                self.assertEqual((names, self.left_out(out)), ([], left))
+                self.assertEqual('every other file this install wrote' in out.stdout, bool(left))
+
+    def test_client_settings_an_install_created_are_listed_until_they_are_committed(self):
+        for args in (('claude', '--with-hook', '--with-mcp'), ('claude', '--v1', '--with-hook'), ('plugin',),
+                     ('plugin', '--with-hook'), ('both', '--agents=claude,codex,cursor')):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                root = self.project(tmp)
+                _, first = self.install(root, *args)
+                out, second = self.install(root, *args)
+                self.assertEqual(second, first)
+                self.assertEqual(self.left_out(out), [])
+                made = {name for name in ('.mcp.json', '.cursor/mcp.json', '.codex/config.toml', '.claude/settings.json')
+                        if (root / name).exists()}
+                self.assertTrue(made)
+                self.assertLessEqual(made, set(second))
+
+    def test_names_the_project_spells_in_another_letter_case_are_listed_as_git_spells_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(Path(tmp), 'a', '')
+            if not (Path(tmp) / 'A').exists():
+                self.skipTest('this disk does not ignore letter case')
+        cases = ((('claude', '--skills-only'), '.Claude/skills/own/SKILL.md', '.Claude/skills/ct-run/SKILL.md'),
+                 (('codex', '--skills-only'), '.Agents/skills/own/SKILL.md', '.Agents/skills/ct-run/SKILL.md'),
+                 (('vscode', '--skills-only'), '.Github/workflows/ci.yml', '.Github/skills/ct-run/SKILL.md'),
+                 (('claude',), 'claude.md', 'claude.md'),
+                 (('claude',), 'Clickthrough-Tests/F1.spec.ts', 'Clickthrough-Tests/.gitattributes'))
+        for args, mine, expected in cases:
+            for git in (True, False) if expected != mine else (True,):
+                with self.subTest(args=args, mine=mine, git=git), tempfile.TemporaryDirectory() as tmp:
+                    root = self.project(tmp, [mine], git=git)
+                    private = mine.split('/')[0] + '/.env'
+                    if mine.startswith('Click'):
+                        self.write(root, private, 'mine')
+                    if git:
+                        run(root, 'git', 'add', '--', mine)
+                        self.commit(root)
+                    for _ in range(2):
+                        _, names = self.install(root, *args)
+                    if not git:
+                        self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+                    staged = self.staged(root, names)
+                    self.assertLessEqual({expected, '.gitignore'}, staged)
+                    self.assertEqual(staged & ({private} if expected == mine else {mine, private}), set())
+                    left = run(root, 'git', 'status', '--porcelain', '--untracked-files=all').stdout.splitlines()
+                    self.assertLessEqual({line[3:] for line in left if line[1] != ' '}, {mine, private})
+                    self.commit(root)
+                    self.assertEqual(self.install(root, *args)[1], [])
+
+    def test_an_install_into_a_folder_of_a_repository_lists_its_files(self):
+        # A new app in a monorepo: Git tracks a file at the top and none in the app's folder yet.
+        token = '-'.join(('sk', 'test', 'a1b2c3'))
+        for tracked in (False, True):
+            for args, mine in ((('claude', '--skills-only'), []), (('claude',), []), (('claude', '--with-mcp'), ['.mcp.json'])):
+                with self.subTest(args=args, tracked=tracked), tempfile.TemporaryDirectory() as tmp:
+                    top = self.project(tmp, ['a', 'packages/other/CLAUDE.md', *(['packages/app/src.js'] if tracked else [])])
+                    run(top, 'git', 'add', '-A')
+                    self.commit(top)
+                    root = top / 'packages/app'
+                    root.mkdir(parents=True, exist_ok=True)
+                    for name in mine:
+                        self.write(root, name, json.dumps({'mcpServers': {'x': {'command': 'x', 'env': {'KEY': token}}}}))
+                    for _ in range(2):
+                        out, names = self.install(root, *args)
+                        self.assertEqual(self.left_out(out), mine)
+                        self.assertIn('.gitignore', names)
+                    self.assertIn('packages/app/.claude/skills/ct-run/SKILL.md', self.staged(root, names))
+                    self.assertNotIn(token, run(root, 'git', 'diff', '--cached').stdout)
+                    left = run(root, 'git', 'ls-files', '--others', '--exclude-standard').stdout.splitlines()
+                    self.assertEqual(left, mine)
+                    self.commit(root)
+                    self.assertEqual(self.install(root, *args)[1], [])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read every folder')
+    def test_an_earlier_backup_that_cannot_be_read_does_not_stop_an_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.project(tmp)
+            self.install(root, 'claude', '--with-mcp')
+            backup = next(path for path in (root / '.clickthrough-backups').iterdir() if path.is_dir())
+            mode = backup.stat().st_mode & 0o777
+            backup.chmod(0)
+            try:
+                out, names = self.install(root, 'claude', '--with-mcp')
+            finally:
+                backup.chmod(mode)
+            self.assertEqual(self.left_out(out), ['.mcp.json'])   # it may have held a key: a person looks at it
+            self.assertIn('.gitignore', names)
+
+    def test_the_backup_is_named_only_when_a_file_was_backed_up(self):
+        for flags in ((), ('--skills-only',)):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                root = self.project(tmp)
+                self.assertNotIn('Backup of replaced files', self.install(root, 'claude', *flags)[0].stdout)
+                out = self.install(root, 'claude', *flags)[0].stdout
+                backup = Path(out.split('Backup of replaced files: ')[1].splitlines()[0])
+                self.assertTrue((backup / '.claude/skills/ct-run/SKILL.md').is_file())
+
+
+class InstallCommandTest(unittest.TestCase):
+    """Each documented command that downloads the pack and installs it works as it is printed, and works again."""
+
+    def commands(self):
+        blocks = re.findall(r'```bash\n(.*?)```', (ROOT / 'README.md').read_text(), re.S)
+        found = [block for block in blocks if 'git clone' in block and 'install.sh' in block]
+        self.assertEqual(len(found), 3, found)   # the skills only, the v1 preview and the full pack
+        fix = run(ROOT, sys.executable, '-c', 'import sys; sys.path.insert(0, "scripts"); import ct; print(ct.INSTALL_FIX)')
+        self.assertEqual(fix.returncode, 0, fix.stderr)
+        return [*found, fix.stdout]
+
+    def test_it_can_be_run_twice_in_bash_and_zsh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(os.path.realpath(tmp))
+            pack, project, tools, log = base / 'pack', base / 'my project', base / 'tools', base / 'log'
+            for folder in (pack, project, tools, base / 'new'):
+                folder.mkdir()
+            (pack / 'install.sh').write_text('printf "%s\\n" "$PWD $*" >> "$CT_TEST_LOG"\n')
+            for args in (('init', '-q', '-b', 'main'), ('add', '-A'),
+                         ('-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'commit.gpgsign=false',
+                          'commit', '-qm', 'pack')):
+                self.assertEqual(run(pack, 'git', *args).returncode, 0)
+            # The real mktemp, but in this test's own folder: macOS does not let TMPDIR choose it.
+            (tools / 'mktemp').write_text('#!/bin/sh\n[ "$*" = -d ] && exec %s -d %s/new/tmp.XXXXXX\n'
+                                          % (shlex.quote(shutil.which('mktemp')), shlex.quote(str(base))))
+            (tools / 'mktemp').chmod(0o755)
+            env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'CT_TEST_LOG': str(log),
+                   'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'url.file://%s.insteadOf' % pack,
+                   'GIT_CONFIG_VALUE_0': 'https://github.com/paarths-collab/Clickthrough.git'}
+            for command in self.commands():
+                expected = ' '.join(command.split('install.sh')[1].strip().strip('"').split())
+                for shell in filter(shutil.which, ('bash', 'zsh')):
+                    with self.subTest(command=command, shell=shell):
+                        log.write_text('')
+                        for _ in range(2):
+                            out = subprocess.run([shell, '-c', command], cwd=project, env=env, text=True, capture_output=True)
+                            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                        self.assertEqual(log.read_text().splitlines(), ['%s %s' % (project, expected)] * 2)
+            self.assertEqual(list(project.iterdir()), [])   # nothing is cloned into the project
 
 
 def example_stop_entries():

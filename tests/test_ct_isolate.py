@@ -187,12 +187,30 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(self.plan(base_url=None)['port'], None)
         self.assertEqual(self.plan()['port'], 4173)
 
+    def test_profile_hides_home_and_the_account_home(self):
+        import pwd
+        from unittest import mock
+        try:
+            account = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+        except KeyError:   # a container may run a user the system does not list
+            account = None
+        other = self.tmp / 'home'
+        other.mkdir()
+        for home in (os.path.expanduser('~'), str(other)):
+            with self.subTest(home=home), mock.patch.dict(os.environ, {'HOME': home}):
+                text = ct_isolate.profile(self.plan(), '/ev', '/tmpdir')
+                denied = next(line for line in text.splitlines() if line.startswith('(deny file-read* '))
+                for hidden in {os.path.realpath(home), account} - {None}:
+                    self.assertIn(f'(subpath "{hidden}")', denied)
+                self.assertLess(text.index(denied), text.index('(allow file-read* '))
+
     def test_profile_hides_home_limits_writes_and_denies_services(self):
         (self.root / '.env').write_text('SECRET=1')
         plan = self.plan(hide=['.env'])
         text = ct_isolate.profile(plan, '/ev', '/tmpdir')
-        home = os.path.realpath(os.path.expanduser('~'))
-        self.assertIn(f'(deny file-read* (subpath "{home}")', text)
+        # HOME and, when it is another folder, the account's own home: every one is in the first rule.
+        self.assertIn(os.path.realpath(os.path.expanduser('~')), plan['homes'])
+        self.assertIn('(deny file-read* ' + ' '.join(f'(subpath "{home}")' for home in plan['homes']), text)
         self.assertIn(f'(subpath "{self.root}")', text)
         self.assertIn(f'(deny file-read* (subpath "{self.root}/.env"))', text)
         # Later rules win: the hide list comes after the project is allowed, writes are denied then re-allowed.

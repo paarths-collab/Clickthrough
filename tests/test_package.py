@@ -2,7 +2,7 @@
 
 The wheel and the source distribution are built with nothing downloaded, installed into new virtual
 environments (with --no-index, so PyYAML comes from the Python running the tests, through
---system-site-packages), and the installed `clickthrough` command is checked against install.sh: the same
+--system-site-packages, or copied from it when it is itself a virtual environment: lend_pyyaml), and the installed `clickthrough` command is checked against install.sh: the same
 files with the same modes, the same refusal of symlinked targets, a working doctor and an MCP server
 that answers `initialize` over stdio. The build backend ships only git-tracked files, refuses symlinks and
 stops when git fails in a git checkout (checked on a throwaway repository with an untracked .env planted in it). `python3 -m build` runs when its
@@ -10,6 +10,7 @@ stops when git fails in a git checkout (checked on a throwaway repository with a
 only with CT_TEST_NETWORK=1.
 """
 import contextlib
+import importlib.metadata
 import io
 import json
 import os
@@ -38,7 +39,7 @@ VERSION = '2.1.0.dev0'
 WHEEL = 'clickthrough-%s-py3-none-any.whl' % VERSION
 SDIST = 'clickthrough-%s.tar.gz' % VERSION
 DIST_INFO = 'clickthrough-%s.dist-info' % VERSION
-PACK_TREES = ('scripts', 'skills', 'templates', 'hooks', 'sandbox', 'integrations')
+PACK_TREES = ('scripts', 'skills', 'templates', 'hooks', 'sandbox', 'integrations', 'v1')
 PACK_FILES = ('install.sh', 'LICENSE', 'docs/runner.md', 'docs/service-doubles.md')
 NOT_SHIPPED = re.compile(r'(^|/)(tests|evals|experiment|sample-app|sample-app-hard|__pycache__)/|\.pyc$|(^|/)test_[^/]*\.py$'
                          r'|(^|/)\.env|\.pem$|\.key$')
@@ -86,8 +87,38 @@ def build_sdist(out):
     return Path(out) / name
 
 
+def lend_pyyaml(path):
+    """Give a new environment the PyYAML the tests run with. Made from inside another environment, one with
+    --system-site-packages sees the packages of the base Python, not those of the environment around it, and
+    nothing may be downloaded here. Only PyYAML's own files are copied, so no other package comes along."""
+    python = Path(path) / 'bin/python'
+    try:
+        found = importlib.metadata.distribution('PyYAML')
+        wanted, files = found.version, found.files or ()
+    except importlib.metadata.PackageNotFoundError:
+        wanted, files = None, ()
+    probe = [python, '-c', 'import importlib.metadata, sys, yaml; '
+                           'sys.exit(importlib.metadata.version("PyYAML") != sys.argv[1])', str(wanted)]
+    if run(probe, check=False).returncode == 0:
+        return
+    site = Path(run([python, '-c', 'import sysconfig; print(sysconfig.get_path("platlib"))']).stdout.strip())
+    for name in files:
+        source = Path(found.locate_file(name))
+        if '..' not in name.parts and '__pycache__' not in name.parts and source.is_file():
+            (site / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, site / name)
+    out = run(probe, check=False)
+    if out.returncode != 0:
+        reason = ('the package needs PyYAML, and the one this Python has (%s) cannot be given to a new environment; run '
+                  'the tests with a Python that has PyYAML from pip: %s' % (wanted or 'none', out.stderr.strip()[-300:]))
+        if os.environ.get('CI'):
+            raise AssertionError(reason)
+        raise unittest.SkipTest(reason)
+
+
 def make_venv(path, artifact):
     run([sys.executable, '-m', 'venv', '--system-site-packages', path])
+    lend_pyyaml(path)
     run([Path(path) / 'bin/python', '-m', 'pip', 'install', '--no-index', '--no-cache-dir', artifact])
     return Path(path) / 'bin/clickthrough'
 
@@ -146,6 +177,12 @@ class SourceCommandTest(unittest.TestCase):
         self.assertEqual(cli.init_arguments([]), ['both', '.'])
         self.assertEqual(cli.init_arguments(['claude', 'app', '--with-mcp']), ['claude', 'app', '--with-mcp'])
         self.assertEqual(cli.init_arguments(['--with-hook']), ['both', '.', '--with-hook'])
+        self.assertEqual(cli.init_arguments(['--skills-only']), ['both', '.', '--skills-only'])
+        for client in ('vscode', 'antigravity', 'devin', 'junie', 'kiro', 'zed', 'visual-studio', 'hermes', 'opencode'):
+            args = [client, '.', '--skills-only']
+            self.assertEqual(cli.init_arguments(args), args)
+            with self.assertRaises(ValueError):
+                cli.init_arguments([client, '.'])
         for bad in (['app'], ['claude', 'a', 'b'], ['nope', '.'], ['claude', '.', '--force'], ['--with-mpc']):
             with self.subTest(args=bad), self.assertRaises(ValueError):
                 cli.init_arguments(bad)
@@ -423,7 +460,8 @@ class PackageTest(unittest.TestCase):
         self.assertTrue(where.endswith('site-packages/clickthrough/pack'), where)
 
     def test_init_installs_what_install_sh_installs(self):
-        for mode, flags in (('both', []), ('claude', ['--with-hook', '--with-mcp']), ('codex', []), ('plugin', [])):
+        for mode, flags in (('both', []), ('claude', ['--with-hook', '--with-mcp']), ('codex', []), ('plugin', []),
+                            ('both', ['--skills-only']), ('vscode', ['--skills-only'])):
             with self.subTest(mode=mode, flags=flags), tempfile.TemporaryDirectory() as tmp:
                 ours, theirs = new_project(tmp, 'ours'), new_project(tmp, 'theirs')
                 self.tool('init', mode, ours, *flags)
@@ -432,7 +470,13 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(sorted(a), sorted(b))
                 for rel in a:
                     self.assertEqual(a[rel], b[rel], rel)
-                self.assertIn('.clickthrough/bin/ct.py', a)
+                if '--skills-only' in flags:
+                    self.assertNotIn('.clickthrough', a)
+                    for target in (('.github',) if mode == 'vscode' else ('.agents', '.claude')):
+                        self.assertIn(target + '/skills/ct-run/report-template.md', a)
+                        self.assertEqual(sum(p.startswith(target + '/') and p.endswith('/SKILL.md') for p in a), 20)
+                else:
+                    self.assertIn('.clickthrough/bin/ct.py', a)
                 # Running it again is as safe as rerunning install.sh.
                 self.tool('init', mode, ours, *flags)
                 run(['bash', ROOT / 'install.sh', mode, theirs, *flags], cwd=theirs)

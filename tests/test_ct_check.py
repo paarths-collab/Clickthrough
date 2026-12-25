@@ -82,6 +82,15 @@ class CheckTest(unittest.TestCase):
             if inventory is not False:
                 atomic_json(root / ".clickthrough/inventory.json", {**source, "items": inventory or []})
             atomic_json(root / ".clickthrough/runs/r1/run.json", {**source, "run_id": "r1"})
+            build = None
+            if isinstance((registry.get("run") or {}).get("build"), dict):
+                # What ct.py build and ct.py run record when a build of this source answered (ct_build.py).
+                record = ".clickthrough/builds/b1/provenance.json"
+                atomic_json(root / record, {"version": 1, "build_id": "b1", "source_sha256": source["product_sha256"],
+                                            "artifact": "sha256:fixture"})
+                build = {"build_id": "b1", "record": record, "record_sha256": digest(root / record),
+                         "source_sha256": source["product_sha256"], "artifact": "sha256:fixture",
+                         "served_before": "sha256:fixture", "served_after": "sha256:fixture", "verified": True}
             for f in registry.get("flows", []):
                 if f.get("status") not in ("pass", "fail"):
                     continue
@@ -99,7 +108,7 @@ class CheckTest(unittest.TestCase):
                 atomic_json(root / folder / "assertions.json", assertions)
                 (root / folder / "output.txt").write_text(f"Observed home page\n\nClickthrough: the command exited with code {exit_code}\n")
                 evidence += [p for p in (folder + "/assertions.json", folder + "/output.txt") if p not in evidence]
-                atomic_json(root / last["result"], {"version": 1, "evidence_source": "executed", **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["node", f.get("test_file") or "t/none.js"], "exit_code": exit_code, "assertions": assertions, "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
+                atomic_json(root / last["result"], {"version": 1, "evidence_source": "executed", **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["node", f.get("test_file") or "t/none.js"], "exit_code": exit_code, "assertions": assertions, "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence], **({"build": build} if build else {})})
             (root / ".clickthrough/flows.yaml").write_text(yaml.safe_dump(registry))
             if approve:
                 approve_fixture(root, registry)

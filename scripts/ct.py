@@ -7,6 +7,11 @@ a receipt for a walk an agent did with its own tools; it executes nothing.
 import os
 import sys
 
+if tuple(sys.version_info)[:2] < (3, 11):  # before ct_core.py is imported: an older Python cannot read its patterns
+    print('Clickthrough needs Python 3.11 or newer, and this is Python %s (%s): install a newer one, then run this '
+          'command with it.' % ('.'.join(str(part) for part in tuple(sys.version_info)[:3]), sys.executable), file=sys.stderr)
+    sys.exit(2)
+
 
 def _no_bytecode_in_project(argv):
     """Keep this process from writing compiled bytecode into the project. An inherited PYTHONPYCACHEPREFIX (or
@@ -53,14 +58,14 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
+    from ct_core import (atomic_json, build_declared, digest, identity, flow_digest, local_file, redact, redact_document,
                          document_unredacted, unredacted, resolve_named, runner_problem, command_dotdot_problem, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, wait_held, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
                          not_evidence_problem, video_links, adopted_wrapper,
                          runner_checks_header, runner_probes_planned, keep_runner_lines, REWRITTEN_ASSERTION,
-                         trace_read_line)
+                         trace_read_line, shareable_view, add_include_raw, RAW_LEFT_OUT)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -72,6 +77,10 @@ try:
     import ct_isolate
 except ImportError:  # an install that predates isolation copied no ct_isolate.py
     ct_isolate = None
+try:
+    import ct_build
+except ImportError:  # an install that predates build provenance copied no ct_build.py
+    ct_build = None
 try:
     import ct_compare
 except ImportError:  # an install that predates assertion comparison copied no ct_compare.py
@@ -109,8 +118,9 @@ def pip_fix(packages):
 
 
 PYYAML_FIX = pip_fix("'PyYAML>=6,<7'") + (f' && {VENV_PYTHON} .clickthrough/bin/ct.py doctor' if MANAGED else '')
-INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
-               '&& bash /tmp/clickthrough/install.sh both .')
+# A new folder each time, so it can be run again. No double quotes: doctor prints this inside JSON.
+INSTALL_FIX = ('pack=$(mktemp -d) && git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git $pack '
+               '&& bash $pack/install.sh both .')
 # Every line install.sh adds to .gitignore: run logs, proof and complaints can hold private data, the
 # backups and lock are install state, .results/ holds saved sign-in state and stack/env.test holds local
 # test values. tests/test_ct_doctor.py fails when this list and install.sh's list differ.
@@ -312,6 +322,33 @@ DEPLOYED_HELP = ('staging or production only: the revision the deployed target i
                  'recorded in the receipt as stated and never verified')
 
 
+def build_command(root, args):
+    """ct.py build: snapshot, build and record the artifact (ct_build.build); prints the record's summary."""
+    if ct_build is None:
+        raise ValueError('ct_build.py is not installed; reinstall Clickthrough')
+    if args.timeout <= 0:
+        raise ValueError('--timeout must be a positive number of seconds')
+    registry = read_registry(root)
+    if registry_shape_problem(registry):
+        raise ValueError(registry_shape_problem(registry))
+    local = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == 'local'),
+                 {'name': 'local'})
+    base_url = target_url(registry, local)[1]
+    record = ct_build.build(root, registry, base_url, args.timeout)
+    summary = {k: record[k] for k in ('build_id', 'source_sha256', 'commit', 'files', 'artifact', 'log')}
+    summary['record'] = (root / ct_build.CURRENT_BUILD).relative_to(root).as_posix()
+    try:
+        answer = ct_build.served(registry['run']['build'], base_url, root)
+        summary['serving_now'] = answer['identity']
+        summary['next'] = ('the built artifact is answering; run the flows' if answer['identity'] == record['artifact']
+                           else 'start what was built, then run the flows: ct.py run checks what answers first')
+    except ct_build.BuildProblem as exc:
+        summary['serving_now'] = None
+        summary['next'] = f'start what was built, then run the flows ({exc})'
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def preflight(root, registry, args):
     """Refusals for run and record that can name the next step. Nothing has run yet."""
     if getattr(args, 'deployed_revision', None) is not None and (args.target == 'local' or not args.deployed_revision.strip()):
@@ -379,6 +416,9 @@ def main():
                      help='the command runs the flow\'s test without naming its test_file (one suite command for all '
                      'flows); recorded in the receipt and stated in the READY verdict')
     run.add_argument('command', nargs=argparse.REMAINDER)
+    build = subs.add_parser('build', help='snapshot the current source (uncommitted changes included), build it with '
+                            'run.build.command and record which artifact was built (docs/build-provenance.md)')
+    build.add_argument('--timeout', type=float, default=3600, help='seconds the build command may take (default 3600)')
     record = subs.add_parser('record', help='receipt for a walk an agent did with its own browser or computer tools')
     record.add_argument('--flow', required=True)
     record.add_argument('--run-id', required=True)
@@ -388,19 +428,21 @@ def main():
     record.add_argument('--observations', required=True, help='project-relative JSON: tool, steps and assertions')
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
-    export = subs.add_parser('export')
+    export = subs.add_parser('export', help='write a copy that can be shared: structured facts only, unless --include-raw')
     export.add_argument('source', nargs='?', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
     export.add_argument('--from-browser-run', metavar='DIR', help='instead of a file: the result folder of ct.py check; writes a '
-                        'Markdown summary of its summary.json without capture names, entered text or local paths')
+                        'Markdown summary of its summary.json: statuses, steps and counts, without capture names')
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
     export.add_argument('--include-blurred-video', action='store_true',
                         help='with --from-browser-run: also copy each journey video whose timeline confirms the blur of '
                              'sensitive elements at every step, next to the Markdown (docs/video.md); videos are left '
                              'out by default, and one without a confirmed blur is never copied')
+    if CORE_ERROR is None:  # else every command but doctor stops below
+        add_include_raw(export)
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
-    export.add_argument('--keep-personal-data', action='store_true', help='leave email addresses and phone numbers '
-                        'as they are (by default they are masked like secrets)')
+    export.add_argument('--keep-personal-data', action='store_true', help='with --include-raw: leave email addresses and '
+                        'phone numbers as they are (by default they are masked like secrets)')
     for sub in subs.choices.values():
         # Accepted after the command too (before `--` for run); left unset there, the top-level value stands.
         sub.add_argument('--project', default=argparse.SUPPRESS, help='project root, as before the command')
@@ -473,6 +515,8 @@ def main():
             atomic_json(path, summary)
         print(json.dumps(summary, indent=2))
         return 0
+    if args.action == 'build':
+        return build_command(root, args)
     if args.action == 'record':
         from ct_record import record
         registry = read_registry(root)
@@ -481,6 +525,12 @@ def main():
         preflight(root, registry, args)
         return record(root, args)
     if args.action == 'export':
+        for pattern in args.redact_pattern:
+            try:
+                re.compile(pattern)
+            except (re.error, OverflowError, RecursionError) as exc:
+                print(f'Clickthrough: --redact-pattern is not a valid regular expression: {exc}', file=sys.stderr)
+                return 2
         if bool(args.source) == bool(args.from_browser_run):
             raise ValueError('export takes one source: a text file, or --from-browser-run DIR for a quick-check result folder')
         if args.from_browser_run:
@@ -499,24 +549,37 @@ def main():
         original = source.read_text(encoding='utf-8')
         keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
         suffix = source.suffix.lower()
-        if suffix == '.json':
+        view = shareable_view(root=root, keys=keys, patterns=args.redact_pattern)
+        if not args.include_raw:
+            if suffix == '.json':
+                output = json.dumps(view.document(json.loads(original)), indent=2)
+            elif suffix == '.jsonl':
+                output = '\n'.join(json.dumps(view.document(json.loads(line))) for line in original.split('\n') if line.strip())
+            else:  # a text file is raw text as a whole: what is known about it, not what it says
+                output = '\n'.join([f'# Shared copy of {view(str(source.relative_to(root)), "file")}', '',
+                                    f'- sha256 of the original: {digest(source)}',
+                                    f'- Lines: {len(original.splitlines())}; characters: {len(original)}', '', view(original)])
+        elif suffix == '.json':
             data = redact_document(json.loads(original), keys, args.redact_pattern, personal)
             output = json.dumps(data, indent=2)
         elif suffix == '.jsonl':
-            data = redact_document([json.loads(line) for line in original.splitlines() if line.strip()],
+            data = redact_document([json.loads(line) for line in original.split('\n') if line.strip()],
                                    keys, args.redact_pattern, personal)
             output = '\n'.join(json.dumps(record) for record in data)
         else:
             data, output = None, redact(original, keys, args.redact_pattern, personal)
         # Searched again as written and, for JSON, with its strings read together (a key split across values,
-        # a token cut between records, a private key whose lines are dict keys).
-        if unredacted(output, personal) or (data is not None and document_unredacted(data, personal)):
+        # a token cut between records, a private key whose lines are dict keys). Without raw text there is nothing to
+        # search: every value was checked on its own (ShareableView.fact).
+        if args.include_raw and (unredacted(output, personal, joined=data is not None)
+                                 or (data is not None and document_unredacted(data, personal))):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:
             stream.write(output + '\n')
-        print(json.dumps({'export': args.out, 'sha256': digest(destination),
-                          'review_required': 'Inspect for personal data and unrecognized secrets before sharing. Binary originals remain private.'}))
+        print(json.dumps({'export': args.out, 'sha256': digest(destination), **(
+            {'review_required': RAW_REVIEW + ' Binary originals remain private.'}
+            if args.include_raw else {'raw_text': raw_text_note(view), 'review_required': FACTS_REVIEW})}))
         return 0
     registry = read_registry(root)
     if registry_shape_problem(registry):
@@ -540,6 +603,13 @@ def main():
     if declared_url and base_url is None:
         raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set or is empty; set it '
                          'before running, so the test is told where it runs (CT_BASE_URL)')
+    build_block = None
+    if build_declared(registry):
+        # Asked before anything runs: a test of an app that is not a build of this exact source proves nothing
+        # about this source (docs/build-provenance.md).
+        if ct_build is None:
+            raise ValueError('run.build is declared but ct_build.py is not installed; reinstall Clickthrough')
+        build_block = ct_build.verify_before(root, registry, base_url, source['product_sha256'])
     if ct_isolate is None and 'isolation' in target:
         raise ValueError('target declares isolation but ct_isolate.py is not installed; reinstall Clickthrough')
     # Declared on the target (docs/isolation.md); refused here, before anything runs, when it cannot be applied.
@@ -741,6 +811,11 @@ def main():
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
+    if build_block is not None:
+        build_block = ct_build.verify_after(root, registry, base_url, build_block)
+        if not build_block['verified']:
+            print(f'Clickthrough: warning: {build_block["problem"]}; this result does not count as a pass',
+                  file=sys.stderr)
     if support_digest(root, registry) != support_hash:
         # The receipt keeps the hash from before the test, so the gate will read it as stale.
         print('Clickthrough: warning: files under clickthrough-tests/ changed while the test ran, so this result will '
@@ -844,6 +919,8 @@ def main():
                                **({'base_url': declared_url} if declared_url else {}),
                                **({'deployed_revision': args.deployed_revision} if args.deployed_revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
+    if build_block is not None:
+        receipt['build'] = build_block
     if videos:
         receipt['videos'] = videos
     if outcome is not None:
@@ -1025,16 +1102,47 @@ def blurred_videos(folder, flow):
     for actor, name in sorted(videos.items()) if isinstance(videos, dict) else []:
         relative = f'{fid}/{name}'
         if not isinstance(name, str) or Path(name).name != name or not intact(relative):
-            return [], None, f'video {name!r} is missing or does not match its hash'
+            return [], None, 'a video its timeline names is missing or does not match its hash'
+        if not name.lower().endswith(('.webm', '.mp4')):    # a log or a trace is never copied as a video
+            return [], None, 'its timeline names a file that is not a video'
         chosen.append((str(actor), relative))
     if not chosen:
         return [], None, 'its timeline names no video'
     return chosen, timeline_name, None
 
 
+FACTS_REVIEW = ('Only structured facts are in it (docs/shareable-output.md). Read it before sharing, the file names it shows '
+                'too. Captures and binary originals remain private.')
+RAW_REVIEW = ('A person must read the whole file before it is shared: it holds raw text, and masking by pattern is not '
+              'complete. A secret, a name or an address of a shape no pattern knows is still in it (docs/retention.md).')
+
+
+def raw_text_note(view):
+    """What a default export says about the raw text it left out."""
+    return (f'left out ({view.left_out} value{"" if view.left_out == 1 else "s"}); --include-raw puts it in, masked by '
+            'pattern only')
+
+
+def shared_timeline(timeline, view, who, journey, videos):
+    """The timeline copied next to blurred videos, with the facts that place each step in them. `who` names an actor
+    and `videos` is {actor: file name in the shared folder}."""
+    from ct_quick import TIMELINE_NOTE
+    steps = [{**view.document({k: v for k, v in step.items() if k not in ('actor', 'video')}),
+              'actor': who(step.get('actor')),
+              **({'video': {who(a): view.document(window) for a, window in step['video'].items()}}
+                 if isinstance(step.get('video'), dict) else {})}
+             for step in timeline['steps'] if isinstance(step, dict)]
+    shown = {'version': view(timeline.get('version'), 'number'), 'flow': journey, 'note': TIMELINE_NOTE,
+             'videos': {who(actor): name for actor, name in videos.items()},
+             'blur': view.document(timeline['blur']),
+             'steps': [{k: v if k == 'actor' or k not in view.keys else RAW_LEFT_OUT for k, v in s.items()} for s in steps]}
+    return {k: RAW_LEFT_OUT if k in view.keys else v for k, v in shown.items()}
+
+
 def export_browser_run(root, args):
-    """A Markdown summary of a quick-check result that can be shared: statuses, steps and
-    counts, with captures withheld and entered text, local paths and credentials removed."""
+    """A Markdown summary of a quick-check result that can be shared: statuses, steps and counts, with captures
+    withheld. Raw text (titles, errors, warnings, page text) is left out; with --include-raw it goes in with entered
+    text, local paths and credentials removed."""
     folder = (root / args.from_browser_run).resolve()
     if folder.name in ('summary.json', 'report.html'):
         folder = folder.parent
@@ -1054,9 +1162,11 @@ def export_browser_run(root, args):
     flows = report.get('flows') if isinstance(report, dict) else None
     if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
         raise ValueError('summary.json is not a quick-check summary (no flows list)')
-    from ct_quick import describe_step
+    from ct_quick import DEFAULT_ACTOR, describe_step
     keys, personal = tuple(k.lower() for k in args.redact_key), not args.keep_personal_data
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+    flows = [{k: v for k, v in f.items() if k.lower() not in keys or not isinstance(v, (dict, list)) or k == 'warnings'}
+             for f in flows]
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
 
@@ -1078,6 +1188,8 @@ def export_browser_run(root, args):
         (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced. keep lists
         the journey's own routes, which stay in its title, error and warnings while other paths there go."""
         text = ' '.join(str(value).split())
+        # curl called by its path keeps its name, or redact() could not tell whose user option (-u name:password) follows.
+        text = re.sub(r'(?<![\w./-])(?:/[\w.+-]{1,64}){1,16}/(curl(?:\.exe)?)(?=["\'\s])', r'\1', text)
         kept = {}
         for number, route in enumerate(sorted(keep, key=len, reverse=True)):
             token = f'\x00route{number}\x00'
@@ -1125,53 +1237,93 @@ def export_browser_run(root, args):
     def label(status):
         return 'not checked' if status == 'not_checked' else str(status)
 
+    view = shareable_view(args.include_raw, clean, root, keys, args.redact_pattern)
+    facts = shareable_view(False, clean, root, keys, args.redact_pattern)
+    name_actors = args.include_raw and not {'actor', 'actors'} & set(keys)
+
+    def names_field(step):
+        """Whether a step holds a field the caller named: its sentence would show the value, so its facts go in."""
+        return any(k.lower() in keys for k in step) or any(names_field(s) for s in step.get('steps') or [] if isinstance(s, dict))
+
+    named = {}
+
+    def journey(flow):
+        """A journey by its id, or by its place in the run when the id has another shape (it may be a name)."""
+        shown = None if 'id' in keys else clean(flow.get('id', '?')) if args.include_raw else view.fact(flow.get('id'), 'id')
+        return shown or f'journey-{flows.index(flow) + 1}'
+
+    def actors(flow, names):
+        """The actors of a step: as named with --include-raw, else by their place in the journey (actor-1)."""
+        if name_actors or names == DEFAULT_ACTOR:
+            return clean(names)
+        known = named.setdefault(id(flow), [str(a) for a in flow.get('actors') or []])
+        known += [name for name in str(names).split(', ') if name not in known]
+        return ', '.join(f'actor-{known.index(name) + 1}' for name in str(names).split(', '))
+
     counts = {}
     for flow in flows:
-        counts[label(flow.get('status'))] = counts.get(label(flow.get('status')), 0) + 1
-    lines = [f'# Clickthrough browser check: {clean(label(report.get("status")))}', '',
+        status = view.field(flow, 'status', 'status', show=label)
+        counts[status] = counts.get(status, 0) + 1
+    status = view.field(report, 'status', 'status', show=label)
+    lines = [f'# Clickthrough browser check: {status}', '',
              'Configured browser checks only. This is not a whole-product readiness verdict.', '',
-             f'- Status: {clean(label(report.get("status")))}', f'- Mode: {clean(report.get("mode", "unknown"))}',
-             f'- Recorded: {clean(report.get("recorded_at", "unknown"))}',
-             f'- Journeys: {len(flows)} checked of {clean(report.get("configured_flows", len(flows)))} configured ('
+             f'- Status: {status}', f'- Mode: {view.field(report, "mode", "status", "unknown")}',
+             f'- Recorded: {view.field(report, "recorded_at", "timestamp", "unknown")}',
+             f'- Journeys: {len(flows)} checked of {view.field(report, "configured_flows", "number", len(flows))} configured ('
              + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
     if report.get('error'):
-        lines.append(f'- Run error: {clean(report["error"])}')
+        lines.append(f'- Run error: {view.field(report, "error")}')
     withheld, copies = 0, []
     for flow in flows:
         own = routes(flow.get('steps'))
-        lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""), keep=own)}: '
-                      f'{clean(label(flow.get("status")))}', '']
-        lines.append(f'Error: {clean(flow["error"], keep=own)}' if flow.get('error') else
-                     ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
+        lines += ['', f'## {journey(flow)} · {view.field(flow, "title", default="", keep=own)}: '
+                      f'{view.field(flow, "status", "status", show=label)}', '']
+        lines.append(f'Error: {view.field(flow, "error", keep=own)}' if flow.get('error') else
+                     'All configured assertions passed.' if flow.get('status') == 'pass' and 'status' not in keys else
+                     'No error text was recorded.')
         if flow.get('warnings'):
-            lines += ['', 'Warnings:'] + [f'- {clean(w, keep=own)}' for w in flow['warnings']]
+            lines += ['', 'Warnings:'] + [f'- {view.field({"warnings": w}, "warnings", keep=own)}' for w in flow['warnings']]
         steps = [masked(s) for s in flow.get('steps') or []]
         log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
         if steps:
             lines += ['', 'Steps:']
         for number, step in enumerate(steps, 1):
             entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
-            who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
-            tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
-            lines.append(f'{number}. {who}{clean(describe_step(step), paths=False)}{tail}')
+            who = f'[{actors(flow, entry["actor"])}] ' if entry.get('actor') and 'actor' not in keys else ''
+            tail = (f' ({view.field(entry, "status", "status")})' if entry.get('status') else '') \
+                + (f' **{view.field(entry, "flag", "status")}**' if entry.get('flag') else '')
+            name = clean(describe_step(step), paths=False) if args.include_raw and not names_field(step) else facts.step(step)
+            lines.append(f'{number}. {who}{name}{tail}')
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
             lines += ['', 'Accessibility (axe-core covers only part of accessibility):']
-            lines += [f'- Step {clean(a.get("step"))}: {clean(a.get("violations"))} violation(s), {clean(a.get("failing"))} at or above '
-                      f'{clean(a.get("impact_threshold"))} (axe-core {clean(a.get("axe_version"))})' for a in checks]
+            lines += [f'- Step {view.field(a, "step", "number")}: {view.field(a, "violations", "number")} violation(s), '
+                      f'{view.field(a, "failing", "number")} at or above {view.field(a, "impact_threshold", "status")} '
+                      f'(axe-core {view.field(a, "axe_version", "version")})' for a in checks]
         names = list(flow.get('artifacts') or {})
         if video_dir is not None:
             videos, timeline_name, reason = blurred_videos(folder, flow)
             if videos:
                 lines += ['', 'Blurred video (sensitive elements blurred while it was recorded; the step results above '
                               'come from the run, not from the video):']
-                for actor, name in videos:
-                    target = f'{clean(flow.get("id", "?"))}/{"video" if len(videos) == 1 else "video-" + clean(actor)}' \
-                             + Path(name).suffix.lower()
+                shared, used = {}, {target.parent.name for _, target in copies}
+                place = next(name for name in (journey(flow), *(f'{journey(flow)}-{n}' for n in range(2, len(flows) + 2)))
+                             if name not in used)     # two ids may read the same once masked, and so may two actors
+                for number, (actor, name) in enumerate(videos, 1):
+                    target = f'{place}/{"video" if len(videos) == 1 else "video-" + actors(flow, actor)}'
+                    suffix = Path(name).suffix.lower()
+                    if video_dir / (target + suffix) in [t for _, t in copies]:
+                        target += f'-{number}'
+                    target += suffix
                     copies.append((folder / name, video_dir / target))
-                    lines.append(f'- {clean(actor)}: [{target}]({video_dir.name}/{target})')
-                target = f'{clean(flow.get("id", "?"))}/timeline.json'
-                copies.append((folder / timeline_name, video_dir / target))
+                    shared[actor] = Path(target).name
+                    lines.append(f'- {actors(flow, actor)}: [{target}]({video_dir.name}/{target})')
+                target = f'{place}/timeline.json'
+                timeline = json.loads((folder / timeline_name).read_text(encoding='utf-8'))
+                timeline['videos'] = {actor: shared.get(str(actor), name) for actor, name in timeline['videos'].items()}
+                timeline = redact_document(timeline, keys, args.redact_pattern, personal) if name_actors and 'id' not in keys else \
+                    shared_timeline(timeline, facts, lambda actor: actors(flow, actor), journey(flow), shared)
+                copies.append((timeline, video_dir / target))
                 lines.append(f'- Step timeline: [{target}]({video_dir.name}/{target})')
                 names = [n for n in names if n not in {name for _, name in videos} | {timeline_name}]
             elif reason:
@@ -1183,30 +1335,41 @@ def export_browser_run(root, args):
                 kind = next((k for k, endings in CAPTURE_KINDS if name.lower().endswith(endings)), 'other file')
                 kinds[kind] = kinds.get(kind, 0) + 1
             lines += ['', f'Private captures withheld: {len(names)} (' + ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(kinds.items())) + ')']
-    changes = [c for c in report.get('changes') or [] if isinstance(c, dict)]
+    changes = [c for c in report.get('changes') or [] if isinstance(c, dict) and 'changes' not in keys]
     if changes:
         lines += ['', '## Changes since the compared run', '']
-        lines += [f'- {clean(c.get("id"))}: {clean(c.get("before"))} → {clean(c.get("after"))}' for c in changes]
+        by_id = {str(flow.get('id')): journey(flow) for flow in flows}
+        lines += [f'- {by_id.get(str(c.get("id"))) or view.field(c, "id", "id")}: {view.field(c, "before", "status")} → '
+                  f'{view.field(c, "after", "status")}' for c in changes]
         if report.get('comparison_note'):
-            lines += ['', clean(report['comparison_note'])]
+            lines += ['', view.field(report, 'comparison_note')]
     lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
-              'text typed into the page is shown as <entered text>.']
+              + ('text typed into the page is shown as <entered text>. This copy holds raw text, masked by pattern '
+                 'only: masking is not complete, so a person must read all of it before it is shared.' if args.include_raw else
+                 'only structured facts are shown. Text from the page or from a person is left out: '
+                 '`--include-raw` puts it in, masked by pattern only.')]
     output = '\n'.join(lines)
     # Each line is checked alone: every value was cleaned onto one line, and read together a word ending one
-    # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token.
-    if any(unredacted(line, personal) for line in output.splitlines()):
+    # line and the heading of the next ('... token_type=bearer', '', 'Warnings:') look like a Bearer token. A line holds
+    # several values too ('Rotate DB_PASS: not checked'), hence `joined`.
+    if args.include_raw and any(unredacted(line, personal, joined=True) for line in output.splitlines()):
         raise ValueError('secret signature remains after redaction')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:
         stream.write(output + '\n')
     for source, target in copies:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with source.open('rb') as reader, target.open('xb') as writer:
-            shutil.copyfileobj(reader, writer)
+        if isinstance(source, Path):
+            with source.open('rb') as reader, target.open('xb') as writer:
+                shutil.copyfileobj(reader, writer)
+        else:  # a timeline, rewritten for sharing
+            with target.open('x', encoding='utf-8') as stream:
+                stream.write(json.dumps(source, indent=2) + '\n')
     print(json.dumps({'export': args.out, 'sha256': digest(destination), 'withheld_captures': withheld,
                       **({'blurred_videos': [str(t.relative_to(root)) for _, t in copies]} if video_dir is not None else {}),
-                      'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
-                                         'text and error messages are copied as recorded. Captures remain private.'}))
+                      **({'review_required': RAW_REVIEW + ' Selectors, page text and error messages are copied as '
+                                             'recorded. Captures remain private.'}
+                         if args.include_raw else {'raw_text': raw_text_note(view), 'review_required': FACTS_REVIEW})}))
     return 0
 
 

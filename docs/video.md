@@ -294,7 +294,11 @@ leaves out every capture: they are counted as withheld and never named.
 
 With `--include-blurred-video` each journey's videos are copied, with their
 timeline, into a new folder next to the Markdown (`FILE-videos/F001/video.webm`
-and `FILE-videos/F001/timeline.json`) and linked from it. A video is copied only
+and `FILE-videos/F001/timeline.json`) and linked from it. The copied timeline
+keeps the step numbers, actions, results, offsets and blur confirmation; the names
+of actors become `actor-1`, `actor-2` (also in the file names) and other text is
+left out, as in [every shareable output](shareable-output.md). With `--include-raw`
+its text stays, masked by pattern only. A video is copied only
 when all of these hold, otherwise the Markdown says why it was withheld:
 
 - its `timeline.json` is listed in `summary.json` and still matches its hash;

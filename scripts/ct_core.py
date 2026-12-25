@@ -86,10 +86,15 @@ SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[
 # (zero-width, bidi) and stray control characters are dropped and unusual spaces become plain ones first,
 # so a secret split by an invisible character is still one secret. Still pattern-based: a secret of
 # unknown shape passes.
+def _mixed(chars, marks):
+    """Lookahead: a run of `chars` holds one of `marks`, or a small letter and later a capital (linear time)."""
+    return rf'(?=(?:(?!{marks}){chars})*+{marks}|(?:(?![a-z]){chars})*+[a-z](?:(?![A-Z]){chars})*+[A-Z])'
+
+
 _TC = r'[\w.~+/=-]'
-_TOKENISH = rf'(?={_TC}*(?:[0-9+/=]|[a-z]{_TC}*[A-Z])){_TC}{{8,}}'  # a credential, not a word
+_TOKENISH = _mixed(_TC, '[0-9+/=]') + _TC + '{8,}'  # a credential, not a word
 # Basic credentials are base64 ("user:password"): whole 4-character groups, a digit, symbol or mixed case.
-_BASE64 = (r'(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Za-z0-9+/]*[A-Z]))(?:[A-Za-z0-9+/]{4}){2,}'
+_BASE64 = (_mixed('[A-Za-z0-9+/]', '[0-9+/]') + r'(?:[A-Za-z0-9+/]{4}){2,}'
            r'(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\w+/=-]|\.\w)')
 _DIGEST_PARAM = r'[\w-]+=(?:"[^"\r\n]*"|[^\s,"]+)'
 _PAIR_WORDS = r'(?:password|passwd|secret|token|authorization|cookie|api[-_]?key)'
@@ -118,7 +123,49 @@ _REPLACED = r'<redacted(?: private key| email| phone)?>'
 _ONLY_REDACTED = r'(?:\\*"' + _REPLACED + r'\\*"|\'' + _REPLACED + r"'|" + _REPLACED + ')'
 # What is glued to a quoted value's closing quote ("abc"REST) belongs to the value.
 _GLUED = r'[\w%#.~+/=-]*'
-_PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
+_PCRED = r'(?=[\w.~+/=%-]{6})(?:' + _mixed(r'[\w.~+/=%-]', r'\d') + r'|(?=[\w.~+/=%-]{10}))'
+# Short password names (DB_PASS, db_pass, dbPass, MYSQL_PWD, pass): the word whole or as the last part of a name, but
+# not a count of tests or a stage (tests_pass, first_pass).
+_NOT_COUNT = (r'(?!(?i:(?:[\w.-]{0,64}[_.-])?(?:first|second|third|last|final|smoke|tests|checks|one|two|multi|single|dry|by)'
+              r'[_.-]?pass)(?![a-z]))')
+_PASS_WORD = r'(?:pass|pwd|pw|passphrase|passcode)(?:[_-]?\d{1,3})?(?![\w.-])'
+_PASS_CAMEL = r'[\w.]{0,64}[a-z](?:Pass(?:phrase|code)?|Pwd)\d{0,3}(?![\w.-])'
+_PASS_NAME = r'(?<![\w.-])' + _NOT_COUNT + r'(?:(?i:(?:[\w.-]{0,64}[_.-])?' + _PASS_WORD + ')|' + _PASS_CAMEL + ')'
+_PASS_PART_NAME = r'(?<![\w.-])' + _NOT_COUNT + r'(?:(?i:[\w.]{1,64}[_.]' + _PASS_WORD + ')|' + _PASS_CAMEL + ')'
+# PWD and OLDPWD hold a folder (PWD=/home/ci, PWD=$(pwd)); MYSQL_PWD does not.
+_FOLDER = r'(?:~?/|\.{1,2}/|[A-Za-z]:[\\/]|\$(?:[({]|PWD\b|HOME\b))'
+_NOT_FOLDER = r'(?!["\']?(?i:(?:old)?pwd)["\']?\s{0,8}[=:]\s{0,8}["\']?' + _FOLDER + ')'
+_PLACEHOLDER = r'<(?!redacted)(?:[a-z][a-z _-]{0,40}|[A-Z][A-Z _-]{0,40})>(?!\w)'
+# What such a name holds when it is not a password: a result (pass=12, "pass": "3 of 4"), nothing, or a placeholder. The
+# whole value has to be one, up to what may follow it in a sentence, a query, a list or JSON: 42?x... is a password.
+_PASS_RESULT = (r'(?:(?i:[-+]?\d{1,5}(?:\.\d{1,3})?(?: ?(?:%|ms|s))?(?:(?:/| of )\d{1,5})?|true|false|yes|no|ok|on|off|none|null|'
+                r'undefined|unset|empty|missing|required|string|all|pass(?:ed)?|fail(?:ed)?|skip(?:ped)?|done)|' + _PLACEHOLDER + ')')
+_PASS_ORDINARY = (r'(?:(?:"' + _PASS_RESULT + r'"|\'' + _PASS_RESULT + r'?\'|\\"' + _PASS_RESULT + r'\\")(?=,\\{0,3}["\'])|'
+                  r'(?:"' + _PASS_RESULT + r'"|\'' + _PASS_RESULT + r'?\'|\\"' + _PASS_RESULT + r'\\"|[(`]?' + _PASS_RESULT + ')'
+                  r'(?:[\\"\'`*.,;:!?)\]}|]{0,6}(?:\s|\Z)|\\[nrt]|</|\[[\d;]{0,8}m|'
+                  r'(?:[,;|&]|&amp;)[a-z_]{2,40}=\d{1,5}(?!\w)|\\{0,3}["\'][,:}\]>]))')
+# A quote that ends the string it is in, by what follows it (a comma, a bracket, the end); a password may start with a
+# sign after its opening quote.
+_AFTER = r'(?:\s|\Z|:(?:[\[{]|true|false|null)|[)\]},;:]{1,6}(?:\\{0,3}["\']|\s|\Z)|["\'`]{1,3}(?:\s|\Z))'
+_CLOSING = r'\\{0,3}["\']' + _AFTER
+# A value without quotes around it, up to the next space, a closing tag, or a quote that ends a string; any other quote is
+# part of it.
+_LESS = r'<(?!redacted|/[A-Za-z][\w-]{0,15}>)'
+_WORD = r'(?:[^\s"<\\]|"(?!' + _AFTER + r')|\\(?!\\{0,3}"' + _AFTER + ')|' + _LESS + ')++'
+# A header or field named for authentication (X-Auth, proxyAuthorization), not author, authority or authenticated.
+_AUTH_NAME = r'[\w-]{0,64}(?i:auth(?!or(?!i[sz])|entic(?!ation)))[\w-]{0,64}'
+# Text that looks generated: a digit, a capital inside a word or after a sign, or a sign before a letter (not the * and
+# [ of Markdown at the start of a word).
+_GENERATED = r'(?=\S{0,200}?(?:\d|[a-z][^\w\s]{0,3}[A-Z]|[A-Z]{2}[a-z]{2}|[!@#$%^&=+|~?{}\\<>]\w|\w[*\[\]]\w))'
+# Basic and a value that looks generated, or one of eight or more characters that ends the line or the string. A challenge
+# (Basic realm="app") and prose (basic authentication, basic usage of ...) are not credentials.
+_BASIC_VALUE = (r'(?i:basic)[ \t]{1,8}(?!<redacted|' + _PLACEHOLDER + r'|(?i:realm|charset)=|(?i:auth\w*|access|login|scheme|'
+                r'base64|credentials?|headers?)(?![\w~+/=:]|\.\w))(?:' + _GENERATED
+                + r'|(?=[^\s"\'<]{8,200}(?:\\{0,3}["\']|[ \t]{0,8}(?:[\r\n]|\Z))))')
+
+
+# What follows the colon when curl's argument is a URL (https://...) and not user:password.
+_URL_REST = '(?:' + '|'.join(rf'(?<={scheme}:)//' for scheme in ('http', 'https', 'ftp', 'socks4', 'socks5', 'socks5h')) + ')'
 
 
 def _header_lines():
@@ -167,6 +214,64 @@ def _quoted_pairs():
     for quote, body in _QUOTED:
         yield ('quoted header', r'(?i:(\\?["\'](?:' + _HEADER + r')\\?["\']\s*[:,]\s*b?' + quote + r'))(?!<redacted)'
                + body + r'(?:(?=' + quote + r')(?!' + quote + r'\s*:)|(?=[\r\n]|\Z))', r'\1<redacted>')
+
+
+def _text_rules():
+    """Rules for plain text, best effort for `ct.py export --include-raw`: a short password name (DB_PASS=...), Basic in a
+    header of another name than Authorization, "the password's ..." in a sentence, and curl's user option. They are
+    small on purpose and hide too much rather than too little after a name that means a password; docs/retention.md
+    lists what they miss. Each reads one command, assignment or sentence, so they run on one string at a time
+    (TEXT_RULES)."""
+    # DB_PASS=..., and with a colon a name of several parts (db_pass: ...): a bare one there may be prose (PASS: test_a).
+    # `pass == total` compares, `renderPass = new Pass()` and `pw = start()` are code, and in `DB_PASS= next` the value is
+    # empty. In a query or a form (&pass=...) the value ends at the next `&`.
+    done = '(?!' + _ONLY_REDACTED + ')(?!' + _PASS_ORDINARY + ')'
+    code = r'(?![ \t]{0,8}(?:(?:new|await|function|this|self|process|os)\b|[A-Za-z_.]{1,60}\())'
+    equals = r'(?:=(?![ \t])|[ \t]{1,8}=' + code + r')(?!={1,2}[ \t]{0,8}(?:[a-z_.]{0,40}|\d{1,5})[);:]?(?:\s|\Z))'
+    quoted = '(?:' + '|'.join(quote + body + '(?:' + quote + ')?' for quote, body in _QUOTED) + ')'
+    yield 'secret assignment', (
+        '((?:(?<![?&])' + _NOT_FOLDER + _PASS_NAME + equals + '|' + _PASS_PART_NAME + r':(?![:/=]))[ \t]{0,8})(?!' + _CLOSING + ')'
+        + done + '(?:' + quoted + r'(?:(?![,;:)\]}])' + _WORD + ')?|' + _WORD + ')'), r'\1<redacted>'
+    yield 'secret assignment', (r'((?<=[?&])' + _PASS_NAME + '=)' + done + '(?!' + _PASS_RESULT + r'&)(?:[^\s&"<]|'
+                                 + _LESS + ')++'), r'\1<redacted>'
+    # "DB_PASS": "..." as data, also inside escaped JSON, and a number of six or more digits there.
+    names = '(?:"' + _PASS_NAME + '"|\'' + _PASS_NAME + "')"
+    values = '(?:' + '|'.join(quote + body + quote + '?' for quote, body in _QUOTED[:2]) + r'|\d{6,20}(?![\w.]))'
+    yield 'secret assignment', '(' + _NOT_FOLDER + names + r'\s{0,8}(?::|=>)\s{0,8})' + done + values, r'\1"<redacted>"'
+    quote, body = _QUOTED[2]
+    yield 'secret assignment', ('(' + quote + _PASS_NAME + quote + r'\s{0,8}:\s{0,8})(?!\\"<redacted)' + done + '(?:' + quote + body
+                                + '(?:' + quote + r')?|\d{6,20}(?![\w.]))'), r'\1\\"<redacted>\\"'
+
+    yield 'basic credentials', (r'((?<![\w-])' + _AUTH_NAME + r'(?:\\{0,3}["\'])?\s{0,8}[:=,]\s{0,8}(?:\[\s{0,8})?(?:\\{0,3}["\'])?)'
+                                + _BASIC_VALUE + _WORD), r'\1<redacted>'
+
+    # "the password's length", "the token's expiresAt", "the password's 8-character minimum", "the token's 3600s lifetime"
+    # and "the token's SHA-256 digest" stay: a value has to look generated.
+    prose = (r'(?:\d{1,5}[a-z]{0,3}(?:-[a-z]{1,20}){0,3}|\d{4}-\d\d-\d\d\S{0,40}|[a-z]{2,40}(?:[A-Z][a-z]{1,40}){1,4}|'
+             r'(?i:sha|md|base|utf|hs|rs|es|aes|rfc|oauth)-?\d{1,5}|https?://\S{0,200})(?=[.,;:!?)\]}"\'`*]{0,6}(?:\s|\Z))')
+    yield 'possessive secret', (r'((?i:\b(?:password|passwd|passphrase|passcode|secret|token|api[ _-]?key)\\{0,3}[\'\u2019]s)[ \t]{0,8}'
+                                r':?[ \t]{1,8}(?:\\{0,3}["\'])?+)(?!<redacted)(?!' + prose + r')(?=\S{4})' + _GENERATED + _WORD), r'\1<redacted>'
+
+    # curl's user option (-u, also last in a group such as -sSu, -U, --user, --proxy-user) with user:password; the user
+    # is kept. The arguments before it are read one by one, a quoted one as a whole, so the text ends where the command
+    # does (`curl ... && docker run -u node:node`, the end of a JSON string) and at the next `curl` (linear time).
+    whole = r'(?:"(?:[^"\\]|\\[\s\S])*+"|\'[^\']*+\'|\\"(?:[^"\\]|\\[^"])*+\\")'
+    gap = r'(?<!;)(?:[ \t]|[\\^`]\r?\n)++'
+    argument = r'(?![;|&]|(?i:curl)\b)(?:(?:-\w|[^\s"\'=]{1,64}=)?' + whole + r'|[^\s"\']++)'
+    option = r'(-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user(?![\w-]))'
+    prose = '(?!' + gap + r'[A-Za-z]{1,40}[,.]?' + gap + r'[^\s-])'      # curl docs, then run ...
+    command = r'(?<![\w-])(?i:curl(?:\.exe)?)' + prose + '(?:' + gap + argument + '){0,200}?' + gap + option + '(?:=|' + gap + ')?+'
+    # The same as a printed argument list: ["curl", "-u", "admin:..."].
+    comma = r'\s{0,64},\s{0,64}'
+    listed = (r'["\'](?:[^"\'\s]{0,200}/)?(?i:curl(?:\.exe)?)["\'](?:' + comma + r'(?!["\'](?i:curl)["\'])' + whole + '){0,200}?' + comma
+              + r'(?:["\'](?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user)["\']' + comma + r'["\']|["\']--(?:proxy-)?user=)')
+    rest = '(?!' + _URL_REST + '|<redacted|' + _PLACEHOLDER + ')'
+    for quote, body in _QUOTED:
+        # An apostrophe inside a shell argument is written '\\'' or '"'"'.
+        glued = r'(?:\'(?:\\\'|"\'")\'(?:' + body + ')?)*+' if quote == "'" else ''
+        yield 'curl user', '(' + command + quote + r'[^:"\'\r\n]{0,128}:)' + rest + body + glued, r'\1<redacted>'
+    yield 'curl user', '(' + command + r'[^\s:"\'<]{0,128}:)' + rest + _WORD, r'\1<redacted>'
+    yield 'curl user', ('(' + listed + r'[^:"\'\r\n]{0,128}:)' + rest + r'(?:[^"\\\r\n]|\\.)+?(?=["\']\s{0,64}[,\]])'), r'\1<redacted>'
 
 
 SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
@@ -230,7 +335,11 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                           r'''["']?[ \t]*[=:][ \t]*))'''
                           r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:(?:"[^"\r\n]+"|'[^'\r\n]+')''' + _GLUED + r'''|[^&\s"<>]+)''',
      r'\1<redacted>'),
+    *_text_rules(),
 ))
+TEXT_RULES = frozenset(re.compile(pattern) for _, pattern, _ in _text_rules())
+# The other patterns: those that also read several strings as one text (redact_document).
+SHARED_PATTERNS = tuple(rule for rule in SECRET_PATTERNS if rule[1] not in TEXT_RULES)
 # The rules of the first version (v1), kept word for word: redact() and the export check used V1_PATTERNS,
 # the review packet ran V1_STRICT_PATTERNS first. They run as well as the patterns above (redact_text,
 # _own_spans), and where both match the larger part goes, so nothing v1 hid can come through.
@@ -250,8 +359,11 @@ V1_STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pa
     ('v1 secret name', r'''(?i:\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'''
                        r'''credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+))''', r'\1<redacted>'),
 ))
-# What counts as a secret left in text: SECRET_PATTERNS and v1's check (its first pattern).
+# What counts as a secret left in text: SECRET_PATTERNS and v1's check (its first pattern). JOINED_TEXT is the same
+# without TEXT_RULES, for several strings in one text (JSON as written, strings read together): there the end of one
+# string and the start of the next would read as one command or assignment.
 SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]))
+JOINED_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SHARED_PATTERNS + V1_PATTERNS[:1]))
 # Personal data, masked in what leaves the machine (ct.py export, ct-summary, the dashboard, the review
 # packet) and checked by ct-trace `personal: true`. Receipts and other local records keep it. A phone
 # number needs a shape a run of numbers does not have (a leading + with separated groups or 11 to 15
@@ -384,21 +496,55 @@ def _caller_rules(extra_keys=(), patterns=()):
     return rules + [(re.compile(pattern), '<redacted>') for pattern in patterns]
 
 
-def redact_text(text, personal=False, strict=False, extra=()):
+def redact_text(text, personal=False, strict=False, extra=(), text_rules=True):
     """`text` with every SECRET_PATTERNS match replaced (_redact_once), again until nothing changes (at most
     four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret.
     `extra`: the caller's own rules (_caller_rules), replaced after the others in the first round only (an
-    unquoted value runs to the end of the line, so read again it would take what follows a quoted value)."""
+    unquoted value runs to the end of the line, so read again it would take what follows a quoted value).
+    TEXT_RULES run after all of that, on what it left, so they only ever hide more: run before, a value of theirs could
+    take the word that a phone number or the caller's own rule is found by, and the rest would stay. What is
+    left of a value that starts with an earlier replacement goes too (_rest_hidden)."""
     out = text
     for n in range(4):
-        new = _redact_once(out, personal, strict, () if n else extra)
+        new = _redact_once(out, personal, strict, () if n else extra, False)
+        if new == out:
+            break
+        out = new
+    if not text_rules:
+        return out
+    out = _rest_hidden(out)
+    for _ in range(4):
+        new = _redact_once(out)
         if new == out:
             break
         out = new
     return out
 
 
-def _redact_once(text, personal=False, strict=False, extra=()):
+def _rest_hidden(text):
+    """`text` with each value of TEXT_RULES that holds an earlier replacement and more (DB_PASS=<redacted email>#rest)
+    hidden whole. Each replacement is read as one letter for that; a value that is only one stays as it is."""
+    done = sorted(set(_REPLACEMENT.findall(text)))
+    if not done:
+        return text
+    letters = dict(zip(done, (chr(n) for n in range(0xE000, 0xF900) if chr(n) not in text)))
+    either = '[' + ''.join(letters.values()) + ']'
+    text = _REPLACEMENT.sub(lambda m: letters[m.group()], text)
+
+    def hidden(m, replacement):
+        made = m.expand(replacement)
+        value = m.group()[len(made) - len('<redacted>'):]
+        return made if re.search(either, value) and re.sub(either, '', value).strip('"\'\\ ,;)]}') else m.group()
+
+    for _, pattern, replacement in SECRET_PATTERNS:
+        if pattern in TEXT_RULES:
+            text = pattern.sub(lambda m, r=replacement: hidden(m, r), text)
+    for replacement, letter in letters.items():
+        text = text.replace(letter, replacement)
+    return text
+
+
+def _redact_once(text, personal=False, strict=False, extra=(), text_rules=True):
     """`text` with every SECRET_PATTERNS match replaced; also STRICT_PATTERNS and PERSONAL_PATTERNS when asked.
     Text with nothing to replace comes back as it was; otherwise as plain_text() with the matches replaced.
     The patterns replace in turn; then whatever is still there of
@@ -411,14 +557,15 @@ def _redact_once(text, personal=False, strict=False, extra=()):
       hid comes through,
     goes as well: next to a replacement it joins it, anywhere else it becomes <redacted>."""
     plain, src = _plain_map(text)
-    cur, origin = _replace_tracked([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+    cur, origin = _replace_tracked([(p, r) for _, p, r in (SECRET_PATTERNS if text_rules else SHARED_PATTERNS)
+                                    + (STRICT_PATTERNS if strict else ())
                                     + (PERSONAL_PATTERNS if personal else ())] + list(extra), plain)
     v1_hidden = _v1_hidden(text, plain, src, strict, extra)
     if origin is None and v1_hidden is None:
         return text
     hidden = bytearray(len(plain)) if v1_hidden is None else v1_hidden
     # Secrets only: an email address read on the text as it was can take a URL password's tail.
-    for a, b in _own_spans(plain, strict=strict) if origin is not None else ():
+    for a, b in _own_spans(plain, strict=strict, text_rules=text_rules) if origin is not None else ():
         hidden[a:b] = b'\x01' * (b - a)
     origin = list(range(len(plain))) if origin is None else origin
     cur = plain if cur is None else cur
@@ -439,10 +586,10 @@ def _redact_once(text, personal=False, strict=False, extra=()):
     return ''.join(out)
 
 
-def secret_found(text):
+def secret_found(text, joined=False):
     """Whether `text` holds a SECRET_PATTERNS shape (read as plain_text), or v1's shape read on the raw text
-    as v1's check read it."""
-    return bool(SECRET_TEXT.search(plain_text(text)) or V1_PATTERNS[0][1].search(text))
+    as v1's check read it. `joined`: the text holds several strings (JOINED_TEXT)."""
+    return bool((JOINED_TEXT if joined else SECRET_TEXT).search(plain_text(text)) or V1_PATTERNS[0][1].search(text))
 
 
 def personal_found(text):
@@ -450,9 +597,10 @@ def personal_found(text):
     return bool(PERSONAL_TEXT.search(plain_text(text)))
 
 
-def unredacted(text, personal=False):
-    """Whether `text` still holds a secret shape (or, with `personal`, an email address or phone number)."""
-    return secret_found(text) or (personal and personal_found(text))
+def unredacted(text, personal=False, joined=False):
+    """Whether `text` still holds a secret shape (or, with `personal`, an email address or phone number).
+    `joined`: the text holds several strings, such as JSON as written."""
+    return secret_found(text, joined) or (personal and personal_found(text))
 
 
 def text_leaves(value):
@@ -477,10 +625,11 @@ def _put_leaves(value, new):
     return value
 
 
-def _patterns(personal=False, strict=False, patterns=()):
+def _patterns(personal=False, strict=False, patterns=(), text_rules=True):
     """(compiled pattern, replacement) for SECRET_PATTERNS and V1_PATTERNS, then STRICT_PATTERNS and
-    V1_STRICT_PATTERNS and PERSONAL_PATTERNS when asked, then the caller's own `patterns` (replaced whole)."""
-    return ([(p, r) for _, p, r in SECRET_PATTERNS + V1_PATTERNS
+    V1_STRICT_PATTERNS and PERSONAL_PATTERNS when asked, then the caller's own `patterns` (replaced whole). Without
+    `text_rules`, TEXT_RULES are left out."""
+    return ([(p, r) for _, p, r in (SECRET_PATTERNS if text_rules else SHARED_PATTERNS) + V1_PATTERNS
              + (STRICT_PATTERNS + V1_STRICT_PATTERNS if strict else ())
              + (PERSONAL_PATTERNS if personal else ())] + [(re.compile(p), '<redacted>') for p in patterns])
 
@@ -531,7 +680,7 @@ def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
     joined = joiner.join(plains)
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
     crossing = []
-    for pattern, _ in _patterns(personal, strict, patterns):
+    for pattern, _ in _patterns(personal, strict, patterns, text_rules=False):
         for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
             if bisect.bisect_right(starts, start) < bisect.bisect_right(starts, max(start, end - 1)):
                 crossing.append((start, end))
@@ -557,23 +706,23 @@ def stream_secret_found(strings):
     in the joined text, or starting where a piece starts (_piece_starts)."""
     plains = [plain_text(s) for s in strings]
     joined = ''.join(plains)
-    if SECRET_TEXT.search(joined) or V1_PATTERNS[0][1].search(''.join(strings)):
+    if JOINED_TEXT.search(joined) or V1_PATTERNS[0][1].search(''.join(strings)):
         return True
     starts, pos = [], 0
     for text in plains:
         starts.append(pos)
         pos += len(text)
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
-    return any(True for _ in _piece_starts(SECRET_TEXT, joined, heads))
+    return any(True for _ in _piece_starts(JOINED_TEXT, joined, heads))
 
 
-def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False):
+def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False, text_rules=True):
     """The parts of `text` (plain) that redact_text() and the caller's `patterns` replace, each match read
     on the text as it is: what a replacement keeps (a header name, `password=`) is left out. `v1_only`: only
     V1_PATTERNS (and V1_STRICT_PATTERNS)."""
     spans = []
     rules = ([(p, r) for _, p, r in V1_PATTERNS + (V1_STRICT_PATTERNS if strict else ())] if v1_only
-             else _patterns(personal, strict, patterns))
+             else _patterns(personal, strict, patterns, text_rules))
     for pattern, replacement in rules:
         groups = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
         for m in pattern.finditer(text):
@@ -619,7 +768,7 @@ def _lines_spans(strings, joiner='\n', personal=False, strict=False, patterns=()
 def _stream_spans(strings, personal=False, strict=False, patterns=()):
     """{string index: spans} for redact_stream."""
     plains, found = _across_spans(strings, '', False, strict, patterns)
-    return {i: spans + _own_spans(plains[i], personal, strict, patterns) + _v1_spans(strings[i], strict)
+    return {i: spans + _own_spans(plains[i], personal, strict, patterns, text_rules=False) + _v1_spans(strings[i], strict)
             for i, spans in found.items()}
 
 
@@ -675,8 +824,8 @@ def leaf_streams(value):
     return [g for g in groups.values() if len(g) > 1]
 
 
-def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
-    """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret
+def _redact_joined(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
+    """redact_document() without TEXT_RULES and the short names: redact() for a whole document, also catching a secret
     split across its strings (redact_across): all of them read as lines, and the strings under one path
     (leaf_streams) read as one text cut anywhere and as lines on their own, so a token cut mid-token between
     two records or two list items is caught, and so is a header whose value is in the next record."""
@@ -697,7 +846,7 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
     found = {}
     rules = _caller_rules(extra_keys, patterns)
     for i, text in enumerate(leaves):
-        found[i] = _v1_spans(text, strict, rules) + _own_spans(plain_text(text), personal, strict, patterns)
+        found[i] = _v1_spans(text, strict, rules) + _own_spans(plain_text(text), personal, strict, patterns, text_rules=False)
     for group in leaf_streams(value):
         texts = [leaves[i] for i in group]
         for spans in (_stream_spans(texts, personal, strict, patterns),
@@ -709,7 +858,7 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
             leaves[i] = _masked_raw(leaves[i], spans)
     value = _put_leaves(value, iter(leaves))
     value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
-    value = redact(value, extra_keys, patterns, personal, strict)
+    value = redact(value, extra_keys, patterns, personal, strict, text_rules=False)
     # Personal data is not looked for across the streams: read with nothing between, a file name ending one
     # string and a word starting the next look like an email address (icon@3x.avif + http...).
     leaves = list(text_leaves(value))
@@ -718,24 +867,83 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
             leaves[i] = text
     # Last, the rules that read a string as a name (a {name, value} pair, a header name followed by its value
     # in a list) are read on the document as it was: a joined match may have masked the name itself.
-    return _keyed_hidden(original, _put_leaves(value, iter(leaves)))
+    return _keyed_hidden(original, _put_leaves(value, iter(leaves)), text_rules=False)
 
 
-def _keyed_hidden(original, value):
+def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
+    """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret split across
+    its strings (_redact_joined). TEXT_RULES and the short names come after that and read one string at a time: run
+    earlier, a value of theirs could take the name of a secret that the joined readings look for, and the rest of
+    that secret would stay. So they only ever hide more."""
+    return _keyed_hidden(value, redact(_redact_joined(value, extra_keys, patterns, personal, strict, joiner)))
+
+
+_NAMED_PASS = re.compile(_PASS_NAME)
+_NAMED_AUTH = re.compile(_AUTH_NAME)
+_ORDINARY_PASS = re.compile(_PASS_RESULT + '[.,;:!]{0,2}')
+_BASIC = re.compile(_BASIC_VALUE)
+_CURL = re.compile(r'(?i:(?:\S*[/\\])?curl(?:\.exe)?)')
+_CURL_USER_OPTION = re.compile(r'-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user')
+_CURL_USER_VALUE = re.compile(r'([^:]*:)(?!' + _URL_REST + ').+', re.S)
+_CURL_USER_GLUED = re.compile(r'((?:-[A-Za-z]{0,8}[uU]|--(?:proxy-)?user=)[^:]*:)(?!' + _URL_REST + ').+', re.S)
+
+
+def _names_secret(name, value, short_names=True):
+    """Whether a field called `name` (a dict key, or the name of a {name, value} pair) holds a secret: SECRET_KEY
+    names whatever the value; a short password name (DB_PASS) with text that is not a result or a folder, or with a
+    number of six or more digits; and a header named like X-Auth with Basic credentials. A list holds one when an item
+    of it does, but not under a bare `pass`, which lists what passed. Without `short_names`, only SECRET_KEY counts."""
+    if SECRET_KEY.search(name) or not short_names:
+        return bool(SECRET_KEY.search(name))
+    name = name.strip()
+    if isinstance(value, list):
+        return name.lower() != 'pass' and any(_names_secret(name, item) for item in value if not isinstance(item, (dict, list)))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return abs(value) >= 100000 and bool(_NAMED_PASS.fullmatch(name))
+    if not isinstance(value, str) or not value.strip():
+        return False
+    text = value.strip()
+    if _NAMED_PASS.fullmatch(name):
+        folder = name.lower() in ('pwd', 'oldpwd') and re.match(_FOLDER, text)
+        return not _ORDINARY_PASS.fullmatch(text) and not folder
+    return bool(_NAMED_AUTH.fullmatch(name) and _BASIC.match(text))
+
+
+def _neighbour_hidden(items, text_rules=True):
+    """{index: what to keep} for the items of a list that are secret because of an item before them: the value after a
+    header name (Node's rawHeaders, [["Authorization", "..."]]), of which nothing is kept (None), and, in an argument
+    list that runs curl, the user:password of its user option, of which the user is (a pattern: its group 1). Without `text_rules`, only the first."""
+    out = {}
+    for i in range(len(items) - 1):
+        name, value = items[i], items[i + 1]
+        if isinstance(name, str) and isinstance(value, str) and (
+                _HEADER_NAME.fullmatch(name.strip())
+                or (text_rules and _NAMED_AUTH.fullmatch(name.strip()) and _BASIC.match(value.strip()))):
+            out[i + 1] = None
+    if not text_rules:
+        return out
+    curl = next((i for i, v in enumerate(items) if isinstance(v, str) and _CURL.fullmatch(v.strip())), None)
+    for i in range(curl + 1, len(items)) if curl is not None else ():
+        if isinstance(items[i], str) and i not in out:
+            after = isinstance(items[i - 1], str) and _CURL_USER_OPTION.fullmatch(items[i - 1])
+            pattern = _CURL_USER_VALUE if after else _CURL_USER_GLUED
+            if pattern.fullmatch(items[i]):
+                out[i] = pattern
+    return out
+
+
+def _keyed_hidden(original, value, text_rules=True):
     """`value` (redact() of `original` after masking) with '<redacted>' wherever redact() hides a value
     because of a name read on `original`: the value of a {name, value} pair whose name names a secret, and
-    the item after a header name in a list. `value` has `original`'s shape, item for item."""
+    the items of a list that _neighbour_hidden finds. `value` has `original`'s shape, item for item."""
     if isinstance(original, dict) and isinstance(value, dict) and len(original) == len(value):
-        pair = isinstance(original.get('name'), str) and SECRET_KEY.search(original['name'])
-        return {k: '<redacted>' if pair and ok == 'value' else _keyed_hidden(ov, v)
+        pair = isinstance(original.get('name'), str) and _names_secret(original['name'], original.get('value'), text_rules)
+        return {k: '<redacted>' if (pair and ok == 'value') or _names_secret(str(ok), ov, text_rules) else _keyed_hidden(ov, v, text_rules)
                 for (ok, ov), (k, v) in zip(original.items(), value.items())}
     if isinstance(original, list) and isinstance(value, list) and len(original) == len(value):
-        out = [_keyed_hidden(o, v) for o, v in zip(original, value)]
-        for i in range(len(original) - 1):
-            if isinstance(original[i], str) and _HEADER_NAME.fullmatch(original[i].strip()) \
-                    and isinstance(original[i + 1], str):
-                out[i + 1] = '<redacted>'
-        return out
+        hidden = _neighbour_hidden(original, text_rules)
+        return [('<redacted>' if not (hidden[i] and v.endswith(':<redacted>')) else v) if i in hidden
+                else _keyed_hidden(o, v, text_rules) for i, (o, v) in enumerate(zip(original, value))]
     return value
 
 
@@ -744,11 +952,11 @@ def document_unredacted(value, personal=False):
     the strings under one path (leaf_streams) read as lines or (secrets only) as streams, or a private key whose lines are dict keys (as base did, the key block read
     with the keys in place)."""
     leaves = list(text_leaves(value))
-    if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal):
+    if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal, joined=True):
         return True
     for group in leaf_streams(value):
         texts = [leaves[i] for i in group]
-        if stream_secret_found(texts) or unredacted('\n'.join(texts), personal):
+        if stream_secret_found(texts) or unredacted('\n'.join(texts), personal, joined=True):
             return True
     keyed = '\n'.join(_all_strings(value))
     return any(name == 'private key' and pattern.search(plain_text(keyed)) for name, pattern, _ in SECRET_PATTERNS)
@@ -1295,21 +1503,62 @@ def support_bytecode(parts):
             and parts[-1].lower().endswith('.pyc') and not support_skipped(parts[:-2]))
 
 
-def _files_below(root, folder):
-    """Project-relative paths of the files below `folder`, through linked folders (each real folder once)."""
-    out, seen = set(), set()
-    for directory, dirs, files in os.walk(root / folder, followlinks=True):
-        real = os.path.realpath(directory)
-        if real in seen:
-            dirs[:] = []
-            continue
-        seen.add(real)
-        dirs[:] = [d for d in dirs if d not in GENERATED and d != '.git']
-        out.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+MAX_LINKED_FOLDERS = 1_000   # folders _files_below lists again under another name before it stops adding names
+
+
+def _files_below(root, folder, cut=None):
+    """Project-relative paths of the files below `folder`, through linked folders: under every name that does not
+    pass through one real folder twice (which ends a loop of links), so the names do not depend on the order of the
+    walk. Names through fewer links come first; past MAX_LINKED_FOLDERS folders listed again under another name, a
+    folder is listed only when it was not listed yet, and `folder` is added to the set `cut`."""
+    out, seen, again = set(), set(), 0
+    level = [(root / folder, frozenset())]   # each folder with the real folders its name passes through before it
+    while level:
+        links = []   # walked next: names through one more link
+        for start, above in level:
+            passed = {}
+            for directory, dirs, files in os.walk(start):
+                real = os.path.realpath(directory)
+                if real in above or (real in seen and again >= MAX_LINKED_FOLDERS):
+                    if real not in above and cut is not None:
+                        cut.add(folder)
+                    dirs[:] = []
+                    continue
+                again += real in seen
+                seen.add(real)
+                passed[directory] = passed.get(os.path.dirname(directory), above) | {real}
+                dirs[:] = sorted(d for d in dirs if d not in GENERATED and d != '.git')
+                links += [(Path(directory) / d, passed[directory]) for d in dirs
+                          if os.path.islink(os.path.join(directory, d))]
+                out.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+        level = links
     return out
 
 
-def _own_files(root):
+def _unlisted_files(root, missing, read, cut=None):
+    """Project-relative files on disk for `missing`, the names a relative import may mean that the list of project
+    files does not hold: the import opens them all the same, when the test is named in another letter case on a disk
+    that ignores case, when a link on the way is in no list, or when Git ignores the file. Each is given as the import
+    names it, so what it imports in turn is looked up beside it. Folders the list leaves out stay out. A file in
+    `read` (real paths of the files read so far) is not given again under another name, and one not read yet under
+    one name at a time, so imports through links that go round come to an end."""
+    out = set()
+    for name in sorted(missing):
+        parts = name.split('/')
+        if parts[0] in ('', '.', '..') or '.git' in parts or GENERATED & set(parts):
+            continue
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            out.add(name)
+        elif os.path.isdir(path):
+            out |= _files_below(root, name, cut)
+    first = {}
+    for name in sorted(out):
+        first.setdefault(os.path.realpath(root / name), name)
+    return {name for real, name in first.items() if real not in read}
+
+
+def _own_files(root, cut=None):
     """Files in the audit's own folders at the project root that Git tracks or does not ignore (a plain walk
     outside Git), without .git, the run records or the tests folders. A test can import a helper kept there."""
     def skip(name):
@@ -1317,12 +1566,15 @@ def _own_files(root):
         return not own_path(name) or '.git' in parts or parts[0] in SUPPORT_DIRS or parts[:2] == ('.clickthrough', 'runs')
     listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
                              '--', *sorted(OWN - set(SUPPORT_DIRS) - {'.git'})], capture_output=True)
-    if listed.returncode == 0:
-        return {n for n in os.fsdecode(listed.stdout).split('\0') if n and not skip(n)}
     out = set()
-    for folder in sorted(OWN - set(SUPPORT_DIRS) - {'.git'}):
+    if listed.returncode == 0:
+        out = {n for n in os.fsdecode(listed.stdout).split('\0') if n and not skip(n)}
+        folders = [n for n in sorted(out) if (root / n).is_symlink()]   # Git lists a linked folder as the link
+    else:
+        folders = sorted(OWN - set(SUPPORT_DIRS) - {'.git'})
+    for folder in folders:
         if (root / folder).is_dir():
-            out.update(n for n in _files_below(root, folder) if not skip(n))
+            out.update(n for n in _files_below(root, folder, cut) if not skip(n))
     return out
 
 
@@ -1385,27 +1637,31 @@ def _test_imports(root, test_file, names=None):
     except ValueError as exc:
         return {'files': {}, 'sha256': hashlib.sha256(json.dumps({}).encode()).hexdigest(),
                 'unresolved': [{'path': str(test_file), 'reason': f'the test file cannot be read: {exc}'}]}
+    cut = set()
     if names is None:
         # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
         # test may reach a file outside them. A linked folder is read through the link, as Python would.
         names = set(product_files(root))
         for name in sorted(names):
             if (root / name).is_symlink() and (root / name).is_dir():
-                names.update(_files_below(root, name))
+                names.update(_files_below(root, name, cut))
         for folder in SUPPORT_DIRS:
-            names.update(_files_below(root, folder))
-        names.update(_own_files(root))
+            names.update(_files_below(root, folder, cut))
+        names.update(_own_files(root, cut))
     names = set(names)
     # A test file Python may run is read as Python whatever its name: `python3 clickthrough-tests/F002`, or one
     # run as its own program with a Python first line, has no .py to go by.
     python = runs_as_python(root / test_file, affected.JS_HOSTS + affected.STYLES)
     while True:
-        modules = set()
-        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules, python=python)
+        modules, missing = set(), set()
+        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules, python=python,
+                                                missing=missing)
         # A source file Git ignores is in no product hash, yet Python finds it like any other: a package folder
         # of a plain __init__.py is found before a module of the same name. Each one Python may load for a module
-        # the test imports is read too, and what it imports followed.
-        more = _ignored_sources(root, modules) - names
+        # the test imports is read too, and what it imports followed. So is each file on disk that a relative
+        # JavaScript or style import names and the list does not.
+        read = {os.path.realpath(root / name) for name in (test_file, *files)}
+        more = (_ignored_sources(root, modules) | _unlisted_files(root, missing, read, cut)) - names
         if not more:
             break
         names |= more
@@ -1434,6 +1690,9 @@ def _test_imports(root, test_file, names=None):
             continue
         found[name] = content_digest(path)  # through a link, the content it points at
     opaque = dict(opaque)
+    for folder in cut:
+        opaque.setdefault(folder, f'holds links that give more than {MAX_LINKED_FOLDERS} folders another name, so a '
+                                  f'Python import through one of them may not be followed')
     for name in [test_file, *files]:
         if name not in opaque and (name.endswith('.py') or (name == test_file and python)):
             runs = _runs_code_text(root / name)
@@ -1914,35 +2173,376 @@ def support_digest_at(root, registry, commit):
     return h.hexdigest()
 
 
-def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
-    """`value` with secrets replaced: keys that name a secret, the value of a {name, value} pair whose name
-    does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]), and
-    SECRET_PATTERNS in text, dict keys included; `personal` and `strict` add PERSONAL_PATTERNS and
-    STRICT_PATTERNS (redact_text). A secret split across several strings is redact_document's job."""
+def redact(value, extra_keys=(), patterns=(), personal=False, strict=False, text_rules=True):
+    """`value` with secrets replaced: keys that name a secret (_names_secret), the value of a {name, value} pair
+    whose name does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]) or after
+    curl's user option in its argument list (_neighbour_hidden), and SECRET_PATTERNS in text, dict keys included;
+    `personal` and `strict` add PERSONAL_PATTERNS and STRICT_PATTERNS (redact_text). A secret split across several
+    strings is redact_document's job, which first reads the document without TEXT_RULES and the short names
+    (`text_rules`)."""
     if isinstance(value, dict):
-        pair = isinstance(value.get('name'), str) and SECRET_KEY.search(value['name'])
+        pair = isinstance(value.get('name'), str) and _names_secret(value['name'], value.get('value'), text_rules)
         out = {}
         for k, v in value.items():
-            hidden = SECRET_KEY.search(str(k)) or str(k).lower() in extra_keys or (pair and k == 'value')
-            key = redact(k, extra_keys, patterns, personal, strict) if isinstance(k, str) else k
+            hidden = _names_secret(str(k), v, text_rules) or str(k).lower() in extra_keys or (pair and k == 'value')
+            key = redact(k, extra_keys, patterns, personal, strict, text_rules) if isinstance(k, str) else k
             n, unique = 1, key
             while unique in out:  # two keys redacted to the same text both stay
                 n += 1
                 unique = f'{key} ({n})'
-            out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict)
+            out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict, text_rules)
         return out
     if isinstance(value, list):
-        out = [redact(v, extra_keys, patterns, personal, strict) for v in value]
-        # A header name followed by its value as the next item: Node's rawHeaders, [["Authorization", "..."]].
-        for i in range(len(value) - 1):
-            if isinstance(value[i], str) and _HEADER_NAME.fullmatch(value[i].strip()) and isinstance(value[i + 1], str):
-                out[i + 1] = '<redacted>'
+        hidden = _neighbour_hidden(value, text_rules)
+        out = [redact(v, extra_keys, patterns, personal, strict, text_rules) for v in value]
+        for i, keep in hidden.items():      # what is kept is read from the redacted item, so it shows nothing more
+            kept = keep and keep.fullmatch(out[i])
+            out[i] = (kept.group(1) if kept else '') + '<redacted>'
         return out
     if isinstance(value, str):
         # The caller's own keys and patterns run with the others (redact_text), on the raw text as well as on
         # the plain text, so a value that runs on past U+2028 or a no-break space is hidden as v1 hid it.
-        value = redact_text(value, personal, strict, _caller_rules(extra_keys, patterns))
+        value = redact_text(value, personal, strict, _caller_rules(extra_keys, patterns), text_rules)
     return value
+
+
+# Shareable output (docs/shareable-output.md) is default-deny for raw text. It holds facts of a known kind only:
+# a status from a closed list, a plausible number under a count, timing or status code key, a timestamp, a hash, an id
+# as Clickthrough writes one, an HTTP method, a path as a template, a step built from its parts, a file of the project,
+# and the field names of a closed list. Everything else came from the product or from a person and becomes
+# RAW_LEFT_OUT, so a secret of a shape no pattern knows cannot leak. Only --include-raw puts the raw text in, and then
+# it goes through redact().
+RAW_LEFT_OUT = '[raw text left out; rerun with --include-raw]'
+_STATUS_WORDS = frozenset(('pass', 'passed', 'fail', 'failed', 'error', 'done', 'not run', 'not_run', 'not checked',
+                           'not_checked', 'not_catalogued', 'removed', 'untested', 'unverified', 'blocked',
+                           'likely_broken', 'not_applicable', 'skipped', 'running', 'interrupted', 'ready', 'not ready',
+                           'cannot tell', 'listed flows ready', 'open', 'fixed', 'wont_fix', 'duplicate', 'approved',
+                           'full', 'listed', 'checked', 'executed', 'agent_reported', 'local', 'docker', 'staging',
+                           'production', 'unknown', 'minor', 'moderate', 'serious', 'critical', 'low', 'medium', 'high',
+                           'p0', 'p1', 'p2', 'p3', 'browser clock only', 'loosened settings',
+                           'screenshot supplied by --image'))
+_HTTP_METHODS = frozenset(('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'))
+# The actions of a quick-check step (ct_quick.py).
+_STEP_ACTIONS = frozenset("""goto reload back forward click fill select upload press submit_twice together text count
+    usable accessibility denied focused fits clock_install clock_advance clear_cookies save_cookies restore_cookies
+    offline online clear_faults fail_request drop_response delay_request error_response""".split())
+_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})')
+_HASH = re.compile(r'(?:sha256:)?[0-9a-f]{64}')
+_COMMIT = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+# A run folder's name (ct-new-run.py). An attempt and a quick-check run are 32 hex digits, as a session id may be, so
+# those count only where such an id belongs (the `run` kind and _project_file).
+_RUN_ID = re.compile(r'\d{8}T\d{6}(?:\d{6})?Z-[0-9a-f]{6,12}')
+_ATTEMPT_ID = re.compile(r'[0-9a-f]{32}')
+# F001, B2, Q08, RQ001, F001-C2 and a journey's viewport run (F001@mobile). Longer ones may be a person's or an order's.
+_ITEM_ID = re.compile(r'(?:[A-Z]|RQ)\d{1,3}(?:-C\d{1,3})?(?:@(?:mobile|phone|tablet|desktop))?')
+_VERSION = re.compile(r'\d{1,3}(?:\.\d{1,3}){1,2}')
+# A plain element: a tag, and ids and classes made of the words below. Text, attributes and other names are left out.
+_SELECTOR = re.compile(r'(?:a|article|aside|body|button|dialog|div|fieldset|footer|form|h[1-6]|header|img|input|label|li|'
+                       r'main|nav|ol|option|p|section|select|span|summary|svg|table|tbody|td|textarea|th|tr|ul|video)?'
+                       r'((?:[#.][A-Za-z][A-Za-z_-]{0,40}){0,3})')
+_SELECTOR_WORDS = frozenset("""account action actions active add address alert amount app area avatar back badge banner bar
+    body box btn button cancel card cards cell check checkbox city close code col column confirm confirmation container
+    content continue count country create current date delete description detail dialog disabled done down draft
+    dropdown edit email empty enabled error errors field fields filter first footer form full grid group header heading
+    hidden hint icon id image info input inputs item items label last left link links list loading login logo logout main
+    menu message messages modal more nav navbar new next no note notes notice number ok open option options order page
+    pagination panel password phone picker popup preview previous primary price profile progress quantity radio read
+    register remove reset result results retry right root row rows save saved search secondary section select selected
+    send settings share sidebar sign in out up signin signout signup size sort spinner start state status step steps stop
+    submit subtitle success summary switch tab table tabs tag tags task tasks text textarea theme time title toast toggle
+    toolbar tooltip top total type undo update upload url user username value view visible warning wrapper yes zip"""
+    .split())
+# Letters and digits mixed in a run this long may be a token.
+_TOKEN_RUN = re.compile(r'(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{12,}|[A-Za-z0-9]{25,}')
+# The words a path template shows. Any other segment (an id, a token, a name) is {param}.
+_ROUTE_WORDS = frozenset("""api v1 v2 v3 v4 graphql rest rpc auth login logout signin signout signup sign-in sign-out
+    sign-up register session sessions oauth callback me user users account accounts profile profiles settings
+    preferences admin dashboard home index search items item orders order products product cart checkout pay payment
+    payments billing invoice invoices health healthz ready status static assets public images img css js fonts media
+    upload uploads download downloads files file form forms comment comments post posts message messages notification
+    notifications new edit delete create update list view details reset verify confirm invite password forgot help
+    about contact docs blog news team teams project projects task tasks note notes event events report reports export
+    import data config webhooks""".split())
+# What follows one of these is a one-time token or the key of a shared link, whatever it looks like.
+_TOKEN_STEPS = frozenset('reset verify confirm invite token magic share unsubscribe callback'.split())
+# What a JSON file's fields hold, by exact name: the formats Clickthrough writes, and the method, URL and status of
+# a captured request. A field that is not here is left out.
+_FIELD_KINDS = {name: kinds for kinds, names in (
+    (('status', 'code'), 'status'),
+    (('code',), 'status_code statusCode'),
+    (('exit',), 'exit_code'),
+    (('status',), 'verdict outcome mode target severity priority impact impact_threshold evidence_source scope before '
+                  'after flag application_coverage'),
+    (('status', 'file'), 'result'),
+    (('ms',), 'duration duration_ms elapsed_ms t_ms start_ms end_ms at_ms spread_ms ms'),
+    (('seconds',), 'duration_seconds'),
+    (('number',), 'step count failed skipped errors warnings violations failing retries lapses sensitive_elements '
+                  'configured_flows selected_flows version total executed agent_reported fail blocked untested '
+                  'unverified likely_broken'),
+    (('yes_no', 'number'), 'passed'),
+    (('yes_no',), 'blurred final_check screenshot_mask complete reproduced required'),
+    (('timestamp',), 'recorded_at started_at finished_at ended_at at timestamp'),
+    (('hash',), 'sha256 product_sha256 config_sha256 flow_sha256 test_sha256 test_support_sha256 '
+                'test_imports_sha256 runner_sha256'),
+    (('commit',), 'commit'),
+    (('id',), 'id flow flow_id case_id case_ids check_id check_ids bug_id journey failing_flows'),
+    (('run',), 'run_id'),
+    (('run', 'number'), 'attempt attempts'),
+    (('flows by attempt',), 'attempt_flows'),
+    (('method',), 'method'),
+    (('action',), 'action'),
+    (('selector',), 'selector'),
+    (('version',), 'axe_version'),
+    (('route',), 'url href route location redirect_to base_url'),
+    (('file', 'route'), 'path'),
+    (('file',), 'file test_file config_file artifact artifacts evidence receipt'),
+) for name in names.split()}
+_NUMBER_KINDS = {'number': (0, 99999), 'ms': (0, 86_400_000), 'seconds': (0, 86_400), 'exit': (-255, 255),
+                 'code': (100, 599)}
+# The field names a shareable JSON file shows: those above, the other names of the formats Clickthrough writes
+# (receipts, run.json, quick-check summaries and timelines, probes, traces, service-double records, check, status and
+# review output), and the names an ordinary request, response or HAR record uses. Any other name may be data (a user
+# name or an answer used as a key) and is shown by its number.
+_FIELD_NAMES = frozenset(_FIELD_KINDS) | frozenset("""pass
+    accept_self_reported accepted accepted_by accepted_on accessibility actor actors added advanced_at_step
+    advanced_ms after_receipt agent_reported_over_executed_failure agent_reported_passes agent_reported_seen
+    agent_reported_unseen annotations answer approvals approved approved_by approved_on areas arguments
+    assertion_changes assertions assertions_not_compared at_ms axe baseline baselines before_receipt began
+    binding_problem blocks_ready blur blurred_videos body_excerpt browser_clock_only bug bugs build build_id
+    builder capped captures case_cards cases change changed changes checked checked_by checks claimed
+    claimed_by_test_only claims clock command command_not_running_test_file comparison_note condition config
+    content content_width context conversation cost_usd counts coverage covers ct_interpreter
+    current_evidence_review current_evidence_reviews cwd deployed_revision deployed_revisions_stated_by_caller
+    description detail details diff dirty end env environment environment_unbound error evaluator_independent
+    event events evidence_problems evidence_sources evidence_targets examined excluded excused_by excused_on
+    expect_errors expected explanation export facts failed_in fault faults file_name files files_seen finding
+    findings fix fixed_against_agent_reported_failure fixed_bugs_back fixed_without_failing_run flaky flows
+    found_by found_by_running found_in frames_not_checked fresh_session from_step function goals harness hash
+    height held help helpUrl html ids image impacts imports independence inherited_code_loading_env input
+    installed_at_step instructions integrity intent_sources_not_copied invalid isolation journeys kind kinds
+    label last_run latest_build_source_current launch launched ledger_not_checked level limit limits line lines
+    log log_sha256 logs max_cost_usd measured messages missing model name needs_review next next_action
+    next_flows node node_count nodes not_applicable not_checked not_current not_ready_reasons note notes notice
+    observed ok open open_blocking open_other order outcome_checks output packet packet_sha256 page page_url
+    pages passed_in pattern per_flow persona personas plan plan_gaps presets probe_id probes probes_not_verified
+    probes_sha256 problem problems product product_current proof provider questions quick_check raw_text reason
+    reasons received_at record record_sha256 recorded records records_visible refusal regions registry_current
+    registry_sha256 regression_tests_changed removed removed_flows report request_after_advance
+    required_review_ids requirements resolved reused_receipts review review_id review_required review_sha256
+    reviewer reviews role rule rules rules_checked rules_sha256 run runs saw schema screenshot screenshots
+    secrets selectors self_reported sent_at_step server_time_declared server_time_note serving_now
+    severity_lowered shell source source_changed source_files source_sha256 source_unpinned spread_ms stale_flows
+    start state statement stderr stderr_excerpt stdout stdout_excerpt step_log steps stop_reason stopped_by stubs
+    style subject suite_command suite_command_passes summary surface surfaces test test_file_in_command
+    test_imports test_imports_unresolved test_support_unbound tests text timed_out timeline timeout
+    timeout_seconds times title tokens tool tool_call tool_calls tools trace trace_checks trace_cut
+    trace_rules_not_verified trace_sha256 tree truncated unapproved_cases unapproved_p0_cases
+    unconfirmed_serious_bugs unmatched_covers unproven unresolved until_step untrusted_passes urls used_by value
+    values vanished_from_registry variant video videos viewport viewport_width visual_flagged walk_binding
+    warning when where why width withheld_captures
+""".split()) | frozenset("""
+    accept access_token api_key apikey args argv auth authorization body bodySize browser cache choices client
+    client_id client_secret code comment completion_tokens connect connection cookie cookies created created_at
+    createdAt creator credentials csrf_token data date delta dns domain email encoding entries expires expires_in
+    finish_reason form format from grant_type headers headersSize host hostname http httpOnly httpVersion
+    id_token index input_tokens items json key keys language length list message meta metadata method mimeType
+    nonce number object offset options origin output_tokens pageref params password path_params payload per_page
+    phone port postData prompt_tokens protocol query queryString rawHeaders receive redirect_uri redirectURL
+    referer referrer refresh_token request request_id requestHeaders requestId requests response response_type
+    responseHeaders responses results sameSite scheme secret secure send server serverIPAddress session
+    session_id signature size sort ssl startedDateTime statusText success tag tags time timings to token
+    token_type total total_tokens trace_id type updated updated_at updatedAt usage user user_agent user_id
+    userAgent username wait
+""".split())
+_HEADER_NAMES = frozenset("""accept accept-encoding accept-language accept-ranges access-control-allow-credentials
+    access-control-allow-headers access-control-allow-methods access-control-allow-origin access-control-expose-headers
+    access-control-max-age access-control-request-headers access-control-request-method age allow alt-svc authorization
+    cache-control connection content-disposition content-encoding content-language content-length content-location
+    content-range content-security-policy content-type cookie date dnt etag expect expires forwarded from host if-match
+    if-modified-since if-none-match if-unmodified-since keep-alive last-modified link location origin permissions-policy
+    pragma proxy-authenticate proxy-authorization range referer referrer-policy retry-after sec-ch-ua sec-ch-ua-mobile
+    sec-ch-ua-platform sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user server server-timing set-cookie
+    strict-transport-security te trailer transfer-encoding upgrade upgrade-insecure-requests user-agent vary via
+    www-authenticate x-api-key x-auth x-auth-token x-content-type-options x-correlation-id x-csrf-token x-forwarded-for
+    x-forwarded-host x-forwarded-proto x-frame-options x-powered-by x-real-ip x-request-id x-requested-with
+    x-xsrf-token x-xss-protection""".split())
+
+
+def path_template(url):
+    """The path of a URL as a template, without its host, user, query and fragment: common route words stay
+    (_ROUTE_WORDS) and any other segment is {param}, as is whatever follows a step that carries a token
+    (/reset/{param}). A query shows as ?{query}."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return '/{param}'
+    segments = parts.path.lstrip('/').split('/')
+    shown = [s if s == '' or (s.lower() in _ROUTE_WORDS and (not i or segments[i - 1].lower() not in _TOKEN_STEPS))
+             else '{param}' for i, s in enumerate(segments)]
+    return '/' + '/'.join(shown) + ('?{query}' if parts.query else '')
+
+
+class ShareableView:
+    """What a shareable output shows (shareable_view). view(value, kind) is the value when it is a safe fact of that
+    kind, else RAW_LEFT_OUT; view.step(step) names a quick-check step from its parts; view.document(value) keeps the
+    structure and the safe facts of parsed JSON. With include_raw each returns raw(value, **options) instead, the
+    caller's redaction. `left_out` counts what was replaced. The caller's own `keys` (lower case) and `patterns`
+    leave a value out too, and so does any secret or personal shape ct_core knows."""
+
+    def __init__(self, include_raw=False, raw=redact, root=None, keys=(), patterns=()):
+        self.include_raw, self.raw, self.keys = include_raw, raw, keys
+        self.patterns = [re.compile(pattern) for pattern in patterns]
+        self.root = None if root is None else Path(root).resolve()
+        self.left_out = 0
+        self._seen = {}     # {(kind, text): fact}, for the names and statuses a long file repeats
+
+    def __call__(self, value, kind='text', **options):
+        if self.include_raw:
+            return self.raw(value, **options)
+        found = self.fact(value, kind)
+        return self._out() if found is None else found
+
+    def _out(self):
+        self.left_out += 1
+        return RAW_LEFT_OUT
+
+    def field(self, record, name, kind='text', default=None, show=lambda value: value, **options):
+        """view() of the field `name` of a record, passed through `show` first, or nothing of it when the caller named the
+        field in `keys`."""
+        if name in self.keys:
+            return '<redacted>' if self.include_raw else self._out()
+        return self(show(record.get(name, default)), kind, **options)
+
+    def fact(self, value, kind):
+        """`value` as a safe fact of `kind`, or None. Kinds: status, code (an HTTP status), exit (an exit code), number
+        (a count), ms and seconds (timings), yes_no, timestamp, hash, commit, id, run (a run or attempt id), method,
+        action, selector, version, route, file, name. Text of any other kind is never one, and neither is a number that
+        no count or timing reaches."""
+        if isinstance(value, bool):
+            return value if kind == 'yes_no' else None
+        if isinstance(value, (int, float)):
+            low, high = _NUMBER_KINDS.get(kind, (1, 0))
+            if not (low <= value <= high or kind == 'code' and value == 0) or self._refused(str(value)):
+                return None
+            if isinstance(value, int):
+                return value
+            return round(value, 3) if kind in ('ms', 'seconds') else None
+        if not isinstance(value, str) or len(value) > 2000:
+            return None
+        if (kind, value) not in self._seen:
+            self._seen[kind, value] = self._text_fact(value, kind)
+        return self._seen[kind, value]
+
+    def _text_fact(self, value, kind):
+        if kind == 'route':     # the caller's own patterns count on the URL as it was, too
+            template = path_template(value)
+            return None if any(p.search(text) for p in self.patterns for text in (value, template)) else template
+        safe = {'status': lambda: value.lower() in _STATUS_WORDS,
+                'timestamp': lambda: _TIMESTAMP.fullmatch(value),
+                'hash': lambda: _HASH.fullmatch(value),
+                'commit': lambda: _COMMIT.fullmatch(value),
+                'id': lambda: _RUN_ID.fullmatch(value) or _ITEM_ID.fullmatch(value),
+                'run': lambda: _RUN_ID.fullmatch(value) or _ATTEMPT_ID.fullmatch(value),
+                'method': lambda: value in _HTTP_METHODS,
+                'action': lambda: value in _STEP_ACTIONS,
+                'selector': lambda: value and self._plain_selector(value),
+                'version': lambda: _VERSION.fullmatch(value),
+                'name': lambda: value in _FIELD_NAMES or value.lower() in _HEADER_NAMES or _ITEM_ID.fullmatch(value),
+                'file': lambda: self._project_file(value)}.get(kind)
+        return value if safe and safe() and not self._refused(value) else None
+
+    @staticmethod
+    def _plain_selector(value):
+        found = _SELECTOR.fullmatch(value)
+        return found and all(word in _SELECTOR_WORDS or word in _ROUTE_WORDS
+                             for word in re.split(r'[#._-]+', found[1].lower()) if word)
+
+    def _refused(self, text):
+        return unredacted(text, personal=True) or any(p.search(text) for p in self.patterns)
+
+    def _project_file(self, value):
+        """Whether `value` names a file that exists inside the project, with no part that looks like a token. The folder
+        of a run is named by its id, and the one of an attempt, inside a run's `evidence` folder, by 32 hex digits."""
+        parts = value.split('/')
+        if self.root is None or not all(re.fullmatch(r'[\w.+-]{1,200}', part, re.A) and part not in ('.', '..') and (
+                _RUN_ID.fullmatch(part) or not _TOKEN_RUN.search(part) or _ATTEMPT_ID.fullmatch(part) and (
+                    before == 'evidence' or _RUN_ID.fullmatch(before)))
+                for before, part in zip(['', *parts], parts)):
+            return False
+        try:
+            path = (self.root / value).resolve()
+            return path.is_relative_to(self.root) and path.is_file()
+        except (OSError, RuntimeError):     # a loop of links
+            return False
+
+    def step(self, step, **options):
+        """A quick-check step from its parts: the action, the HTTP method, its paths as templates and a plain
+        selector. What it types, expects, attaches or presses is left out."""
+        if self.include_raw:
+            return self.raw(step, **options)
+        if not isinstance(step, dict):
+            return self._out()
+
+        def shown(key, kind):
+            return None if key in self.keys else self.fact(step.get(key), kind)
+
+        parts = [shown('action', 'action') or 'step', shown('method', 'method')]
+        parts += [shown(key, 'route') or '(a path)' for key in ('path', 'redirect_to') if isinstance(step.get(key), str)]
+        if step.get('selector'):
+            parts.append(shown('selector', 'selector') or '(an element)')
+        if isinstance(step.get('steps'), list) and 'steps' not in self.keys:
+            parts.append('(' + ', '.join(self.step(s) for s in step['steps']) + ')')
+        return ' '.join(part for part in parts if part)
+
+    def document(self, value):
+        """Parsed JSON with its structure, the field names of _FIELD_NAMES (another one is shown by its number) and,
+        under the fields of _FIELD_KINDS, their safe facts. A file name used as a field holds that file's hash."""
+        return self.raw(value) if self.include_raw else self._document(value, ())
+
+    def _document(self, value, kinds):
+        if value is None:
+            return None
+        if isinstance(value, list):     # a list of numbers is data, not counts, but for the statuses a step accepts
+            kinds = [kind for kind in kinds if kind == 'code' or kind not in _NUMBER_KINDS]
+            return [self._document(item, kinds) for item in value]
+        if not isinstance(value, dict):
+            found = [fact for fact in (self.fact(value, kind) for kind in kinds) if fact is not None]
+            return found[0] if found else self._out()
+        out = {}
+        # `pass` is a count only among other counts ({"executed": 3, "pass": 2, "fail": 1}); elsewhere it is a password.
+        counts = ('fail' in value or 'executed' in value) and all(type(v) is int for v in value.values())
+        for number, (key, item) in enumerate(value.items(), 1):
+            if 'flows by attempt' in kinds:     # run.json: {attempt id: flow id}
+                named, inside = self.fact(key, 'run') is not None, ('id',)
+            else:
+                is_file = ('.' in key or '/' in key) and self.fact(key, 'file') is not None
+                named = is_file or self.fact(key, 'name') is not None
+                inside = _FIELD_KINDS.get(key, ('hash',) if is_file else ())
+            if key == 'pass' and counts:
+                secret, inside = False, ('number',)
+            else:
+                secret = SECRET_KEY.search(key) or _NAMED_PASS.fullmatch(key)
+            secret = secret or key.lower() in self.keys
+            if not named:
+                self.left_out += 1
+                key = f'[name {number} left out]'
+            out[key] = self._out() if secret else self._document(item, inside)
+        return out
+
+
+def shareable_view(include_raw=False, raw=redact, root=None, keys=(), patterns=()):
+    """The one builder of what a shareable output shows (ShareableView). ct.py export uses it for a file and for a
+    browser run; another output that leaves the machine should too."""
+    return ShareableView(include_raw, raw, root, keys, patterns)
+
+
+def add_include_raw(parser):
+    """The --include-raw option of a command that writes a shareable output."""
+    parser.add_argument('--include-raw', action='store_true', help='also put raw text (logs, page text, error messages, '
+                        'titles, values, URLs with their queries) in the shared copy, masked by pattern. Masking by '
+                        'pattern is not complete: a person must read the whole copy before sharing it. By default raw '
+                        'text is left out and only structured facts go in (docs/shareable-output.md)')
 
 
 def flow_digest(flow):
@@ -4281,6 +4881,73 @@ def executed_failures(root):
     return [found[k] for k in sorted(found)]
 
 
+# ---- build provenance (ct_build.py) ----------------------------------------
+BUILDS = '.clickthrough/builds'
+CURRENT_BUILD = BUILDS + '/current.json'
+# URIs that name Clickthrough's build in a provenance record: the SLSA buildType and builder id.
+BUILD_TYPE = 'urn:clickthrough:build:v1'
+BUILD_BUILDER = 'urn:clickthrough:ct.py-build'
+BUILD_DOC = 'docs/build-provenance.md'
+
+
+def build_declared(registry):
+    """Whether the registry declares run.build, so every pass must show the build that answered it."""
+    run = registry.get('run') if isinstance(registry, dict) else None
+    return isinstance(run, dict) and 'build' in run
+
+
+def build_spec_problem(registry):
+    """Why run.build cannot establish which build answers a test, or None."""
+    run = registry.get('run') if isinstance(registry, dict) else None
+    spec = run.get('build') if isinstance(run, dict) else None
+    if spec is None:
+        return (f'run.build is not declared in .clickthrough/flows.yaml, so Clickthrough cannot tell whether the app '
+                f'that answers a test is a build of this source; declare how to build it and how to ask what is '
+                f'running ({BUILD_DOC})')
+    if not isinstance(spec, dict):
+        return 'run.build must be a mapping with command, artifact and served'
+    for key in ('command', 'artifact', 'served'):
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            return f'run.build.{key} must be a non-empty string ({BUILD_DOC})'
+    return None
+
+
+def build_receipt_problem(root, receipt):
+    """Why a receipt does not show that a build of its own source answered the test, or None.
+
+    Checks what ct.py run recorded (ct_build.verify_before and verify_after): the source the build was made from
+    is the receipt's product, the provenance record is still the one it hashed, and the same artifact answered
+    before and after the test."""
+    block = receipt.get('build') if isinstance(receipt, dict) else None
+    if not isinstance(block, dict):
+        return 'no build identity: the receipt does not show which build answered; run `ct.py build`, then rerun'
+    if block.get('problem'):
+        return f'build not verified: {block["problem"]}'
+    if block.get('verified') is not True:
+        return 'build not verified'
+    keys = ('build_id', 'record', 'record_sha256', 'source_sha256', 'artifact', 'served_before', 'served_after')
+    if any(not isinstance(block.get(k), str) or not block[k] for k in keys):
+        return 'build identity is incomplete'
+    if block['source_sha256'] != receipt.get('product_sha256'):
+        return 'the build that answered was made from other source than this receipt records'
+    if not (block['artifact'] == block['served_before'] == block['served_after']):
+        return 'the app that answered was not the recorded build'
+    record_path = block['record']
+    if not record_path.startswith(BUILDS + '/') or '..' in Path(record_path).parts:
+        return 'build record path is not under ' + BUILDS
+    try:
+        path = Path(root) / record_path
+        if digest(path) != block['record_sha256']:
+            return 'the build record changed after the run'
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 'the build record is missing or unreadable'
+    if not isinstance(record, dict) or (record.get('build_id'), record.get('source_sha256'), record.get('artifact')) \
+            != (block['build_id'], block['source_sha256'], block['artifact']):
+        return 'the build record does not match the receipt'
+    return None
+
+
 def evidence_errors(root, flow, current, registry=None, support=None):
     """Verify a receipt. Detects drift, not dishonest assertions.
 
@@ -4387,6 +5054,11 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
         errors.extend(f'{fid}: {problem}' for problem in video_link_problems(receipt, paths))
+        if flow['status'] == 'pass' and build_declared(registry):
+            # A pass counts only if a build of this exact source answered it (docs/build-provenance.md).
+            problem = build_receipt_problem(root, receipt)
+            if problem:
+                errors.append(f'{fid}: {problem}')
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         errors.append(f'{fid}: invalid execution result: {exc}')
     return errors
