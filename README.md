@@ -12,25 +12,7 @@
 
 <img src="docs/images/demo.gif" alt="Maya saves a note on a company. Leo opens the same company and sees no notes. The report names the failure. After the fix, Leo sees the note." width="100%">
 
-Maya's screen looked fine. The note was in the database. A quick look by one
-user would have passed.
-
-Clickthrough had the agent sign in as Maya **and** as Leo. This is what it reported:
-
-> **Problem seen: a note Maya writes on a company is invisible to Leo.**
->
-> 3 listed · 2 checked · 1 failed · 0 couldn't verify
-
-| Journey | Result | What happened |
-|---|---|---|
-| Leo reads the note Maya wrote | **Failed** | Expected 1 note. Leo saw "No notes". |
-| A company Leo adds is still there after he signs in again | **Checked** | Listed once in a fresh browser. |
-| Leo cannot change workspace settings | **Checked** | Maya can edit the name. Leo has no such page. |
-
-In a separate run, `ct-fix` repaired the cause and Leo saw the note. The report
-still asked a person to review the changed test before calling it fixed.
-
-<sub>We added this bug to a local copy of [Twenty](https://github.com/twentyhq/twenty), an open source CRM, with made-up data. Both runs are real, from December 2026 with an earlier version of the skills, and shortened here. The clip is a sped-up replay with recreated agent screens. Clickthrough is not affiliated with Twenty.</sub>
+<sub>We planted this bug in a local copy of [Twenty](https://github.com/twentyhq/twenty), an open source CRM, with made-up data. The clip is a sped-up replay of real runs from December 2026, made with an earlier version of the skills. Agent screens are recreated. Clickthrough is not affiliated with Twenty.</sub>
 
 ## Install the skills
 
