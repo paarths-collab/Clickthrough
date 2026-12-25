@@ -1,20 +1,36 @@
 <div align="center">
 
-# Clickthrough
+<img src="docs/images/banner.png" alt="Clickthrough. Your agent says it's done. Click through it first." width="100%">
 
 **Your coding agent uses your app like a real user, then tells you what works, what is broken and what it could not check.**
 
-20 Markdown skills for local web apps · V1 preview · Free and open source
+[Install](#install-the-skills) · [First check](#run-your-first-check) · [All 20 skills](docs/using-the-skills.md) · [Limits](#limits)
 
 </div>
 
-## Why
+## Maya saved a note. Leo never saw it.
 
-Coding agents say "done" when the code looks right. Then a user clicks Save,
-signs in again, and the task is gone.
+<img src="docs/images/demo.gif" alt="Maya saves a note on a company. Leo opens the same company and sees no notes. The report names the failure. After the fix, Leo sees the note." width="100%">
 
-Clickthrough asks your agent to run your app and test what your users actually
-do. It saves the evidence, so you can check the result yourself.
+Maya's screen looked fine. The note was in the database. A quick look by one
+user would have passed.
+
+Clickthrough had the agent sign in as Maya **and** as Leo. This is what it reported:
+
+> **Problem seen: a note Maya writes on a company is invisible to Leo.**
+>
+> 3 listed · 2 checked · 1 failed · 0 couldn't verify
+
+| Journey | Result | What happened |
+|---|---|---|
+| Leo reads the note Maya wrote | **Failed** | Expected 1 note. Leo saw "No notes". |
+| A company Leo adds is still there after he signs in again | **Checked** | Listed once in a fresh browser. |
+| Leo cannot change workspace settings | **Checked** | Maya can edit the name. Leo has no such page. |
+
+In a separate run, `ct-fix` repaired the cause and Leo saw the note. The report
+still asked a person to review the changed test before calling it fixed.
+
+<sub>We added this bug to a local copy of [Twenty](https://github.com/twentyhq/twenty), an open source CRM, with made-up data. Both runs are real, from December 2026 with an earlier version of the skills, and shortened here. The clip is a sped-up replay with recreated agent screens. Clickthrough is not affiliated with Twenty.</sub>
 
 ## Install the skills
 
