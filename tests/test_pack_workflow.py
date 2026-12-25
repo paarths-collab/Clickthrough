@@ -56,7 +56,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_matrix_has_the_claimed_minimum_python_and_the_newest_stable(self):
         claims = set()
-        for name in ('README.md', 'docs/quickstart.md', 'docs/runner.md'):
+        for name in ('README.md', 'docs/full-pack.md', 'docs/quickstart.md', 'docs/runner.md'):
             claims.update(re.findall(r'Python (3\.\d+)\+', (ROOT / name).read_text(encoding='utf-8')))
         self.assertEqual(len(claims), 1, 'the docs must agree on one minimum Python: %s' % sorted(claims))
         matrix = workflow()['jobs']['test']['strategy']['matrix']['python']

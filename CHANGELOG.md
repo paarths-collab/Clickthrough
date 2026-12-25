@@ -2,6 +2,9 @@
 
 ## Unreleased (skills-only v1)
 
+- The README is shorter and covers the skills-only install. The details moved
+  to `docs/using-the-skills.md`, and the v1 preview engine and the full pack
+  to `docs/full-pack.md`.
 - Say what to test in the prompt, such as `/ct-run test that teammates see
   each other's notes`. `/ct-run` asks follow-up questions about it, maps the
   whole codebase, lists every journey by part and asks which part to check.

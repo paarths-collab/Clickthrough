@@ -77,8 +77,9 @@ class SlashEntryPointTests(unittest.TestCase):
             self.assertIn("/ct-run auto", text, rel)
             self.assertIn("/ct-ready-check", text, rel)
 
-    def test_readme_gives_the_two_step_plugin_install(self):
-        text = read("README.md")
+    def test_full_pack_page_gives_the_two_step_plugin_install(self):
+        self.assertIn("](docs/full-pack.md)", read("README.md"))
+        text = read("docs/full-pack.md")
         self.assertIn("/plugin marketplace add paarths-collab/Clickthrough", text)
         self.assertIn("/plugin install clickthrough@clickthrough", text)
         self.assertIn("v2.1.275", text)
@@ -208,7 +209,7 @@ class NewToolWordingTests(unittest.TestCase):
 
 AFFECTED_RULE = "the gate still requires every flow rerun on the changed product"
 AFFECTED_PLACES = ("skills/ct-discover/SKILL.md", "skills/ct-parallel/SKILL.md", "skills/ct-ready-check/SKILL.md",
-                   "skills/ct-evaluate/SKILL.md", "skills/ct-fix/SKILL.md", "README.md", "templates/guide.md",
+                   "skills/ct-evaluate/SKILL.md", "skills/ct-fix/SKILL.md", "docs/full-pack.md", "templates/guide.md",
                    "docs/architecture.md", "docs/mcp.md")
 
 
@@ -223,9 +224,9 @@ class ChangeAwareWordingTest(unittest.TestCase):
         self.assertNotIn("changes the product fingerprint", " ".join(read("docs/mcp.md").split()))
 
     def test_approvals_a_person_gives_are_named_where_agents_read(self):
-        readme, run = " ".join(read("README.md").split()), " ".join(read("skills/ct-run/SKILL.md").split())
+        page, run = " ".join(read("docs/full-pack.md").split()), " ".join(read("skills/ct-run/SKILL.md").split())
         for words in ("test FLOW...", "--all-changed", "`inventory`", "`list`"):
-            self.assertIn(words, readme)
+            self.assertIn(words, page)
         for words in ("ct-approve.py test FLOW...", "test --all-changed", "ct-approve.py inventory", "ct-approve.py list"):
             self.assertIn(words, run)
         self.assertIn("ct-approve.py inventory", read("skills/ct-discover/SKILL.md"))
