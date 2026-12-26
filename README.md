@@ -8,11 +8,13 @@
 
 </div>
 
-## Maya saved a note. Leo never saw it.
+## Sara and Tom both paid for 11:00 AM
 
-<img src="docs/images/demo.gif" alt="Maya saves a note on a company. Leo opens the same company and sees no notes. The report names the failure. After the fix, Leo sees the note." width="100%">
+<a href="https://clickthrough-two.vercel.app/media/slotwise-launch.mp4"><img src="docs/images/demo.gif" alt="Sara and Tom both pay for the same 11:00 AM appointment. The checks find three problems: two people booked at one time, a cancelled time that stays blocked, and a wrong time zone. Each one has a recording. After the fix, all 627 checks pass and Tom is told the time is taken and is not charged." width="100%"></a>
 
-<sub>We planted this bug in a local copy of [Twenty](https://github.com/twentyhq/twenty), an open source CRM, with made-up data. The clip is a sped-up replay of real runs from December 2026, made with an earlier version of the skills. Agent screens are recreated. Clickthrough is not affiliated with Twenty.</sub>
+[Watch the full video with sound](https://clickthrough-two.vercel.app/media/slotwise-launch.mp4) (92 seconds)
+
+<sub>Slotwise is our own demo booking app. We planted the three bugs, and the people are made up. The Claude Code screens are recreated. The results and recordings come from our own browser checks of the app, not from a Clickthrough run.</sub>
 
 ## Install the skills
 
