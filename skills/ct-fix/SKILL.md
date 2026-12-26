@@ -21,6 +21,9 @@ updated registry. Read `.clickthrough/guide.md` first.
   (`ct-approve.py list`) stops and asks the human; the expectation is not
   edited to fit the fix.
 
+- **Ask the graph** (MCP `graph` or `.clickthrough/bin/ct-graph.py ask`): `diagnose --target F4` gives the first confirmed
+  failure and the flows sharing it; after the fix `impact --file <path>` orders the reruns. Neither replaces one.
+
 ## For each finding, in order
 
 1. **Reproduce.** Run the flow's test (or walk it) and watch it fail. Run it

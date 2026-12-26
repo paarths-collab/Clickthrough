@@ -396,6 +396,8 @@ put .clickthrough/bin/ "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/
 put .clickthrough/bin/ "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct_mcp_extra.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct-live.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py"
 put .clickthrough/bin/ "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$pack/scripts/ct_compare.py" "$pack/scripts/ct-import-session.py"
 put .clickthrough/bin/ "$pack/scripts/ct_isolate.py" "$pack/scripts/ct_build.py"
+put .clickthrough/bin/ "$pack/scripts/ct_graph.py" "$pack/scripts/ct_graph_query.py" "$pack/scripts/ct-graph.py" \
+    "$pack/scripts/ct_graph_diagnose.py" "$pack/scripts/ct_graph_memory.py" "$pack/scripts/ct_graph_view.py"
 put .clickthrough/bin/vendor/ "$pack"/scripts/vendor/*
 # Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
 put .clickthrough/bin/.gitattributes <(printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n')
@@ -410,7 +412,7 @@ put .clickthrough/bin/ "$pack/scripts/ct-risk.py"
 put .clickthrough/templates/ "$pack/templates/risk.yaml"
 put .clickthrough/bin/ "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py"
 chmod +x "$ct/bin/ct-budget.py" "$ct/bin/ct-risk.py" "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-api.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-agent-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py" "$ct/bin/ct-github-app.py" "$ct/bin/ct-watch.py" "$ct/bin/ct-live.py"
-chmod +x "$ct/bin/ct-requirements.py" "$ct/bin/ct-complaint.py" "$ct/bin/ct-import-session.py"
+chmod +x "$ct/bin/ct-requirements.py" "$ct/bin/ct-complaint.py" "$ct/bin/ct-import-session.py" "$ct/bin/ct-graph.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 
 for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do

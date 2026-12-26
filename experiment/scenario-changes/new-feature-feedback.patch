@@ -1,0 +1,72 @@
+Let customers rate the support they get
+
+Add a feedback page linked from My tickets. A signed-in customer gives a
+rating from 1 to 5 and a comment; it is filed as a low-priority ticket.
+
+diff --git a/public/feedback.html b/public/feedback.html
+new file mode 100644
+index 0000000..19e0477
+--- /dev/null
++++ b/public/feedback.html
+@@ -0,0 +1,28 @@
++<!doctype html>
++<html lang="en">
++<head><meta charset="utf-8"><title>Feedback - Helpline</title><link rel="stylesheet" href="/style.css"></head>
++<body class="plain">
++<main>
++  <h1>How are we doing?</h1>
++  <form id="form">
++    <label for="rating">Rating (1 to 5)</label>
++    <input type="number" id="rating" min="1" max="5">
++    <label for="comment">Comment</label>
++    <textarea id="comment"></textarea>
++    <button type="submit">Send feedback</button>
++  </form>
++  <p id="msg" class="msg"></p>
++  <p><a href="/portal.html">Back to my tickets</a></p>
++</main>
++<script src="/app.js"></script>
++<script>
++$('form').addEventListener('submit', async (e) => {
++  e.preventDefault();
++  const res = await api('POST', '/api/feedback', { rating: $('rating').value, comment: $('comment').value });
++  if (!res.ok) return say('msg', res.data.error || 'Could not send your feedback.', 'error');
++  $('form').reset();
++  say('msg', 'Thank you for your feedback.', 'ok');
++});
++</script>
++</body>
++</html>
+diff --git a/public/portal.html b/public/portal.html
+index 9b34034..bcdf22a 100644
+--- a/public/portal.html
++++ b/public/portal.html
+@@ -7,6 +7,7 @@
+   <h1>My tickets</h1>
+   <div id="list"><p class="muted">Loading…</p></div>
+   <a class="button" href="/new-ticket.html">Open a new ticket</a>
++  <a href="/feedback.html">Tell us how we are doing</a>
+ </main>
+ <script src="/app.js"></script>
+ <script>
+diff --git a/server.js b/server.js
+index 347d500..a9d8ff6 100644
+--- a/server.js
++++ b/server.js
+@@ -242,6 +242,16 @@ async function handle(req, res) {
+   const user = currentUser(req);
+   if (!user) return json(res, 401, { error: 'Please log in.' });
+ 
++  if (method === 'POST' && p === '/api/feedback') {
++    const rating = Number(body.rating);
++    if (!(rating >= 1 && rating <= 5)) return json(res, 400, { error: 'Rating must be 1 to 5.' });
++    const t = now();
++    const id = Number(db.prepare(
++      'INSERT INTO tickets (customer_id, subject, description, priority, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
++    ).run(user.id, `Feedback: ${rating} of 5`, clean(body.comment), 'low', 'open', t, t).lastInsertRowid);
++    return json(res, 201, { id });
++  }
++
+   if (method === 'GET' && p === '/api/me') return json(res, 200, publicUser(user));
+ 
+   if (method === 'GET' && p === '/api/tickets') {

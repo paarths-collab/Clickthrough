@@ -29,6 +29,14 @@ Environment (nothing is chosen for you):
   CT_RUNNER_KEEP_ENV       names of CLAUDE*/ANTHROPIC_* variables to pass on
                            (all others are removed, so an API key is not used
                            unless you name it here)
+  CT_EFFORT                optional: passed as --effort, the same for every run
+
+Optional request fields (run-cohort.py --revisions sends them):
+  mcp_servers   {"clickthrough": <its .mcp.json entry>}: that one server is
+                given with --mcp-config (still --strict-mcp-config, so no other
+                server loads) and its tools are allowed; any other name is
+                refused. ${CLAUDE_PROJECT_DIR:-.} in it becomes the workspace.
+  deny_read     more folders the agent may not read (the pack exports, results)
 
 What it does, all of it the same for both conditions:
   - refuses a workspace inside this checkout, or one holding a file of
@@ -120,17 +128,18 @@ def read_rules(denied, workspace):
     return list(dict.fromkeys(rules))
 
 
-def settings_for(workspace, state):
+def settings_for(workspace, state, extra_deny=(), mcp=False):
     # The runner's own records hold every earlier run's answer, so they are always denied.
     deny = list(dict.fromkeys([str(PACK), str(HOME / '.claude' / 'projects'), str(state)]
-                              + folders('CT_RUNNER_DENY_READ')))
+                              + folders('CT_RUNNER_DENY_READ')
+                              + [str(Path(p).expanduser().resolve()) for p in extra_deny]))
     return {
         'permissions': {
             # Without an allow rule for Bash, compound commands (a variable, &&, a background start)
             # ask for approval; with nobody to answer they are denied and the agent stops trying to
             # run the product. Bash stays inside the OS sandbox below, so the denied folders stay
             # unreadable to it; the sandbox's allowRead reopens the workspace for Bash.
-            'allow': ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep'],
+            'allow': ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep'] + (['mcp__clickthrough'] if mcp else []),
             'deny': read_rules(deny, workspace) + ['WebSearch'],
         },
         'sandbox': {
@@ -160,10 +169,11 @@ def agent_env():
 def key_check(workspace):
     """Files of the answer key or the change sets inside the workspace, by content or by name."""
     secret = {}
-    for path in sorted((HERE / 'answer-key').glob('*')) + sorted((HERE / 'change-sets').glob('*')):
+    for path in sorted((HERE / 'answer-key').glob('*')) + sorted((HERE / 'change-sets').glob('*')) \
+            + sorted((HERE / 'scenario-changes').glob('*')) + [HERE / 'revision-scenarios.json']:
         if path.is_file():
             secret[hashlib.sha256(path.read_bytes()).hexdigest()] = path.name
-    names = set(secret.values()) | {'answer-key', 'change-sets'}
+    names = set(secret.values()) | {'answer-key', 'change-sets', 'scenario-changes'}
     found, checked = [], 0
     for path in workspace.rglob('*'):
         if '.git' in path.relative_to(workspace).parts:
@@ -188,6 +198,13 @@ def read_request():
     for name in ('CT_MODEL', 'CT_BUDGET'):
         if not os.environ.get(name, '').strip():
             raise Refused(f'{name} is not set; see the docstring of this file')
+    servers = request.get('mcp_servers')
+    if servers is not None and (not isinstance(servers, dict) or set(servers) - {'clickthrough'}
+                                or not isinstance(servers.get('clickthrough', {}), dict)):
+        raise Refused('mcp_servers may name the clickthrough server only')
+    deny = request.get('deny_read', [])
+    if not isinstance(deny, list) or not all(isinstance(d, str) and d for d in deny):
+        raise Refused('deny_read must be a list of folders')
     workspace = Path(str(request.get('workspace', ''))).resolve()
     if not workspace.is_dir():
         raise Refused(f'workspace {workspace} is not a folder')
@@ -316,6 +333,34 @@ def stop_leftovers(workspace, marker, pause):
     return pids
 
 
+def mcp_config(servers, workspace):
+    """The --mcp-config file content: the clickthrough server only, with the workspace written in."""
+    def fill(value):
+        if isinstance(value, str):
+            return value.replace('${CLAUDE_PROJECT_DIR:-.}', str(workspace)).replace('${CLAUDE_PROJECT_DIR}',
+                                                                                       str(workspace))
+        if isinstance(value, list):
+            return [fill(v) for v in value]
+        if isinstance(value, dict):
+            return {k: fill(v) for k, v in value.items()}
+        return value
+    return {'mcpServers': {'clickthrough': fill(servers['clickthrough'])}}
+
+
+def claude_command(prompt, max_cost_usd, model, settings, session_id, mcp_path=None, effort=None):
+    """The exact claude command line of one session (also printed by run-cohort.py --dry-run)."""
+    cap = repr(float(max_cost_usd))  # every digit: a rounded cap could be above the one asked for
+    command = ['claude', '-p', prompt, '--output-format', 'json',
+               '--max-budget-usd', cap[:-2] if cap.endswith('.0') else cap, '--model', model,
+               '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
+               '--settings', str(settings), '--strict-mcp-config', '--no-chrome', '--session-id', session_id]
+    if mcp_path:
+        command += ['--mcp-config', str(mcp_path)]
+    if effort:
+        command += ['--effort', effort]
+    return command
+
+
 def run(request, workspace):
     check = key_check(workspace)
     if check['found']:
@@ -327,13 +372,16 @@ def run(request, workspace):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     session_id = str(uuid.uuid4())
     settings = state / f'{session_id}.settings.json'
-    settings.write_text(json.dumps(settings_for(workspace, state), indent=2) + '\n', encoding='utf-8')
+    servers = request.get('mcp_servers')
+    settings.write_text(json.dumps(settings_for(workspace, state, request.get('deny_read', []), bool(servers)),
+                                   indent=2) + '\n', encoding='utf-8')
+    mcp_path = None
+    if servers:
+        mcp_path = state / f'{session_id}.mcp.json'
+        mcp_path.write_text(json.dumps(mcp_config(servers, workspace), indent=2) + '\n', encoding='utf-8')
     model = os.environ['CT_MODEL'].strip()
-    cap = repr(float(request['max_cost_usd']))  # every digit: a rounded cap could be above the one asked for
-    command = ['claude', '-p', request['prompt'], '--output-format', 'json',
-               '--max-budget-usd', cap[:-2] if cap.endswith('.0') else cap, '--model', model,
-               '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
-               '--settings', str(settings), '--strict-mcp-config', '--no-chrome', '--session-id', session_id]
+    command = claude_command(request['prompt'], request['max_cost_usd'], model, settings, session_id, mcp_path,
+                             os.environ.get('CT_EFFORT', '').strip() or None)
     timeout = float(request['timeout_seconds'])
     # Stopping takes up to a quarter of the margin for SIGTERM, an eighth for SIGKILL and an eighth for the
     # leftovers, and the wait for the next check never passes the deadline, so the runner ends before

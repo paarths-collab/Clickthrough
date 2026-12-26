@@ -12,6 +12,9 @@ thing. Components first (sections 1 to 5), then whole workflows (section 6).
 
 ## 1. Understand it (the component card)
 
+For a route or screen, `python3 .clickthrough/bin/ct-graph.py ask` `api` or `dependencies` with `--target`
+(MCP `graph`) gives callers, effects, observed statuses and the flows that reach it.
+
 Write `.clickthrough/cases/<surface-id>.yaml`, starting with a card, and check
 every line of it against the running product (or the code, if it cannot
 run):
