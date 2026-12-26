@@ -1,6 +1,13 @@
 # Changes
 
-## Unreleased (skills-only v1)
+## 1.0.0
+
+The first public release of Clickthrough: 20 skills that work with 12 AI coding
+tools. Install the skills with `install.sh --skills-only`. The sections below
+record the work that went into it; the 2.x version numbers in them were
+internal development versions that were never released.
+
+### Skills-only v1
 
 - The README is shorter and covers the skills-only install. The details moved
   to `docs/using-the-skills.md`, and the v1 preview engine and the full pack
@@ -92,7 +99,7 @@
   `ct-score` compares a finished benchmark with its hidden answer key.
   The original pack and the five-skill engine preview remain separate.
 
-## Unreleased (shareable exports)
+### Shareable exports
 
 - `ct.py export` leaves raw text out by default, for a file and for
   `--from-browser-run`. The copy holds only structured facts: statuses from a
@@ -128,7 +135,7 @@
 - An invalid `--redact-pattern` ends `ct.py export` with one plain error and exit
   code 2 instead of a traceback, and nothing is written.
 
-## Unreleased (installer and engine fixes)
+### Installer and engine fixes
 
 - The README commands that download and install Clickthrough can be run again.
   They clone into a new temporary folder instead of `/tmp/clickthrough`, and so
@@ -156,7 +163,7 @@
   whose tests import generated, ignored code has to commit that code or stop
   importing it.
 
-## Unreleased (v1 preview engine)
+### v1 preview engine
 
 Listed-flows scope ([docs/listed-flows.md](docs/listed-flows.md)).
 `ct-check.py --scope listed` judges only the flows listed in
@@ -184,7 +191,7 @@ because the hook and the skills run `python3`. The default install is
 unchanged (it still warns about an old `python3` rather than failing). Plugin
 mode refuses `--v1`.
 
-## Unreleased (2.1)
+### 2.1 (internal development version)
 
 Video of each browser run ([docs/video.md](docs/video.md)). Each journey the
 quick check runs, also under `ct.py run`, has a `timeline.json` next to its
@@ -309,7 +316,7 @@ the gate now refuses a receipt or artifact under `.clickthrough/live/`, `ct.py
 run` and `ct.py record` refuse files there, and a live check screenshot copied
 into a run folder is refused as a capture. Tested against a local server only.
 
-## 2.0.0 (unreleased)
+### 2.0.0 (internal development version)
 
 Readiness is now an evidence-backed gate. Open critical/high findings, unexecuted
 flows, incomplete quality checks, missing case observations, and stale evidence
@@ -908,7 +915,7 @@ declared. Before, `seed` and `reset` refused it and ran nothing.
 `ct-approve.py cases --by WHO <ids>`, the order the docs and `ct-cases` give,
 works on Python 3.11, which refused the ids as unrecognized arguments.
 
-### Migration
+#### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate
 and reconcile inventory, and execute fresh receipts. Historical records are
@@ -952,7 +959,7 @@ A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
 each test file in the command (`ct-run-all.py --runner` does), or add
 `--accept-suite-command` to the gate step.
 
-### Limits
+#### Limits
 
 A data file a test reads (expected values in `testdata/expected.json`) outside
 the tests folder is in no test hash, so it can change with the product after a

@@ -8,7 +8,7 @@ and what independent review findings are open. It needs only Python and PyYAML,
 the same as the rest of the pack.
 
 It is read-only. Execution stays with the CLI on purpose (see
-[What it does not do](#what-it-does-not-do)). In v2.1 a project can opt in, with
+[What it does not do](#what-it-does-not-do)). A project can opt in, with
 `.clickthrough/mcp.yaml`, to tools that run registered flows through `ct.py run`
 and to browser exploration that is never evidence; without that file the server
 is exactly what this page describes. See

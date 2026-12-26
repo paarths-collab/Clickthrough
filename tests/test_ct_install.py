@@ -990,9 +990,15 @@ class InstallCommandTest(unittest.TestCase):
     """Each documented command that downloads the pack and installs it works as it is printed, and works again."""
 
     def commands(self):
-        blocks = re.findall(r'```bash\n(.*?)```', (ROOT / 'README.md').read_text(), re.S)
-        found = [block for block in blocks if 'git clone' in block and 'install.sh' in block]
-        self.assertEqual(len(found), 3, found)   # the skills only, the v1 preview and the full pack
+        found, counts = [], {}
+        for page in (ROOT / 'README.md', *sorted((ROOT / 'docs').rglob('*.md'))):
+            blocks = re.findall(r'```bash\n(.*?)```', page.read_text(), re.S)
+            here = [block for block in blocks if 'git clone' in block and 'install.sh' in block]
+            if here:
+                found += here
+                counts[page.relative_to(ROOT).as_posix()] = len(here)
+        # README.md: the skills only. docs/full-pack.md: the v1 preview and the full pack.
+        self.assertEqual(counts, {'README.md': 1, 'docs/full-pack.md': 2}, found)
         fix = run(ROOT, sys.executable, '-c', 'import sys; sys.path.insert(0, "scripts"); import ct; print(ct.INSTALL_FIX)')
         self.assertEqual(fix.returncode, 0, fix.stderr)
         return [*found, fix.stdout]

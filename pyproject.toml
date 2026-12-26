@@ -7,7 +7,7 @@ backend-path = ["build_backend"]
 
 [project]
 name = "clickthrough"
-version = "2.1.0.dev0"
+version = "1.0.0"
 description = "Skill pack and tools that make AI coding agents test a product the way a real user would, with evidence"
 readme = "README.md"
 requires-python = ">=3.11,<3.16"

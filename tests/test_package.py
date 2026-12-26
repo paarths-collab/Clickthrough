@@ -35,7 +35,7 @@ SCRIPTS = ROOT / 'scripts'
 sys.path.insert(0, str(ROOT / 'src'))
 from clickthrough import __version__, cli  # noqa: E402
 
-VERSION = '2.1.0.dev0'
+VERSION = '1.0.0'
 WHEEL = 'clickthrough-%s-py3-none-any.whl' % VERSION
 SDIST = 'clickthrough-%s.tar.gz' % VERSION
 DIST_INFO = 'clickthrough-%s.dist-info' % VERSION

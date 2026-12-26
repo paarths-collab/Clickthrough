@@ -1,7 +1,5 @@
 # One Clickthrough MCP server for Claude Code, Codex and Cursor
 
-Status: v2.1, unreleased. Not part of the 2.0 line.
-
 One local MCP server, `clickthrough mcp` (the [package](package.md) command; the
 same `ct-mcp.py` as [MCP server](mcp.md)), is what Claude Code, Codex and Cursor
 all start, with the same command, over stdio. Every client reads and writes the

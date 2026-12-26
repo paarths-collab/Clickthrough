@@ -2,7 +2,7 @@
 """The opt-in tool groups of the Clickthrough MCP server (docs/one-mcp.md).
 
 ct-mcp.py imports this module only when `.clickthrough/mcp.yaml` turns a group on, so
-without that file the server is the read-only v2.0 server.
+without that file the server is the read-only base server.
 
 Prove: run_journey, rerun_affected, run_status, run_cancel, check_outcome, ready_check.
   Flows run only through `ct-parallel.py` (which runs `ct.py run`), so receipts, the
@@ -68,7 +68,7 @@ def log(message):
 def read_config(root):
     """(config, problems). config has `prove` (or None) and `explore` (or None), each already checked.
 
-    A missing file is the v2.0 server: no group, no problem. A group with a problem is left off."""
+    A missing file is the base server: no group, no problem. A group with a problem is left off."""
     path = Path(root) / CONFIG
     config, problems = {'prove': None, 'explore': None}, []
     if not path.exists() and not path.is_symlink():
@@ -516,7 +516,7 @@ class Explore:
             threading.Thread(target=self._read, daemon=True, name='explore-read').start()
             left = lambda: max(0.1, self.start_timeout - (time.monotonic() - self.began))  # noqa: E731
             reply = self._request('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {},
-                                                 'clientInfo': {'name': 'clickthrough-explore', 'version': '2.1'}}, left())
+                                                 'clientInfo': {'name': 'clickthrough-explore', 'version': '1.0.0'}}, left())
             if 'result' not in reply:
                 raise RuntimeError(f'the Playwright MCP refused initialize: {reply.get("error")}')
             self._send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
@@ -674,7 +674,7 @@ class Explore:
 # --- doctor ---------------------------------------------------------------------------------
 
 def doctor_checks(root):
-    """Checks for ct.py doctor: [] without .clickthrough/mcp.yaml (the v2.0 server)."""
+    """Checks for ct.py doctor: [] without .clickthrough/mcp.yaml (the base server)."""
     path = Path(root) / CONFIG
     if not path.exists() and not path.is_symlink():
         return []

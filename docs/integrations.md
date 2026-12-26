@@ -11,7 +11,7 @@ MCP server, but it never creates or changes a file under `.cursor/` or
 else below runs until you copy an example from `integrations/` into place
 yourself.
 
-**One MCP server for all three clients (v2.1).** With the package installed,
+**One MCP server for all three clients.** With the package installed,
 `clickthrough init MODE . --agents claude,codex,cursor` registers the same
 server, `clickthrough mcp`, in `.mcp.json`, `.cursor/mcp.json` and
 `.codex/config.toml`, keeping other entries and refusing symlinks
@@ -52,7 +52,7 @@ unchanged.
 | Skills (`ct-*`) | `.claude/skills/` (installer) | `.agents/skills/` (installer, `cursor` mode) | `.agents/skills/` (installer, `codex` mode) |
 | Rules block | `CLAUDE.md` (installer) | `AGENTS.md` (installer), or the project rule `integrations/cursor/clickthrough.mdc` | `AGENTS.md` (installer) |
 | Read-only MCP server | `--with-mcp` ([MCP server](mcp.md)) | `integrations/cursor/mcp.example.json` | `integrations/codex/config.example.toml` |
-| One MCP server, `clickthrough mcp` (v2.1, package) | `--agents claude` writes `.mcp.json` | `--agents cursor` writes `.cursor/mcp.json` (not live-tested) | `--agents codex` writes `.codex/config.toml` (not live-tested) |
+| One MCP server, `clickthrough mcp` (package) | `--agents claude` writes `.mcp.json` | `--agents cursor` writes `.cursor/mcp.json` (not live-tested) | `--agents codex` writes `.codex/config.toml` (not live-tested) |
 | Check before "done" | `Stop` hook, `--with-hook` ([hooks](hooks.md)) | `stop` hook, `integrations/cursor/hooks.example.json`; it cannot stop the turn, it sends one follow-up message | `Stop` hook, `integrations/codex/hooks.example.json`; a block continues the turn |
 
 ## The finish check: `ct-agent-hook.py`

@@ -1083,7 +1083,7 @@ def blurred_videos(folder, flow):
     if not any(name.lower().endswith(('.webm', '.mp4')) for name in artifacts):
         return [], None, None
     if not intact(timeline_name):
-        return [], None, 'no intact timeline.json, so the blur cannot be confirmed (a run from before v2.1, or edited)'
+        return [], None, 'no intact timeline.json, so the blur cannot be confirmed (a run from before 1.0.0, or edited)'
     try:
         timeline = json.loads((folder / timeline_name).read_text(encoding='utf-8'))
         selectors, steps, videos = timeline['blur']['selectors'], timeline['steps'], timeline['videos']

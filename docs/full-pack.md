@@ -113,22 +113,22 @@ bash "$pack/install.sh" both .
 Commit what it adds and merge it into your default branch.
 It preserves audit records, validates instruction markers, and backs up replaced files. It is safe to run again.
 
-Or install the `clickthrough` command as a Python package (2.1 development
-version, built from a clone; it is not on PyPI) and run `clickthrough init`,
+Or install the `clickthrough` command as a Python package (built from a
+clone; it is not on PyPI) and run `clickthrough init`,
 which installs the same files through the same installer:
 
 ```bash
 pack=$(mktemp -d) &&
 git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git "$pack" &&
 python3 -m pip wheel --no-deps -w "$pack/dist" "$pack" &&
-pipx install "$pack/dist/clickthrough-2.1.0.dev0-py3-none-any.whl" &&
+pipx install "$pack/dist/clickthrough-1.0.0-py3-none-any.whl" &&
 clickthrough init both .
 ```
 
 In place of `pipx install` you can use `uv tool install`, or `python3 -m pip install`
 in a virtual environment. The wheel is written inside the clone, so nothing is added to your project.
 In the same terminal,
-`uvx --from "$pack/dist/clickthrough-2.1.0.dev0-py3-none-any.whl" clickthrough mcp` runs the MCP server without
+`uvx --from "$pack/dist/clickthrough-1.0.0-py3-none-any.whl" clickthrough mcp` runs the MCP server without
 installing anything. Every tool is a subcommand (`clickthrough history`, `clickthrough check`);
 see [the package](package.md).
 
@@ -237,10 +237,9 @@ python3 .clickthrough/bin/ct-check.py --json --require-ready
 ```
 
 See [the runner and upgrade guide](runner.md),
-[service-double failure scenarios](service-doubles.md), and
-[behavioral evaluations and benchmarks](evaluations.md),
-[benchmark results](benchmark-results.md), and
-[work left out of the 2026-12-12 baseline](unmerged-work.md).
+[service-double failure scenarios](service-doubles.md),
+[behavioral evaluations and benchmarks](evaluations.md), and
+[benchmark results](benchmark-results.md).
 
 ### More tools
 

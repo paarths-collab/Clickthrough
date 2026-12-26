@@ -4,7 +4,7 @@
 
 **Your coding agent uses your app like a real user, then tells you what works, what is broken and what it could not check.**
 
-[Install](#install-the-skills) · [First check](#run-your-first-check) · [All 20 skills](docs/using-the-skills.md) · [Limits](#limits)
+[Website](https://clickthrough-two.vercel.app) · [Install](#install-the-skills) · [First check](#run-your-first-check) · [All 20 skills](docs/using-the-skills.md) · [Limits](#limits)
 
 </div>
 
@@ -28,7 +28,8 @@ This installs the skills for Claude Code. For another tool, replace `claude`
 with its name, such as `cursor` or `codex`. See
 [all 12 supported tools](docs/skills-only-integrations.md).
 
-You need Git, Bash and `python3` (3.9 or newer). The installer backs up any file it replaces.
+Your project must be a Git repository with at least one commit. You also need
+Bash and `python3` (3.9 or newer). The installer backs up any file it replaces.
 
 ## Run your first check
 

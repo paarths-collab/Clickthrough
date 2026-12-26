@@ -8,7 +8,7 @@ installer copies. Tests, evals, the experiment and the sample apps are not in
 it. `install.sh` keeps working as before; the package is another way to get
 the same install.
 
-Version 2.1.0.dev0 is a development version: it is not on PyPI. Build it from
+Version 1.0.0 is not on PyPI. Build it from
 a clone, as below, and install the file you built.
 
 ## Install
@@ -19,14 +19,14 @@ Python 3.11 to 3.15. PyYAML is installed with it.
 # from a Clickthrough clone: build the wheel (no download needed)
 python3 -m pip wheel --no-deps -w dist .
 # then one of:
-pipx install dist/clickthrough-2.1.0.dev0-py3-none-any.whl
-uv tool install dist/clickthrough-2.1.0.dev0-py3-none-any.whl
-python3 -m pip install dist/clickthrough-2.1.0.dev0-py3-none-any.whl   # inside a virtual environment
+pipx install dist/clickthrough-1.0.0-py3-none-any.whl
+uv tool install dist/clickthrough-1.0.0-py3-none-any.whl
+python3 -m pip install dist/clickthrough-1.0.0-py3-none-any.whl   # inside a virtual environment
 ```
 
-Or run it without installing: `uvx --from dist/clickthrough-2.1.0.dev0-py3-none-any.whl clickthrough version`.
+Or run it without installing: `uvx --from dist/clickthrough-1.0.0-py3-none-any.whl clickthrough version`.
 Add the `browser` extra for the browser quick check (`ct.py check`):
-`python3 -m pip install 'dist/clickthrough-2.1.0.dev0-py3-none-any.whl[browser]'`, then
+`python3 -m pip install 'dist/clickthrough-1.0.0-py3-none-any.whl[browser]'`, then
 `python3 -m playwright install chromium`. The extra pins the same Playwright as
 `templates/browser-requirements.txt`.
 
@@ -97,15 +97,15 @@ current folder (not past the Git root); `--project DIR` names another.
 each client ([one-mcp.md](one-mcp.md)). For a client that starts it through uvx:
 
 ```json
-{"mcpServers": {"clickthrough": {"command": "uvx", "args": ["--from", "/path/to/clickthrough-2.1.0.dev0-py3-none-any.whl", "clickthrough", "mcp", "--project", "."]}}}
+{"mcpServers": {"clickthrough": {"command": "uvx", "args": ["--from", "/path/to/clickthrough-1.0.0-py3-none-any.whl", "clickthrough", "mcp", "--project", "."]}}}
 ```
 
 `install.sh … --with-mcp` and `clickthrough init … --with-mcp` still register
 the copy in `.clickthrough/bin/`, which needs no package.
 
-The server reports the plugin release (`serverInfo.version`, the version in
-`.claude-plugin/plugin.json` and the first CHANGELOG release, 2.0.0), not the
-package's development version; it moves to 2.1 when 2.1 is released.
+The server reports the release version (`serverInfo.version`, the version in
+`.claude-plugin/plugin.json` and the first CHANGELOG release, 1.0.0), the same as
+the package version.
 
 ## What is tested
 

@@ -4,8 +4,8 @@ Every journey the browser quick check runs (`ct.py check`, also when
 `ct.py run` starts it as a flow's test) is recorded on video by Playwright,
 one video per actor. So is every browser context of a Playwright test that
 `ct.py run` starts (`npx playwright test FILE`, `playwright test FILE`, and an
-adopted test that runs one): see [Playwright tests](#playwright-tests). Since
-v2.1 each video also gets a step timeline, and sensitive elements are blurred
+adopted test that runs one): see [Playwright tests](#playwright-tests). Each
+video also gets a step timeline, and sensitive elements are blurred
 while the video is recorded.
 
 The video is private evidence. It shows what the browser showed; it never
@@ -284,7 +284,7 @@ What it cannot do:
   or an item axe could not decide) can differ from a run without the blur.
 - The Playwright trace (`trace.zip`) keeps the page's DOM snapshots, which
   include the values; it stays private as before.
-- Screenshot baselines approved before v2.1 (`ct-visual.py`) show the masked
+- Screenshot baselines approved before 1.0.0 (`ct-visual.py`) show the masked
   fields unmasked: approve them again after the first run with masks.
 
 ## Sharing
@@ -308,7 +308,7 @@ when all of these hold, otherwise the Markdown says why it was withheld:
   shared);
 - the video is listed in `summary.json` and still matches its hash.
 
-So a run from before v2.1 or from before the defaults above, an edited video or
+So a run from before 1.0.0 or from before the defaults above, an edited video or
 timeline, or a run where the blur could not be confirmed is never shared. The
 folder must not exist yet; nothing is overwritten. A blurred video still shows
 the rest of the page: review it before sharing.

@@ -1,7 +1,5 @@
 # The API seen in captured traffic
 
-Status: v2.1, unreleased. Not part of the 2.0 line.
-
 The static scan (`ct-inventory.py`) reads the code; it misses what it cannot
 read (routes registered at run time, mounted apps, frameworks it does not know)
 and lists routes nobody calls. Captured traffic shows the other side: the
