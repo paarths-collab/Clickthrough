@@ -12,7 +12,7 @@
 
 <a href="https://clickthrough-two.vercel.app/media/slotwise-launch.mp4"><img src="docs/images/demo.gif" alt="Sara and Tom both pay for the same 11:00 AM appointment. The checks find three problems: two people booked at one time, a cancelled time that stays blocked, and a wrong time zone. Each one has a recording. After the fix, all 627 checks pass and Tom is told the time is taken and is not charged." width="100%"></a>
 
-[Watch the full video with sound](https://clickthrough-two.vercel.app/media/slotwise-launch.mp4) (92 seconds)
+[Watch the demo](https://clickthrough-two.vercel.app/media/slotwise-launch.mp4)
 
 <sub>Slotwise is our own demo booking app. We planted the three bugs, and the people are made up. The Claude Code screens are recreated. The results and recordings come from our own browser checks of the app, not from a Clickthrough run.</sub>
 
