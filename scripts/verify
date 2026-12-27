@@ -31,6 +31,9 @@
 #                     already set). A process that never stops still fails.
 set -u
 
+# Installations into test fixtures must never prompt or report usage.
+export CT_INSTALL_STATS=0
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 1
 

@@ -18,7 +18,8 @@
 
 ## Install the skills
 
-Run this in the root folder of your project:
+Run this in the root folder of your project. Successful terminal installs
+are counted automatically. To opt out, run `export CT_INSTALL_STATS=0` first.
 
 ```bash
 pack=$(mktemp -d) &&
@@ -32,6 +33,13 @@ with its name, such as `cursor` or `codex`. See
 
 Your project must be a Git repository with at least one commit. You also need
 Bash and `python3` (3.9 or newer). The installer backs up any file it replaces.
+
+The installer sends the tool, edition and whether the destination already
+had `ct-run` to `clickthrough-two.vercel.app` once after success. We store
+daily totals. The hosting provider sees the connection IP. The request
+contains no project details, device ID or test results. Offline installs work.
+CI and `DO_NOT_TRACK=1` disable reporting. Non-interactive installs only
+report when you set `CT_INSTALL_STATS=1`. The skills never report usage.
 
 ## Run your first check
 

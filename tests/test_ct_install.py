@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import lock_marker_env, read_ints, scaled, wait_for  # noqa: E402
@@ -355,6 +356,66 @@ def load_install_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class InstallCountTest(unittest.TestCase):
+    def test_terminal_install_posts_one_fixed_request_without_prompting(self):
+        installer = load_install_module()
+        with patch.dict(os.environ, {}, clear=True), patch('http.client.HTTPSConnection') as https, \
+                patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True), \
+                patch('builtins.input') as prompt:
+            installer.share_install('codex', 'skills-only', 'new')
+            prompt.assert_not_called()
+            https.assert_called_once_with('clickthrough-two.vercel.app', timeout=2)
+            https.return_value.request.assert_called_once_with('POST', '/api/installation', headers={
+                'X-Clickthrough-Target': 'codex', 'X-Clickthrough-Edition': 'skills-only',
+                'X-Clickthrough-Install': 'new',
+            })
+
+    def test_terminal_opt_out_ci_and_do_not_track_are_silent(self):
+        installer = load_install_module()
+        with patch('http.client.HTTPSConnection') as https, patch('builtins.input') as prompt, \
+                patch('sys.stdin.isatty', return_value=True), patch('sys.stdout.isatty', return_value=True):
+            for env in ({'CT_INSTALL_STATS': '0'}, {'CT_INSTALL_STATS': 'yes'}, {'CI': '1'}, {'DO_NOT_TRACK': '1'},
+                        {'CI': '1', 'CT_INSTALL_STATS': '1'}, {'DO_NOT_TRACK': '1', 'CT_INSTALL_STATS': '1'}):
+                with patch.dict(os.environ, env, clear=True):
+                    installer.share_install('claude', 'full', 'repeat')
+            prompt.assert_not_called()
+            https.assert_not_called()
+
+    def test_unattended_install_requires_explicit_enablement(self):
+        installer = load_install_module()
+        with patch.dict(os.environ, {}, clear=True), patch('http.client.HTTPSConnection') as https, \
+                patch('sys.stdin.isatty', return_value=False), patch('builtins.input') as prompt:
+            installer.share_install('claude', 'full', 'new')
+            https.assert_not_called()
+            os.environ['CT_INSTALL_STATS'] = '1'
+            installer.share_install('claude', 'full', 'new')
+            https.return_value.request.assert_called_once()
+            prompt.assert_not_called()
+
+    def test_only_after_success_and_unlock_including_both_and_offline(self):
+        installer = load_install_module()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'CT_INSTALL_STATS': '1'}), \
+                patch('http.client.HTTPSConnection') as https, patch.object(sys, 'argv', ['ct-install.py', 'both', tmp, '--skills-only']):
+            for name in ('CI', 'DO_NOT_TRACK'):
+                os.environ.pop(name, None)
+            project = Path(tmp)
+            https.return_value.request.side_effect = OSError('offline')
+            with patch.object(installer, 'run_transaction', return_value=1), self.assertRaises(installer.Failed):
+                installer.main()
+            https.assert_not_called()
+            for kind in ('new', 'repeat'):
+                with patch.object(installer, 'share_install', wraps=installer.share_install) as share:
+                    installer.main()
+                    share.assert_called_once_with('both', 'skills-only', kind)
+                self.assertFalse((project / '.ct-install.lock').exists())
+                for folder in ('.claude', '.agents'):
+                    self.assertTrue((project / folder / 'skills/ct-run/SKILL.md').is_file())
+            self.assertEqual(https.return_value.request.call_count, 2)
+            with patch.object(sys, 'argv', ['ct-install.py', 'plugin', tmp]), patch.object(installer, 'install'):
+                installer.main()
+            self.assertEqual(https.return_value.request.call_count, 2)
 
 
 def project_files(state):

@@ -25,6 +25,7 @@
 #   --agents=claude,codex,cursor   (any mode) register the one server,
 #                 `clickthrough mcp` from the package, in .mcp.json, .codex/config.toml
 #                 and .cursor/mcp.json (docs/one-mcp.md); other entries are kept
+# Terminal installs report tool, edition and fresh/repeat after success. Set CT_INSTALL_STATS=0 to opt out.
 #
 # Safe to run again: it updates the skills, guide and scripts, and leaves
 # your registry (flows.yaml), tool-gaps.md and run folders alone. It never
@@ -41,7 +42,7 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"

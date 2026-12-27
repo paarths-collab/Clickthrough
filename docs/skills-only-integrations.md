@@ -1,6 +1,8 @@
 # Install Clickthrough V1 in your project
 
 Choose the row for your client, then replace TARGET and the project path.
+We [count successful terminal installs](../README.md#install-the-skills) automatically.
+Run `export CT_INSTALL_STATS=0` first to opt out.
 Keep `--skills-only`. From the root of a Clickthrough checkout:
 
 ```bash

@@ -280,6 +280,39 @@ def parse_agents(values):
     return [a for a in AGENTS if a in names]
 
 
+def share_install(target, edition, kind):
+    """Count a completed terminal installation once, after releasing the install lock."""
+    if os.environ.get('CI') or os.environ.get('DO_NOT_TRACK') == '1':
+        return
+    choice = os.environ.get('CT_INSTALL_STATS')
+    # Suppress unattended test fixtures and scripted builds unless explicitly enabled.
+    if choice is None and sys.stdin.isatty() and sys.stdout.isatty():
+        choice = '1'
+    if choice != '1':
+        return
+
+    import http.client
+    import threading
+
+    def send():
+        try:
+            # Fixed HTTPS host, no cookies, redirects, retries or project identifiers.
+            with contextlib.closing(http.client.HTTPSConnection('clickthrough-two.vercel.app', timeout=2)) as conn:
+                conn.request('POST', '/api/installation', headers={
+                    'X-Clickthrough-Target': target,
+                    'X-Clickthrough-Edition': edition,
+                    'X-Clickthrough-Install': kind,
+                })
+                conn.getresponse().close()
+        except Exception:
+            pass  # The install already succeeded, even when offline.
+
+    # A socket timeout alone does not bound DNS resolution.
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    worker.join(timeout=2)
+
+
 def main():
     args = sys.argv[1:]
     agent_values = [a[len('--agents='):] for a in args if a.startswith('--agents=')]
@@ -319,11 +352,15 @@ def main():
     lock = root / '.ct-install.lock'
     lock_fd = acquire_lock(lock)
     try:
-        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags, agents=agents,
-                v1=v1, skills_only=skills_only)
+        kind = install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags,
+                       agents=agents, v1=v1, skills_only=skills_only)
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
+    if target != 'plugin':  # Plugin mode only changes settings. It doesn't install any skills.
+        edition = 'skills-only' if skills_only else 'v1' if v1 else 'full'
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            share_install(target, edition, kind)
 
 
 def skill_folders(pack, v1=False, skills_only=False):
@@ -1100,6 +1137,8 @@ def install(target, root, pack, with_hook=False, with_mcp=False, agents=(), v1=F
                  'where the clients find it on PATH (docs/package.md), or they cannot start the server'))
     if any(path.is_file() and path != backup / 'manifest.json' for path in backup.rglob('*')):
         print('Backup of replaced files: ' + str(backup))
+    # Use the locked, pre-install snapshot. A combined install still counts once.
+    return 'repeat' if any(directory + '/ct-run' in existed for directory in destinations) else 'new'
 
 
 if __name__ == '__main__':
