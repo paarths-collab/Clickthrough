@@ -117,10 +117,12 @@ class Handler(BaseHTTPRequestHandler):
         return page('Sign in', f'<h1>Sign in</h1><p>Synthetic demo · no real accounts</p><ul>{links}</ul>{form}')
 
     def do_POST(self):
+        # Read the body before any refusal: closing with it unread can reset the connection and lose the reply.
+        data = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         path = urlparse(self.path).path
         if path not in ('/login', '/admin/revoke'):
             return self.send(404, '{}', 'application/json')
-        form = parse_qs(self.rfile.read(int(self.headers.get('Content-Length', 0))).decode())
+        form = parse_qs(data.decode())
         name = form.get('name', [''])[0]
         if path == '/admin/revoke':
             admin = self.user()
@@ -190,6 +192,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, page('Not found', '<h1>Not found</h1>', user))
 
     def do_PUT(self):
+        data = self.rfile.read(int(self.headers.get('Content-Length', 0)))   # before any refusal, as in do_POST
         url = urlparse(self.path)
         user = self.user()
         if not user:
@@ -198,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, '{"error": "access removed"}', 'application/json')
         if not (url.path.startswith('/api/notes/') and url.path[11:].isdigit()):
             return self.send(404, '{}', 'application/json')
-        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+        body = json.loads(data or b'{}')
         with lock:
             note = self.note_for(user, int(url.path[11:]))
             if note is None:
