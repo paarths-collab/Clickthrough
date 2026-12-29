@@ -431,6 +431,51 @@ time and tokens, without more false alarms or wrong verdicts on the benign
 and fix sets. Six held-out sets with two runs each is still a small sample:
 report the counts, not percentages, and do not generalize beyond this app.
 
+## Comparing two Clickthrough revisions
+
+A separate question from the one above: does a newer pack (B) cost an agent
+less than an older one (A) for the same work, with the same verification? It
+does not replace the baseline/skills comparison and never writes its
+scorecard.
+
+```bash
+python3 experiment/run-cohort.py --revisions <A commit> <B commit> --plan minimal \
+    --runner 'python3 experiment/claude-runner-example.py' \
+    --max-run-usd 5 --budget-usd 300 --timeout 3600 --out <new folder> --dry-run
+```
+
+- **Scenarios** are in `experiment/revision-scenarios.json` (SPEC v2.2
+  section 11, 1 to 14; plans `minimal` and `full`). Each is a list of steps:
+  fresh sessions (all charged to the run; `measured` marks the one the
+  scenario is about) and mechanical setup (seed the flow registry with every
+  result reset, commit a change set or a change from
+  `experiment/scenario-changes/`, cut the graph file in half). Both
+  conditions get the same steps, prompts, product commit, caps and runner.
+- **Packs** are exported from Git at each revision (never from the working
+  tree), outside the workspace, and installed with `--with-mcp`. The runner
+  is given only the `clickthrough` server (`mcp_servers`) and denies the pack
+  exports and the results folder (`deny_read`); everything else is as above.
+- **Charged for its own state.** Nothing is built before a session: a graph
+  the treatment uses is built inside its charged sessions.
+- **Order.** Pairs are interleaved across scenarios, and the order inside a
+  pair alternates.
+- **Caps.** The budget must cover every session at `--max-run-usd`; a cost
+  over the cap or an unknown cost stops the cohort. `--dry-run` builds and
+  calls nothing and prints every run, step and prompt, the request, the
+  `claude` command line (for the example runner) and the projected maximum
+  spend: sessions x cap.
+- **Results.** `DIR/revisions.json` (per run: sessions, cost, minutes, tokens
+  from `run-cost.py`, null when a log is missing or incomplete) with a pair
+  summary that gives a difference only where both sides are known;
+  `DIR/runs/<run>/session-<n>/` holds each answer and `run-cost.json`.
+
+`run-cost.py` reports, per session, uncached input, output, cache creation
+and cache read tokens, the sums with and without cache reads, the split
+between the main agent and subagents, model calls, the cost the log records,
+tool calls by name with MCP calls and their result sizes, files read, and
+wall-clock and active minutes that never add up agents running at the same
+time.
+
 ## Later: cheap models
 
 Rerun the treatment with a cheaper model and the same scorecard. Compare

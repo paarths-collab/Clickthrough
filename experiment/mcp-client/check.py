@@ -34,7 +34,7 @@ from mcp_types import version as sdk_version  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SERVER = REPO / 'scripts' / 'ct-mcp.py'
-TOOLS = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status']
+TOOLS = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status', 'graph']
 SPEC_URL = 'https://modelcontextprotocol.io/specification/versioning.md'
 RESULTS = []
 

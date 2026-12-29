@@ -60,7 +60,7 @@ one entry, `clickthrough mcp`, to each client's project file:
 ## What the server offers
 
 Without `.clickthrough/mcp.yaml` it is exactly the read-only server of
-[MCP server](mcp.md): eight tools, nothing written. The file is the person's
+[MCP server](mcp.md): nine tools (eight, plus `graph` since v2.2), nothing written. The file is the person's
 opt-in to two more groups. It is read once when the server starts, so every
 client that starts the server on the project gets the same tools; a change
 needs a restart of the server.

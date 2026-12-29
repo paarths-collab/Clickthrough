@@ -273,5 +273,163 @@ class CohortTest(unittest.TestCase):
         self.assertIn('Tokens unknown', rows[0]['notes'])
 
 
+# Revision mode: the fake runner records what each workspace holds when its session starts.
+REV_FAKE = r"""
+import json, subprocess, sys
+from pathlib import Path
+here = Path(sys.argv[1])
+request = json.loads(sys.stdin.read())
+ws = Path(request['workspace'])
+head = subprocess.run(['git', 'log', '-1', '--format=%s'], cwd=ws, capture_output=True, text=True).stdout.strip()
+product = subprocess.run(['git', 'rev-list', '--max-parents=0', 'HEAD'], cwd=ws, capture_output=True, text=True).stdout
+flows = ws / '.clickthrough/flows.yaml'
+seen = {'request': request, 'head': head, 'root_commit': product.strip(),
+        'statuses': sorted(set(__import__('re').findall(r'status: (\w+)', flows.read_text()))) if flows.exists() else None}
+with open(here / 'rev-requests.jsonl', 'a') as log:
+    log.write(json.dumps(seen) + '\n')
+reply = json.loads((here / 'rev-reply.json').read_text())
+print(json.dumps(reply))
+"""
+
+
+class RevisionModeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / 'fake.py').write_text(REV_FAKE)
+        self.runner = f'{sys.executable} {self.dir / "fake.py"} {self.dir}'
+        self.reply(dict(OK, tokens=None))
+        revisions = iter(['a' * 40, 'b' * 40] * 50)
+        # The pack of both revisions is this checkout's working tree here: the test is about the cohort, not Git.
+        for patch in (mock.patch.object(COHORT.tempfile, 'tempdir', str(self.dir)),
+                      mock.patch.object(COHORT, 'resolve_revision', side_effect=lambda text: next(revisions)),
+                      mock.patch.object(COHORT, 'export_pack', side_effect=lambda rev, folder: ROOT)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def reply(self, data):
+        (self.dir / 'rev-reply.json').write_text(json.dumps(dict({'answer': 'Flows to rerun: F001.'}, **data)))
+
+    def cohort(self, *extra, cap='1', budget='100'):
+        argv = ['--revisions', 'A', 'B', '--runner', self.runner, '--max-run-usd', cap, '--budget-usd', budget,
+                '--timeout', '120', '--out', str(self.dir / 'out'), *extra]
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            code = COHORT.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def seen(self):
+        path = self.dir / 'rev-requests.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_dry_run_prints_the_plan_and_projected_spend_without_any_call(self):
+        plans, known = COHORT.load_scenarios()
+        for name in ('minimal', 'full'):
+            code, out, err = self.cohort('--plan', name, '--dry-run', cap='5', budget='5000')
+            self.assertEqual(code, 0, err)
+            plan = json.loads(out)
+            sessions = 2 * plans[name]['pairs'] * sum(COHORT.sessions_of(known[i]) for i in plans[name]['scenarios'])
+            self.assertEqual(plan['sessions'], sessions)
+            self.assertEqual(plan['projected_max_spend_usd'], sessions * 5)
+            self.assertEqual(plan['runs'], 2 * plans[name]['pairs'] * len(plans[name]['scenarios']))
+        self.assertEqual(sorted(plans['minimal']['scenarios']), [2, 3, 7, 9, 14])
+        self.assertEqual(plans['full']['scenarios'], list(range(1, 15)))
+        self.assertEqual(self.seen(), [])
+        self.assertFalse((self.dir / 'out').exists())
+
+    def test_every_spec_scenario_has_a_measured_session_and_known_changes(self):
+        _, known = COHORT.load_scenarios()
+        self.assertEqual(sorted(known), list(range(1, 15)))
+        for scenario in known.values():
+            self.assertIn('measured', [s.get('role') for s in scenario['steps']], scenario['id'])
+            for step in scenario['steps']:
+                if step.get('setup') == 'apply':
+                    self.assertTrue(COHORT.find_change(step['change']).is_file())
+
+    def test_the_budget_must_cover_every_session_at_the_cap(self):
+        code, _, err = self.cohort('--scenario', '2', '--pairs', '3', cap='5', budget='59')
+        self.assertEqual(code, 2)
+        self.assertIn('12 sessions', err)
+        self.assertEqual(self.seen(), [])
+
+    def test_pairs_interleave_and_alternate_their_order(self):
+        _, known = COHORT.load_scenarios()
+        order = COHORT.schedule([known[2], known[3]], 2)
+        self.assertEqual([(o['pair'], o['scenario']['id'], o['condition']) for o in order], [
+            (1, 2, 'revision-a'), (1, 2, 'revision-b'), (1, 3, 'revision-b'), (1, 3, 'revision-a'),
+            (2, 2, 'revision-b'), (2, 2, 'revision-a'), (2, 3, 'revision-a'), (2, 3, 'revision-b')])
+
+    def test_a_paired_run_uses_fresh_isolated_workspaces_and_only_the_clickthrough_server(self):
+        code, _, err = self.cohort('--scenario', '3', '--pairs', '1')
+        self.assertEqual(code, 0, err)
+        seen = self.seen()
+        self.assertEqual(len(seen), 4)  # two sessions per run, two runs
+        workspaces = {s['request']['workspace'] for s in seen}
+        self.assertEqual(len(workspaces), 2)
+        self.assertEqual(len({s['root_commit'] for s in seen}), 1)  # one product commit in both conditions
+        for item in seen:
+            request = item['request']
+            self.assertEqual(set(request['mcp_servers']), {'clickthrough'})
+            self.assertTrue(request['fresh_session'])
+            ws = Path(request['workspace']).resolve()
+            self.assertNotIn(ROOT, ws.parents)
+            self.assertNotIn((self.dir / 'out').resolve(), ws.parents)
+            self.assertIn(str((self.dir / 'out').resolve()), request['deny_read'])
+            self.assertFalse(set(item['statuses']) & {'pass', 'fail'})  # the seeded registry claims no result
+            self.assertNotIn('answer-key', json.dumps(request))
+        # The setup session runs before the change; the measured one after it is committed.
+        self.assertEqual([s['head'] for s in seen if s['request']['condition'] == 'revision-a'],
+                         ['Add the flow registry', 'Tidy the sign-up form'])
+        state = json.loads((self.dir / 'out/revisions.json').read_text())
+        self.assertTrue(state['complete'])
+        runs = state['runs']
+        self.assertEqual([r['condition'] for r in runs], ['revision-a', 'revision-b'])
+        self.assertEqual([s['role'] for s in runs[0]['sessions']], ['setup', 'measured'])
+        self.assertEqual(runs[0]['cost_usd'], 1.0)
+        # No session log: tokens are unknown (null), never 0, and the pair shows no token difference.
+        self.assertIsNone(runs[0]['tokens_all_sessions']['excluding_cache_reads'])
+        pair = state['pairs_summary']['s03-p1']
+        self.assertIsNone(pair['difference_b_minus_a']['excluding_cache_reads'])
+        self.assertEqual(pair['difference_b_minus_a']['cost_usd'], 0.0)
+
+    def test_session_logs_are_summed_and_an_incomplete_log_is_unknown(self):
+        log = self.dir / 'session.jsonl'
+        log.write_text(json.dumps({'type': 'assistant', 'timestamp': '2026-01-01T00:00:00Z', 'message': {
+            'id': 'm1', 'usage': {'input_tokens': 10, 'output_tokens': 5, 'cache_creation_input_tokens': 20,
+                                  'cache_read_input_tokens': 65}}}) + '\n')
+        self.reply(dict(OK, tokens=None, session_log=str(log)))
+        code, _, err = self.cohort('--scenario', '2', '--pairs', '1')
+        self.assertEqual(code, 0, err)
+        run = json.loads((self.dir / 'out/revisions.json').read_text())['runs'][0]
+        self.assertEqual(run['tokens_all_sessions']['excluding_cache_reads'], 2 * 35)
+        self.assertEqual(run['tokens_measured']['combined_raw'], 100)
+        self.assertEqual(COHORT.session_tokens([{'excluding_cache_reads': 5, 'complete': False}])
+                         ['excluding_cache_reads'], None)
+
+    def test_the_large_fixture_is_deterministic_and_sized(self):
+        one, two = self.dir / 'one', self.dir / 'two'
+        info = COHORT.LARGE.generate(one, 200)
+        COHORT.LARGE.generate(two, 200)
+        self.assertEqual((info['routes'], info['route_files'], info['pages']), (200, 10, 20))
+        files = sorted(p.relative_to(one) for p in one.rglob('*') if p.is_file())
+        self.assertEqual(files, sorted(p.relative_to(two) for p in two.rglob('*') if p.is_file()))
+        for name in files:
+            self.assertEqual((one / name).read_bytes(), (two / name).read_bytes())
+        routes = sum(text.count('\nrouter.') for text in (p.read_text() for p in (one / 'src').glob('routes*.js')))
+        self.assertEqual(routes, 200)
+        with self.assertRaises(ValueError):
+            COHORT.LARGE.generate(self.dir / 'bad', 30)
+
+    def test_a_cost_over_the_cap_stops_the_cohort(self):
+        self.reply(dict(OK, cost_usd=3.0))
+        code, _, err = self.cohort('--scenario', '1', '--pairs', '1', cap='2')
+        self.assertEqual(code, 1)
+        state = json.loads((self.dir / 'out/revisions.json').read_text())
+        self.assertFalse(state['complete'])
+        self.assertEqual(len(self.seen()), 1)
+        self.assertEqual(state['reported_cost_usd'], 3.0)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1269,7 +1269,8 @@ def add_client_routes(client, found, seen, diagnostics):
     targets = {posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
                for rel, (_, _, _, _, specs, _) in client.items() for spec in specs if spec.startswith(".")}
     for rel, (is_test, text, pages, notes, _, child_module) in sorted(client.items()):
-        where = lambda offset: f"{rel}:{text.count(chr(10), 0, offset) + 1}"
+        # `text` is the comment-free file, or (from a FileCache entry) a map of the offsets used here to line numbers
+        where = lambda offset: f"{rel}:{text[offset] if isinstance(text, dict) else text.count(chr(10), 0, offset) + 1}"
         stem = posixpath.splitext(rel)[0]
         mounted = child_module or rel in targets or stem in targets or stem.endswith("/index") and stem[:-6] in targets
         if mounted and not is_test:
@@ -2764,18 +2765,40 @@ def python_subcommands(text):
     return sorted(items, key=lambda item: item[1]), sorted(set(notes))
 
 
-def add_python_routes(pyfiles, found, seen, diagnostics):
+def add_python_routes(pyfiles, found, seen, diagnostics, facts_cache=None):
     """Route items for the apps and routers of Python files, with include / mount prefixes composed.
 
     pyfiles maps a project path to (is_test, text). A router that nothing includes or mounts has an unknown
     prefix: its routes are listed under <unresolved prefix> and the router is reported.
+
+    `facts_cache` (a dict kept by FileCache) reuses a file's parsed facts while its text and the set of Python
+    files (which its imports resolve against) are the same.
     """
     files, facts = set(pyfiles), {}
+    names = hashlib.sha256("\n".join(sorted(files)).encode("utf-8", "surrogatepass")).hexdigest()
+    cached = facts_cache.get("facts") if facts_cache is not None and facts_cache.get("files") == names else None
+    kept = {}
     for rel, (_, text) in sorted(pyfiles.items()):
+        key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+        entry = (cached or {}).get(rel)
+        if isinstance(entry, list) and len(entry) == 2 and entry[0] == key:
+            kept[rel] = entry
+            if entry[1] is None:
+                diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
+            else:
+                facts[rel] = {k: (_tuples(v) if isinstance(v, list) else
+                                  {n: _tuples(x) for n, x in v.items()} if isinstance(v, dict) else v)
+                              for k, v in entry[1].items()}
+            continue
         try:
             facts[rel] = python_facts(rel, ast.parse(text), files)
+            kept[rel] = [key, facts[rel]]
         except (SyntaxError, ValueError, RecursionError, MemoryError):  # too deep or too large for the parser
             diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
+            kept[rel] = [key, None]
+    if facts_cache is not None:
+        facts_cache.clear()
+        facts_cache.update({"files": names, "facts": json.loads(json.dumps(kept))})
 
     def note(rel, line, reason):
         entry = {"path": f"{rel}:{line}", "reason": reason}
@@ -2888,6 +2911,29 @@ def nitro_route(root, rel, cache):
     return f"{(m.group(3) or 'ANY').upper()} /" + "/".join((["api"] if m.group(1) == "api" else []) + parts)
 
 
+# A plain Node handler that tests the path first and the method inside the block:
+#   if ((m = p.match(/^\/api\/canned\/(\d+)$/))) { ... if (method === 'PUT') {...} if (req.method === 'DELETE') {...} }
+#   if (p === '/api/x') { if (req.method === 'POST') ... }
+# Each method checked inside is one route, placed on the line of its check (so what follows it belongs to it).
+PATH_ONLY_IF = re.compile(r"\bif\s*\(\s*\(?\s*(?:[\w$.]+\s*===?\s*(['\"])(/[^'\"\n]+)\1|[\w$]+\s*=\s*[\w$.]+\.match\(\s*"
+                          r"/\^?((?:\\/|[^/\n])+)/[a-z]*\s*\))\s*\)?\s*\)\s*\{")
+INNER_METHOD = re.compile(r"\b(?:[\w$]+\.)?method\s*===?\s*(['\"])(GET|POST|PUT|PATCH|DELETE)\1(?!\s*&&\s*\(?\s*[\w$]+\s*(?:===?|=\s*[\w$.]+\.match))")
+
+
+def method_branch_items(text, raw=None):
+    """(items, notes) of routes whose path is tested by an `if` and whose method is tested inside its block.
+    `text` is the comment-free file; `raw` the file as written (the same offsets), which keeps a regex literal's
+    groups that the comment blanking hides."""
+    items, n = [], len(text)
+    raw = raw if raw is not None and len(raw) == n else text
+    for m in PATH_ONLY_IF.finditer(text):
+        path = m.group(2) or raw[m.start(3):m.end(3)].replace(chr(92), "")
+        end = match_brace(text, m.end() - 1, n)
+        for inner in INNER_METHOD.finditer(text, m.end(), end):
+            items.append((f"{inner.group(2)} {path}", inner.start()))
+    return items, []
+
+
 def add_api_items(found, seen, diagnostics, rel, is_test, text, readers):
     """Record what the readers find in one comment-free file as route items and diagnostics."""
     line = lambda offset: text.count("\n", 0, offset) + 1
@@ -2902,6 +2948,51 @@ def add_api_items(found, seen, diagnostics, rel, is_test, text, readers):
             entry = {"path": f"{rel}:{line(offset)}", "reason": "could not determine: " + reason}
             if not is_test and entry not in diagnostics:
                 diagnostics.append(entry)
+
+
+# ---- Calls a client file makes to the product's own API, and links between pages -----------------------
+# Not inventory items (they are not entry points): ct_graph.py reads them through scan()'s file_hook to connect
+# screens to the routes they call. Only literal same-origin paths are read; a path built at run time is missed.
+CLIENT_METHODS = r"GET|POST|PUT|PATCH|DELETE"
+CLIENT_CALL = re.compile(r"""\b[\w$.]*\(\s*['"](""" + CLIENT_METHODS + r""")['"]\s*,\s*(['"`])(/[^'"`\n]*)\2""", re.I)
+FETCH_CALL = re.compile(r"""\bfetch\s*\(\s*(['"`])(/[^'"`\n]*)\1(?:\s*,\s*\{[^{}]{0,400}?\bmethod\s*:\s*['"](\w+)['"])?""")
+LIBRARY_CALL = re.compile(r"""\b(?:axios|http|\$http|api|client|request|ky|ofetch|\$fetch)\s*\.\s*(get|post|put|patch|delete)\s*"""
+                          r"""(?:<[^()]*>)?\(\s*(['"`])(/[^'"`\n]*)\2""", re.I)
+PAGE_LINK = re.compile(r"""(?:\bhref\s*=\s*|\blocation(?:\.href)?\s*=\s*|\blocation\.(?:assign|replace)\s*\(\s*|"""
+                       r"""\bnavigate\s*\(\s*|\brouter\.(?:push|replace)\s*\(\s*)(['"`])([^'"`\s#?]*)""")
+
+
+def client_path(raw):
+    """A literal call path with template parts as `:id`; None when the path is mostly computed."""
+    path = re.sub(r"\$\{[^}]*\}", ":id", raw).split("?", 1)[0].split("#", 1)[0]
+    return path if path.startswith("/") and not path.startswith("//") and "${" not in path else None
+
+
+def client_calls(text):
+    """(calls, links) of one file: calls are (METHOD, path, line, how) for literal same-origin API calls
+    (`how` is `method` when the method is written next to the path, `default` for a fetch with no method),
+    links are (path, line) for literal links and navigations to a page of this product."""
+    line = lambda offset: text.count("\n", 0, offset) + 1
+    calls = []
+    for m in CLIENT_CALL.finditer(text):
+        path = client_path(m.group(3))
+        if path:
+            calls.append((m.group(1).upper(), path, line(m.start()), "method"))
+    for m in LIBRARY_CALL.finditer(text):
+        path = client_path(m.group(3))
+        if path:
+            calls.append((m.group(1).upper(), path, line(m.start()), "method"))
+    for m in FETCH_CALL.finditer(text):
+        path = client_path(m.group(2))
+        if path:
+            calls.append(((m.group(3) or "GET").upper(), path, line(m.start()), "method" if m.group(3) else "default"))
+    links = []
+    for m in PAGE_LINK.finditer(text):
+        target = m.group(2)
+        if not target or re.match(r"[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("//") or "${" in target:
+            continue
+        links.append((target, line(m.start())))
+    return sorted(set(calls)), sorted(set(links))
 
 
 JSON_OPENAPI = re.compile(r'''"(?:openapi|swagger)"\s*:\s*"''')
@@ -2959,7 +3050,156 @@ def read_lines(path, rel, diagnostics):
         return None
 
 
-def scan(root, diagnostics=None, state=None, step=None):
+class _LoggedSet(set):
+    """The `seen` keys of a cached scan: each key added is also logged, so the keys one file adds can be kept."""
+    log = None
+
+    def add(self, key):
+        if self.log is not None and key not in self:
+            self.log.append(key)
+        set.add(self, key)
+
+
+def _tuples(value):
+    return tuple(_tuples(v) for v in value) if isinstance(value, list) else value
+
+
+CACHE_VERSION = 1
+CONTEXT_FILE = re.compile(r"(?:^|/)(?:package\.json|app/routes\.(?:ts|tsx|js|jsx|mts))$")
+
+
+class FileCache:
+    """Per-file reuse for scan(): what a file gave (items, scan limits, dedupe keys, its entries in the tables the
+    joining steps read, and what the caller's file_hook returned) keyed by the SHA-256 of its bytes (or, above
+    MAX_BYTES, its size and modification time, since such a file only gives a scan limit).
+
+    The whole cache is dropped, and every file read again, when it was written by another version of this scanner
+    or of the hook, or when a file that other files' results depend on changed: any package.json (Nitro and
+    Remix / Expo routes read the nearest one) or app/routes.* (React Router v7). C# files are always read again
+    (their controllers are joined across files from the comment-free text). `data["stats"]` says what happened.
+    """
+
+    def __init__(self, root, data, hook_version=""):
+        self.root, self.data = root, data
+        engine = scanner_sha256() + ":" + str(hook_version) + ":%d" % CACHE_VERSION
+        context = self.context_digest()
+        reasons = []
+        old = data.get("files") if isinstance(data.get("files"), dict) else None
+        if old is None:
+            reasons.append("no file cache")
+        elif data.get("engine") != engine:
+            reasons.append("the scanner or graph engine changed")
+        elif data.get("context") != context:
+            reasons.append("a package.json or app/routes file changed")
+        self.old = {} if reasons else old
+        self.python = {} if reasons or not isinstance(data.get("python"), dict) else data["python"]
+        self.new = {}
+        self.engine, self.context = engine, context
+        self.stats = {"considered": 0, "analyzed": 0, "reused": 0, "always_read": 0, "full_rescan_reasons": reasons}
+        self.pending = None
+
+    def context_digest(self):
+        found = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",))
+            for name in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, name), self.root).replace(os.sep, "/")
+                if CONTEXT_FILE.search(rel):
+                    try:
+                        with open(os.path.join(dirpath, name), "rb") as handle:
+                            found.append(rel + "\0" + hashlib.sha256(handle.read()).hexdigest())
+                    except OSError:
+                        found.append(rel + "\0unreadable")
+        return hashlib.sha256("\n".join(sorted(found)).encode("utf-8", "surrogatepass")).hexdigest()
+
+    @staticmethod
+    def kept(name, ext):
+        return ext in CODE_EXT or ext in SDL_EXT or ext in (".yaml", ".yml", ".json", ".proto") or name in ("vercel.json", "crontab")
+
+    def wants(self, path, rel, name, ext):
+        if not self.kept(name, ext) or not regular_file(path):
+            return False
+        self.stats["considered"] += 1
+        if ext == ".cs":
+            self.stats["always_read"] += 1
+            return False
+        try:
+            size = os.path.getsize(path)
+            if size > MAX_BYTES:
+                self.key, self.bytes = "large:%d:%d" % (size, os.stat(path).st_mtime_ns), None
+            else:
+                with open(path, "rb") as handle:
+                    self.bytes = handle.read()
+                self.key = hashlib.sha256(self.bytes).hexdigest()
+        except OSError:
+            return False
+        return True
+
+    def text(self):
+        import io
+        return io.TextIOWrapper(io.BytesIO(self.bytes), encoding="utf-8", errors="replace").read()
+
+    def replay(self, rel, found, diagnostics, seen, pyfiles, client, extra):
+        entry = self.old.get(rel)
+        if not isinstance(entry, dict) or entry.get("key") != self.key:
+            return False
+        found.extend(dict(i) for i in entry["found"])
+        diagnostics.extend(dict(d) for d in entry["diagnostics"])
+        for key in entry["seen"]:
+            set.add(seen, _tuples(key))
+        posix = rel.replace(os.sep, "/")
+        if entry.get("py") is not None:
+            pyfiles[posix] = (entry["py"], self.text())
+        if entry.get("client") is not None:
+            is_test, lines, pages, notes, specs, child = entry["client"]
+            client[posix] = (is_test, {int(k): v for k, v in lines.items()}, [tuple(p) for p in pages],
+                             [tuple(n) for n in notes], list(specs), child)
+        if "extra" in entry:
+            extra[posix] = entry["extra"]
+        self.new[rel] = entry
+        self.stats["reused"] += 1
+        return True
+
+    def start(self, rel, found, diagnostics, seen):
+        self.pending = (rel, len(found), len(diagnostics))
+        seen.log = []
+        self.stats["analyzed"] += 1
+
+    def finish(self, rel, found, diagnostics, seen, pyfiles, client, extra):
+        _, n_found, n_diag = self.pending
+        posix = rel.replace(os.sep, "/")
+        entry = {"key": self.key, "found": found[n_found:], "diagnostics": diagnostics[n_diag:],
+                 "seen": list(seen.log or [])}
+        seen.log = None
+        if posix in pyfiles:
+            entry["py"] = pyfiles[posix][0]
+        if posix in client:
+            is_test, masked, pages, notes, specs, child = client[posix]
+            offsets = [p[1] for p in pages] + [n[0] for n in notes]
+            lines = {str(o): masked.count("\n", 0, o) + 1 for o in offsets}
+            entry["client"] = [is_test, lines, [list(p) for p in pages], [list(n) for n in notes], list(specs), child]
+        if posix in extra:
+            entry["extra"] = extra[posix]
+        self.new[rel] = entry
+
+    def close(self):
+        old_keys = {rel: e.get("key") for rel, e in self.old.items() if isinstance(e, dict)}
+        new_keys = {rel: e.get("key") for rel, e in self.new.items()}
+        removed = sorted(set(old_keys) - set(new_keys))
+        added = sorted(set(new_keys) - set(old_keys))
+        moved = {old_keys[r] for r in removed} & {new_keys[a] for a in added}
+        self.stats.update({
+            "added": len(added), "removed": len(removed),
+            "changed": sum(1 for r in set(old_keys) & set(new_keys) if old_keys[r] != new_keys[r]),
+            "renamed": sorted([r, a] for r in removed for a in added if old_keys[r] == new_keys[a] and old_keys[r] in moved),
+            "changed_files": sorted(added + removed + [r for r in set(old_keys) & set(new_keys) if old_keys[r] != new_keys[r]]),
+        })
+        self.data.clear()
+        self.data.update({"version": CACHE_VERSION, "engine": self.engine, "context": self.context,
+                          "files": self.new, "python": self.python, "stats": self.stats})
+
+
+def scan(root, diagnostics=None, state=None, step=None, file_cache=None, file_hook=None):
     """The code map of root.
 
     A caller may pass `state` (a dict) to keep what was found across calls, so a scan that stopped part-way
@@ -2967,11 +3207,19 @@ def scan(root, diagnostics=None, state=None, step=None):
     (`found`), the per-file tables the joining steps read (`client`, `pyfiles`, `csfiles`) and the dedupe keys
     (`seen`); `phases` names the joining steps that finished and `skip` the ones the caller gave up on. `step`, when
     given, is called with a step's name before each joining step runs.
+
+    `file_cache` (a dict, kept by the caller between scans; ct_graph.py stores it in .clickthrough/graph/)
+    makes a scan reuse what an earlier scan found in a file whose bytes have not changed (see FileCache). The
+    joining steps (Python prefixes, client route tables, ASP.NET controllers) always run again over every file,
+    so the result is the same as a scan without the cache. `file_hook(rel, ext, text, is_test)`, when given, is
+    called for each code file read; what it returns is kept in `state["extra"][rel]` (and in the cache).
     """
     diagnostics = diagnostics if diagnostics is not None else []
     state = state if state is not None else {}
     found = state.setdefault("found", [])
-    seen = state.setdefault("seen", set())
+    seen = state.setdefault("seen", _LoggedSet() if file_cache is not None else set())
+    extra = state.setdefault("extra", {})
+    cache = FileCache(root, file_cache, getattr(file_hook, "version", "")) if file_cache is not None else None
 
     def once(key):
         # Items one file gives without its own `seen` check: a call that resumes with `state` reads the file again.
@@ -2990,147 +3238,158 @@ def scan(root, diagnostics=None, state=None, step=None):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root)
             ext = os.path.splitext(name)[1].lower()
-            if not regular_file(path):
-                if ext in CODE_EXT or ext in SDL_EXT or ext in (".yaml", ".yml", ".json", ".proto") \
-                        or name in ("vercel.json", "crontab"):
-                    diagnostics.append({"path": rel, "reason": "not a regular file (a FIFO, device, socket or broken "
-                                        "link), so it was not read"})
+            recording = cache is not None and cache.wants(path, rel, name, ext)
+            if recording and cache.replay(rel, found, diagnostics, seen, pyfiles, client, extra):
                 continue
-            if ext not in CODE_EXT and name not in ("vercel.json", "crontab"):
-                if ext in SDL_EXT:
-                    lines = read_lines(path, rel, diagnostics)
-                    if lines is not None:
-                        add_api_items(found, seen, diagnostics, rel, is_test_path(rel), "".join(lines),
-                                      [lambda t: (sdl_fields(t), [])])
-                elif ext in (".yaml", ".yml", ".json", ".proto"):
-                    if ext != ".proto" and os.path.getsize(path) > MAX_STREAM:
-                        diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
-                        continue
-                    try:
-                        flagged = needs_adapter(path, rel, ext)
-                    except OSError:
-                        diagnostics.append({"path": rel, "reason": "unreadable file"})
-                        continue
-                    if flagged:
-                        diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
-                continue
-            is_test = is_test_path(rel)
-            page = page_from_path(rel)
-            if page and not is_test and once(("path page", rel)):
-                found.append({"kind": "page", "what": page or "/", "where": f"{rel}:1", "test": False})
-            api_path = api_from_path(rel)
-            lines = read_lines(path, rel, diagnostics)
-            if lines is None:
-                continue
-            text = "".join(lines)
-            subcommands = None  # (items, notes) of python_subcommands; None when the line pattern reads add_parser
-            dsl = None  # reader of a server route DSL that owns this file's routes; the generic route patterns skip it
-            if ext == ".rb" and "routes.draw" in text:
-                dsl = rails_items
-            elif ext in (".ex", ".exs") and ("Phoenix.Router" in text or ", :router" in text):
-                dsl = phoenix_items
-            if dsl:
-                add_api_items(found, seen, diagnostics, rel, is_test, text, [dsl])
-            elif ext == ".go":
-                add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [go_items])
-            elif ext in SPRING_EXT:
-                add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [spring_items])
-            elif ext == ".cs":
-                undecided = []
-                masked = blank_cs_comments(text, undecided)
-                add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda t: ([], undecided)])
-                csfiles[rel] = (is_test, masked, cs_parse(masked))
-            elif ext == ".py":
-                pyfiles[rel.replace(os.sep, "/")] = (is_test, text)
-                add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
-                subcommands = python_subcommands(text) if ".add_parser" in text else None
-                for what, number in (subcommands or ([], []))[0]:
-                    if once(("cli", what, rel, number)):
-                        found.append({"kind": "cli", "what": what, "where": f"{rel}:{number}", "test": is_test})
-                for number, reason in [] if is_test else (subcommands or ([], []))[1]:
-                    entry = {"path": f"{rel}:{number}", "reason": "could not determine: " + reason}
-                    if entry not in diagnostics:
-                        diagnostics.append(entry)
-            elif ext in (".ts", ".js", ".mjs"):
-                what = nitro_route(root, rel, package_cache)
-                default = re.search(r"^[ \t]*export\s+default\b", text, re.M)
-                if what:
-                    add_api_items(found, seen, diagnostics, rel, is_test, text,
-                                  [lambda t: ([(what, default.start() if default else 0)], [])])
-            if ext in JS_EXT:
-                undecided = []
-                masked = (blank_sfc_comments(text, undecided) if ext in (".vue", ".svelte")
-                          else blank_js_comments(text, undecided, js_dialect(ext)))
-                readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
-                    [js_items] if ext in JS_ROUTE_EXT else [])
-                add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
-                if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
-                    client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
-            if ext in FILE_ROUTE_EXT and not is_test:
-                for kind, what, number in file_routes(root, rel, text, diagnostics, package_cache):
-                    if (kind, what, rel) not in seen:
-                        seen.add((kind, what, rel))
-                        found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": False})
-            mcp_file = ("tools/list" in text or "McpServer" in text or "modelcontextprotocol" in text
-                        or "FastMCP" in text) and not is_test
-            if name.endswith(".html") and not is_test and once(("html page", rel)):
-                found.append({"kind": "page", "what": "/" + name, "where": f"{rel}:1", "test": False})
-            declarations = False  # parsed only for a file that has a decorated item
-            for number, line in enumerate(lines, 1):
-                if len(line) > 600:
-                    diagnostics.append({"path": f"{rel}:{number}", "reason": "line exceeds scan length limit"})
+            if recording:
+                cache.start(rel, found, diagnostics, seen)
+            try:
+                if not regular_file(path):
+                    if ext in CODE_EXT or ext in SDL_EXT or ext in (".yaml", ".yml", ".json", ".proto") \
+                            or name in ("vercel.json", "crontab"):
+                        diagnostics.append({"path": rel, "reason": "not a regular file (a FIFO, device, socket or broken "
+                                            "link), so it was not read"})
                     continue
-                if mcp_file:
-                    tool = re.search(r"\bname:\s*['\"]([a-z][a-z0-9_]+)['\"]\s*,?\s*$", line)
-                    if tool and ("mcp_tool", tool.group(1), rel) not in seen:
-                        seen.add(("mcp_tool", tool.group(1), rel))
-                        found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
-                for kind, pattern, label in PATTERNS:
-                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern) \
-                            or pattern is ADD_PARSER and subcommands is not None:
-                        continue
-                    for match in pattern.finditer(line):
-                        try:
-                            what = label(match).strip()
-                        except (IndexError, AttributeError):
-                            what = match.group(0)[:60]
-                        if kind in ("mcp_tool", "cli", "job") and match.group(0).startswith("@"):
-                            if declarations is False:
-                                declarations = python_declarations(text) if ext == ".py" else None
-                            what = declared_label(kind, what, lines, number, declarations)
-                        if kind == "outbound" and re.search(r"\([`'\"]/", what):
-                            continue  # relative URL: the product calling itself
-                        if kind == "route" and what.endswith("<file route>"):
-                            if api_path:
-                                what = what.replace("<file route>", api_path)
-                            elif what.startswith("ANY "):
-                                continue  # a plain `fallback` export is a route only in a SvelteKit +server file
-                        if (kind == "mcp_tool" and match.group(0).startswith("@") and not mcp_file
-                                and match.group(1) not in ("mcp", "server", "app")):
-                            continue  # `.tool` on another name is a tool only in an MCP server file
-                        key = (kind, what, rel) if kind == "env" else (kind, what, rel, number)
-                        if key in seen:
+                if ext not in CODE_EXT and name not in ("vercel.json", "crontab"):
+                    if ext in SDL_EXT:
+                        lines = read_lines(path, rel, diagnostics)
+                        if lines is not None:
+                            add_api_items(found, seen, diagnostics, rel, is_test_path(rel), "".join(lines),
+                                          [lambda t: (sdl_fields(t), [])])
+                    elif ext in (".yaml", ".yml", ".json", ".proto"):
+                        if ext != ".proto" and os.path.getsize(path) > MAX_STREAM:
+                            diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
                             continue
-                        seen.add(key)
-                        found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": is_test})
-            if (api_path and "/pages/" in "/" + rel and not name.startswith("+server") and not is_test
-                    and once(("pages api route", rel))):
-                found.append({"kind": "route", "what": "ANY " + api_path, "where": f"{rel}:1", "test": False})
-            if name == "crontab":
+                        try:
+                            flagged = needs_adapter(path, rel, ext)
+                        except OSError:
+                            diagnostics.append({"path": rel, "reason": "unreadable file"})
+                            continue
+                        if flagged:
+                            diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
+                    continue
+                is_test = is_test_path(rel)
+                page = page_from_path(rel)
+                if page and not is_test and once(("path page", rel)):
+                    found.append({"kind": "page", "what": page or "/", "where": f"{rel}:1", "test": False})
+                api_path = api_from_path(rel)
+                lines = read_lines(path, rel, diagnostics)
+                if lines is None:
+                    continue
+                text = "".join(lines)
+                if file_hook is not None:
+                    extra[rel.replace(os.sep, "/")] = file_hook(rel.replace(os.sep, "/"), ext, text, is_test)
+                subcommands = None  # (items, notes) of python_subcommands; None when the line pattern reads add_parser
+                dsl = None  # reader of a server route DSL that owns this file's routes; the generic route patterns skip it
+                if ext == ".rb" and "routes.draw" in text:
+                    dsl = rails_items
+                elif ext in (".ex", ".exs") and ("Phoenix.Router" in text or ", :router" in text):
+                    dsl = phoenix_items
+                if dsl:
+                    add_api_items(found, seen, diagnostics, rel, is_test, text, [dsl])
+                elif ext == ".go":
+                    add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [go_items])
+                elif ext in SPRING_EXT:
+                    add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [spring_items])
+                elif ext == ".cs":
+                    undecided = []
+                    masked = blank_cs_comments(text, undecided)
+                    add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda t: ([], undecided)])
+                    csfiles[rel] = (is_test, masked, cs_parse(masked))
+                elif ext == ".py":
+                    pyfiles[rel.replace(os.sep, "/")] = (is_test, text)
+                    add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
+                    subcommands = python_subcommands(text) if ".add_parser" in text else None
+                    for what, number in (subcommands or ([], []))[0]:
+                        if once(("cli", what, rel, number)):
+                            found.append({"kind": "cli", "what": what, "where": f"{rel}:{number}", "test": is_test})
+                    for number, reason in [] if is_test else (subcommands or ([], []))[1]:
+                        entry = {"path": f"{rel}:{number}", "reason": "could not determine: " + reason}
+                        if entry not in diagnostics:
+                            diagnostics.append(entry)
+                elif ext in (".ts", ".js", ".mjs"):
+                    what = nitro_route(root, rel, package_cache)
+                    default = re.search(r"^[ \t]*export\s+default\b", text, re.M)
+                    if what:
+                        add_api_items(found, seen, diagnostics, rel, is_test, text,
+                                      [lambda t: ([(what, default.start() if default else 0)], [])])
+                if ext in JS_EXT:
+                    undecided = []
+                    masked = (blank_sfc_comments(text, undecided) if ext in (".vue", ".svelte")
+                              else blank_js_comments(text, undecided, js_dialect(ext)))
+                    readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
+                        [js_items, lambda t: method_branch_items(t, text)] if ext in JS_ROUTE_EXT else [])
+                    add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
+                    if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
+                        client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
+                if ext in FILE_ROUTE_EXT and not is_test:
+                    for kind, what, number in file_routes(root, rel, text, diagnostics, package_cache):
+                        if (kind, what, rel) not in seen:
+                            seen.add((kind, what, rel))
+                            found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": False})
+                mcp_file = ("tools/list" in text or "McpServer" in text or "modelcontextprotocol" in text
+                            or "FastMCP" in text) and not is_test
+                if name.endswith(".html") and not is_test and once(("html page", rel)):
+                    found.append({"kind": "page", "what": "/" + name, "where": f"{rel}:1", "test": False})
+                declarations = False  # parsed only for a file that has a decorated item
                 for number, line in enumerate(lines, 1):
-                    if (line.strip() and not line.lstrip().startswith("#")
-                            and (line.lstrip().startswith("@") or len(line.split()) >= 6) and once(("crontab job", rel, number))):
-                        found.append({"kind": "job", "what": line.strip(), "where": f"{rel}:{number}", "test": is_test})
-            if name == "vercel.json":
-                try:
-                    with open(path, encoding="utf-8") as handle:
-                        data = json.load(handle)
-                    for number, cron in enumerate(data.get("crons", [])):
-                        if once(("vercel cron", rel, number)):
-                            found.append({"kind": "job", "what": f"cron {cron.get('schedule')} {cron.get('path')}",
-                                          "where": f"{rel}:1", "test": False})
-                except (ValueError, OSError):
-                    pass
+                    if len(line) > 600:
+                        diagnostics.append({"path": f"{rel}:{number}", "reason": "line exceeds scan length limit"})
+                        continue
+                    if mcp_file:
+                        tool = re.search(r"\bname:\s*['\"]([a-z][a-z0-9_]+)['\"]\s*,?\s*$", line)
+                        if tool and ("mcp_tool", tool.group(1), rel) not in seen:
+                            seen.add(("mcp_tool", tool.group(1), rel))
+                            found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
+                    for kind, pattern, label in PATTERNS:
+                        if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern) \
+                                or pattern is ADD_PARSER and subcommands is not None:
+                            continue
+                        for match in pattern.finditer(line):
+                            try:
+                                what = label(match).strip()
+                            except (IndexError, AttributeError):
+                                what = match.group(0)[:60]
+                            if kind in ("mcp_tool", "cli", "job") and match.group(0).startswith("@"):
+                                if declarations is False:
+                                    declarations = python_declarations(text) if ext == ".py" else None
+                                what = declared_label(kind, what, lines, number, declarations)
+                            if kind == "outbound" and re.search(r"\([`'\"]/", what):
+                                continue  # relative URL: the product calling itself
+                            if kind == "route" and what.endswith("<file route>"):
+                                if api_path:
+                                    what = what.replace("<file route>", api_path)
+                                elif what.startswith("ANY "):
+                                    continue  # a plain `fallback` export is a route only in a SvelteKit +server file
+                            if (kind == "mcp_tool" and match.group(0).startswith("@") and not mcp_file
+                                    and match.group(1) not in ("mcp", "server", "app")):
+                                continue  # `.tool` on another name is a tool only in an MCP server file
+                            key = (kind, what, rel) if kind == "env" else (kind, what, rel, number)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": is_test})
+                if (api_path and "/pages/" in "/" + rel and not name.startswith("+server") and not is_test
+                        and once(("pages api route", rel))):
+                    found.append({"kind": "route", "what": "ANY " + api_path, "where": f"{rel}:1", "test": False})
+                if name == "crontab":
+                    for number, line in enumerate(lines, 1):
+                        if (line.strip() and not line.lstrip().startswith("#")
+                                and (line.lstrip().startswith("@") or len(line.split()) >= 6) and once(("crontab job", rel, number))):
+                            found.append({"kind": "job", "what": line.strip(), "where": f"{rel}:{number}", "test": is_test})
+                if name == "vercel.json":
+                    try:
+                        with open(path, encoding="utf-8") as handle:
+                            data = json.load(handle)
+                        for number, cron in enumerate(data.get("crons", [])):
+                            if once(("vercel cron", rel, number)):
+                                found.append({"kind": "job", "what": f"cron {cron.get('schedule')} {cron.get('path')}",
+                                              "where": f"{rel}:1", "test": False})
+                    except (ValueError, OSError):
+                        pass
+            finally:
+                if recording:
+                    cache.finish(rel, found, diagnostics, seen, pyfiles, client, extra)
     def aspnet_routes():
         bases = {}  # a controller without a route of its own may take the one of its base class, in any file
         for _, _, classes in csfiles.values():
@@ -3139,7 +3398,8 @@ def scan(root, diagnostics=None, state=None, step=None):
             add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda _: aspnet_items(classes, bases)])
 
     # The joining steps read every file's results, so they run after the walk, each once.
-    for phase, run in (("python routes", lambda: add_python_routes(pyfiles, found, seen, diagnostics)),
+    python_cache = cache.python if cache is not None else None
+    for phase, run in (("python routes", lambda: add_python_routes(pyfiles, found, seen, diagnostics, python_cache)),
                        ("client routes", lambda: add_client_routes(client, found, seen, diagnostics)),
                        ("aspnet routes", aspnet_routes)):
         if phase in phases or phase in skip:
@@ -3148,6 +3408,8 @@ def scan(root, diagnostics=None, state=None, step=None):
             step(phase)
         run()
         phases.add(phase)
+    if cache is not None:
+        cache.close()
     return found
 
 

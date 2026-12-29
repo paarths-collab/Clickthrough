@@ -19,6 +19,8 @@ the packet says.
   the product's code, its `.clickthrough/` folder, run logs, `decisions.md`
   or `report.md`. If you need something that is not in the packet, that is a
   finding (`unverified` or `not_reproducible`), not a reason to go and look.
+- **Do not use the `graph` tool or `ct-graph.py`**: they read the builder's
+  `.clickthrough/` folder. The packet is your only input.
 - **Do not fix anything.** Do not edit the packet, the registry, the tests
   or the product. Do not run the product.
 

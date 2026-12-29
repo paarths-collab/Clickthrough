@@ -17,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 from ct_core import CATEGORIES, identity
 
 META = {'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}}
-TOOL_NAMES = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status']
+TOOL_NAMES = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status', 'graph']
 
 
 def build_project(root, value='correct'):
@@ -739,7 +739,8 @@ class ToolSetTest(unittest.TestCase):
     def test_no_tool_writes_anything_in_the_project(self):
         s = self.session()
         calls = [('ct_status', {}), ('ct_resume', {}), ('ct_doctor', {}), ('ct_check', {'require_ready': True}), ('ct_flow', {'flow_id': 'F1'}),
-                 ('ct_affected', {'base': 'HEAD'}), ('ct_history', {}), ('ct_history', {'flow_id': 'F1'}), ('ct_reviews', {})]
+                 ('ct_affected', {'base': 'HEAD'}), ('ct_history', {}), ('ct_history', {'flow_id': 'F1'}), ('ct_reviews', {}),
+                 ('graph', {}), ('graph', {'ask': 'impact', 'base': 'HEAD'}), ('graph', {'ask': 'next', 'detail': 3})]
         for name, arguments in calls:
             self.assertFalse(s.call(name, arguments)['result']['isError'], name)
         s.close()

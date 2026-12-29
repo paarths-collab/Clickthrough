@@ -48,7 +48,9 @@ session with `ct-run`.
    cannot tell, so walk every P0 flow. Flows that already have tests rerun in
    one command: `ct-parallel.py --affected-since origin/main --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
    (or pipe `ct-affected.py --since-receipts --json` into `ct-parallel.py -`).
-   Its result is a change check, not a release verdict.
+   Its result is a change check, not a release verdict. `python3 .clickthrough/bin/ct-graph.py ask` `impact --base origin/main`
+   (MCP `graph`) gives the same in one answer: affected flows, `first_test`, critical
+   requirements, unknown dependencies; it never says READY.
    Then run `python3 .clickthrough/bin/ct-risk.py` (add `--base REF` if the branch
    did not start from the default branch). If it says
    CONSEQUENTIAL or CANNOT TELL, say so first in your answer, and say that a

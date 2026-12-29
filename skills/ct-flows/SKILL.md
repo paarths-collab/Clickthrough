@@ -130,7 +130,9 @@ it names goals with no flow, flows that name a goal or surface that does not
 exist, promised surfaces nobody tests, and flows with the same start and steps
 that expect different results (`docs/requirements-check.md`).
 
-Then check by hand what the script cannot: every navigation item is used
+`python3 .clickthrough/bin/ct-graph.py ask` `untested` (MCP `graph`) lists routes no flow
+reaches and mutating routes with no error-path flow; `path_to --target /page` shows
+which flows already reach a screen. Then check by hand what the script cannot: every navigation item is used
 in some flow; every surface tagged `intent` has a flow (it will fail, which
 is the point); every persona has a first-visit flow (variant `empty`:
 they arrive with nothing yet) and a `return_visit` flow.

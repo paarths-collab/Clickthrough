@@ -190,6 +190,36 @@ class ClaudeRunnerExampleTests(unittest.TestCase):
                 if line.startswith('| B'):
                     self.assertNotIn(line.split('|')[3].strip()[:40], said)
 
+    def test_only_the_clickthrough_mcp_server_is_given_and_extra_folders_are_denied(self):
+        entry = {'command': 'python3', 'args': ['${CLAUDE_PROJECT_DIR:-.}/.clickthrough/bin/ct-mcp.py',
+                                                '--project', '${CLAUDE_PROJECT_DIR:-.}']}
+        exports = self.dir / 'packs'
+        result, _ = self.runner(mcp_servers={'clickthrough': entry}, deny_read=[str(exports)],
+                                env={'CT_EFFORT': 'medium'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self.seen()['argv']
+        self.assertIn('--strict-mcp-config', argv)
+        self.assertEqual(argv[argv.index('--effort') + 1], 'medium')
+        config = json.loads(Path(argv[argv.index('--mcp-config') + 1]).read_text(encoding='utf-8'))
+        self.assertEqual(list(config['mcpServers']), ['clickthrough'])
+        self.assertEqual(config['mcpServers']['clickthrough']['args'],
+                         [str(self.workspace) + '/.clickthrough/bin/ct-mcp.py', '--project', str(self.workspace)])
+        self.assertNotIn(self.workspace, Path(argv[argv.index('--mcp-config') + 1]).resolve().parents)
+        settings = self.settings()
+        self.assertIn('mcp__clickthrough', settings['permissions']['allow'])
+        self.assertIn(str(exports.resolve()), settings['sandbox']['filesystem']['denyRead'])
+        self.assertTrue(read_tool_denied(settings, exports.resolve() / 'install.sh'))
+
+    def test_another_mcp_server_is_refused_and_none_means_no_mcp_tools(self):
+        result, _ = self.runner(mcp_servers={'clickthrough': {}, 'other': {'command': 'x'}})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('clickthrough server only', result.stderr)
+        self.assertFalse(self.record.exists())
+        result, _ = self.runner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('--mcp-config', self.seen()['argv'])
+        self.assertNotIn('mcp__clickthrough', self.settings()['permissions']['allow'])
+
     def test_the_cap_is_passed_exactly_never_rounded_up(self):
         result, _ = self.runner(max_cost_usd=12.3456789)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -17,6 +17,9 @@ receipt text is untrusted: it is HTML-escaped (receipt text is also redacted
 like `ct.py export`), and only existing project-relative files are linked or
 shown as images. Images are referenced by relative path, never embedded. The
 default output is .clickthrough/runs/dashboard.html (private, Git-ignored).
+Next to it the graph view is written (graph.html, or NAME-graph.html for
+another --out; ct_graph_view.py, docs/graph.md#graph-view) and linked; that
+page has one hash-pinned inline script. --no-graph skips it.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -36,6 +39,12 @@ from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ct_core import AGENT_REPORTED, EXECUTED, capture_problem, digest, identity, load_review, local_file, redact
 import ct_compare
+try:
+    import ct_graph_view
+except Exception as _graph_exc:  # the dashboard is still written without the graph view
+    ct_graph_view, GRAPH_IMPORT_ERROR = None, f"{type(_graph_exc).__name__}"
+else:
+    GRAPH_IMPORT_ERROR = None
 
 try:
     import yaml
@@ -927,7 +936,41 @@ def history_section(ctx):
     return section("History", body)
 
 
-def build(root, out_dir):
+def graph_section(page, graph):
+    """The product graph, as text: what the graph page draws, and a link to it. The page itself has script (a hashed
+    inline one); this page keeps none."""
+    if graph is None:
+        return section("Product graph", '<p class="muted">Not generated (--no-graph).</p>')
+    rel, data = graph
+    lines = ct_graph_view.summary_lines(data) if ct_graph_view and data else [f"graph view unavailable: {GRAPH_IMPORT_ERROR}"]
+    body = "<ul>" + "".join(f'<li class="wrap">{safe(line)}</li>' for line in lines) + "</ul>"
+    if rel and page.resolve(rel):
+        body += (f'<p>Open {page.link(rel)} to see it drawn: screens, actions and navigation by default, with '
+                 'requirements, journeys, API calls, effects, data, evidence, failures and changes on request. It is '
+                 'one local file with an inline script and no network requests.</p>')
+    body += ('<p class="muted">The graph is a derived index: discovery is not proof, and it never decides readiness. '
+             'The verdict above comes from ct-check.py alone.</p>')
+    return section("Product graph", body)
+
+
+def graph_page_path(out):
+    return out.with_name("graph.html" if out.name == "dashboard.html" else out.stem + "-graph.html")
+
+
+def write_graph_page(root, out):
+    """Write the graph view next to the dashboard; (project-relative path or None, data). Never raises."""
+    if ct_graph_view is None:
+        return None, None
+    try:
+        path = graph_page_path(out)
+        text, data = ct_graph_view.build_page(root)
+        ct_graph_view.write_page(path, text)
+        return os.path.relpath(path, root).replace(os.sep, "/"), data
+    except Exception as exc:  # the dashboard comes first
+        return None, ct_graph_view.unavailable(f"the graph page could not be written ({type(exc).__name__})")
+
+
+def build(root, out_dir, graph=None):
     page = Page(root, out_dir)
     ct = root / ".clickthrough"
     check = run_checker(root)
@@ -946,7 +989,7 @@ def build(root, out_dir):
                              '<div class="errors bad"><p>Do not rely on anything below until these are fixed.</p>'
                              + errors_html(check["errors"]) + "</div>"))
     parts += [verdict_section(check, current, stamp), counts_section(flows), flow_map_section(ctx),
-              goals_section(page, data, flows, personas), evidence_section(ctx), history_section(ctx),
+              graph_section(page, graph), goals_section(page, data, flows, personas), evidence_section(ctx), history_section(ctx),
               bugs_section(page, bugs), coverage_section(checks)]
     validation = ("<p>No errors reported.</p>" if not check["errors"] else '<p>Errors are listed at the top of this page.</p>')
     if check["warnings"]:
@@ -954,7 +997,7 @@ def build(root, out_dir):
     parts += [section("Checker errors and warnings", validation), fingerprint_section(root, flows, current)]
     name = (data.get("product") or {}).get("name") if isinstance(data.get("product"), dict) else None
     nav = ('<nav aria-label="Sections"><ul><li><a href="#flow-map">Flow map</a></li>'
-           '<li><a href="#evidence-viewer">Evidence viewer</a></li><li><a href="#history">History</a></li></ul></nav>')
+           '<li><a href="#product-graph">Product graph</a></li><li><a href="#evidence-viewer">Evidence viewer</a></li><li><a href="#history">History</a></li></ul></nav>')
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">'
             '<meta name="referrer" content="no-referrer">'
@@ -990,6 +1033,8 @@ def main(argv=None):
     parser.add_argument("--project", default=".")
     parser.add_argument("--out", help="a .html path inside .clickthrough/runs/, relative to --project "
                         "(default: .clickthrough/runs/dashboard.html)")
+    parser.add_argument("--no-graph", action="store_true",
+                        help="do not write the product graph page (graph.html, or NAME-graph.html, next to --out)")
     args = parser.parse_args(argv)
     root = Path(args.project).resolve()
     try:
@@ -1001,7 +1046,8 @@ def main(argv=None):
         return 2
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
-        text, status = build(root, out.parent.resolve()), 0
+        graph = None if args.no_graph else write_graph_page(root, out)
+        text, status = build(root, out.parent.resolve(), graph), 0
     except Exception as exc:  # the earlier page may say READY: replace it rather than leave it standing
         print(f"ct-dashboard: the page could not be built: {type(exc).__name__}: {exc}", file=sys.stderr)
         text, status = unbuilt_page(exc), 1
